@@ -1305,7 +1305,7 @@ class Controller {
     /* Lfo Functions --------------------------------------------- */
 
     void lfo_select(uint8_t lfoNum_);
-    void lfo_reset(uint8_t lfoNum_);
+    void lfo_reset(uint8_t lfoNum_) __attribute__((noinline));
 
     void lfo_menuRight();
     void lfo_menuLeft();
@@ -1314,6 +1314,7 @@ class Controller {
 
     void lfo_setActive(uint8_t lfoNum_, uint8_t active_);
     void lfo_setType(uint8_t lfoNum_, uint8_t type_);
+    void lfo_setWidth(uint8_t lfoNum_, uint8_t width_) __attribute__((noinline));  // called in loops over ten LFOs: one copy, not ten
     void lfo_setRate(uint8_t lfoNum_, uint8_t rate_);
     void lfo_setPhase(uint8_t lfoNum_, uint8_t phase_);
     void lfo_setInvert(uint8_t lfoNum_, bool invert_);

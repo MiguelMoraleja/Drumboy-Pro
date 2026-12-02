@@ -40,6 +40,42 @@ inline float lfoShiftCounter(float counter_, int32_t shift_) {
     return wrapRange(counter_ + static_cast<float>(shift_), static_cast<float>(kLfoTableSize));
 }
 
+// --- The pulse width of the square LFO (V1.22) ---------------------------------------------------
+// The SQR type is a pulse: high for the first part of its cycle, low for the rest. Its WIDTH is the part that is high, in percent of
+// the cycle (1 to 99, 50 = the square wave it always was). The other types have no width. The wave is read at the same table index as
+// the others (the tables have 3200 entries): the pulse needs no table of its own, only a threshold.
+const uint8_t kLfoTypePulse = 3;  // SQR in kLfoTypeDataLibrary
+const uint8_t kLfoWidthMin = 1, kLfoWidthMax = 99, kLfoWidthDefault = 50;
+
+inline uint8_t lfoWidthClamp(uint8_t width_) { return ((width_ < kLfoWidthMin) || (width_ > kLfoWidthMax)) ? kLfoWidthDefault : width_; }
+
+// The value of a pulse of width_ percent at an index of a table of size_ entries: 1.0 for the first width_ percent, then 0.0. At 50 it is
+// the old square table entry for entry (1.0 for the first 1600 of 3200).
+inline float lfoPulseValue(uint16_t index_, uint16_t size_, uint8_t width_) {
+    const uint32_t high = (static_cast<uint32_t>(lfoWidthClamp(width_)) * size_) / 100u;
+    return (static_cast<uint32_t>(index_) < high) ? 1.0f : 0.0f;
+}
+
+// The LPW file block: "LPW", a version byte (1), one width byte per LFO (ten). Songs have it after the EUB block, kits after the CHN
+// block; a file without it (made before V1.22) has every pulse at 50.
+const uint8_t kLfoWidthFileLfos = 10;
+const uint16_t kLfoWidthFileSize = 3 + 1 + kLfoWidthFileLfos;  // 14
+
+inline void lfoWidthWriteBlock(const uint8_t* widths_, uint8_t* out_) {
+    out_[0] = 'L';
+    out_[1] = 'P';
+    out_[2] = 'W';
+    out_[3] = 1;
+    for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) out_[4 + i] = widths_[i];
+}
+
+// Reads the block into widths_ (each brought into range). False, with widths_ untouched, when the block is missing, short or of another version.
+inline bool lfoWidthReadBlock(uint8_t* widths_, const uint8_t* in_, uint16_t size_) {
+    if ((size_ < kLfoWidthFileSize) || (in_[0] != 'L') || (in_[1] != 'P') || (in_[2] != 'W') || (in_[3] != 1)) return false;
+    for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths_[i] = lfoWidthClamp(in_[4 + i]);
+    return true;
+}
+
 // The filter's cutoff with an LFO on it.
 inline float lfoModFreq(float baseHz_, float d_, float dep_, float minHz_, float maxHz_) {
     if (!isFiniteBits(baseHz_) || !(baseHz_ > 0.0f)) return minHz_;

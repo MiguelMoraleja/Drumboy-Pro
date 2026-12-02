@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "LfoMod.h"
+
 const uint8_t kLvLfos = 10;
 const uint8_t kLvLayerFields = 8;   // LEVEL, PITCH, DIRECTION, RESOLUTION, START, END, TIMING, PROBABILITY
 const uint8_t kLvFilterFields = 2;  // FREQ, RESON
@@ -83,10 +85,12 @@ inline int16_t lvWaveHeight(float value_, bool invert_, float depth_, int16_t am
 }
 
 // The table value at a position of the cycle (0..1, wraps), table_ with size_ entries.
-inline float lvTableAt(const float* table_, uint16_t size_, float frac_) {
+// With pulseWidth_ not 0 the wave is a pulse of that width (LfoMod.h, the SQR type) and the table is not read.
+inline float lvTableAt(const float* table_, uint16_t size_, float frac_, uint8_t pulseWidth_ = 0) {
     if ((table_ == nullptr) || (size_ == 0)) return 0.5f;
     if (!(frac_ >= 0.0f)) frac_ = 0.0f;
     uint32_t i = static_cast<uint32_t>(frac_ * static_cast<float>(size_));
+    if (pulseWidth_ != 0) return lfoPulseValue(static_cast<uint16_t>(i % size_), size_, pulseWidth_);
     return table_[i % size_];
 }
 

@@ -146,6 +146,50 @@ int main() {
         }
         CHECK(std::fabs(lfoShiftCounter(100.0f, 800) - 900.0f) < 1e-3f && std::fabs(lfoShiftCounter(100.0f, -800) - 2500.0f) < 1e-3f && lfoShiftCounter(5.5f, 0) == 5.5f, "ordinary shifts");
     }
+    {   // The pulse width of the SQR type: the part of the cycle that is high.
+        CHECK(kLfoTypePulse == 3, "SQR is type 3");
+        CHECK(lfoWidthClamp(0) == 50 && lfoWidthClamp(100) == 50 && lfoWidthClamp(255) == 50 && lfoWidthClamp(1) == 1 && lfoWidthClamp(99) == 99 && lfoWidthClamp(37) == 37, "widths are kept in 1..99, else 50");
+        // 50 is the old square table entry for entry: 1.0 for the first 1600 of 3200, then 0.0.
+        bool oldSquare = true;
+        for (uint16_t i = 0; i < 3200; i++) oldSquare = oldSquare && (lfoPulseValue(i, 3200, 50) == ((i < 1600) ? 1.0f : 0.0f));
+        CHECK(oldSquare, "width 50 is the old square");
+        for (uint8_t w : {1, 5, 10, 25, 33, 50, 66, 75, 90, 99}) {
+            uint16_t high = 0;
+            bool oneRun = true;  // high first, then low: one edge
+            for (uint16_t i = 0; i < 3200; i++) {
+                const float v = lfoPulseValue(i, 3200, w);
+                high = static_cast<uint16_t>(high + (v == 1.0f ? 1 : 0));
+                if ((i > 0) && (v > lfoPulseValue(i - 1, 3200, w))) oneRun = false;
+                CHECK(v == 0.0f || v == 1.0f, "only 0 and 1");
+            }
+            CHECK(high == static_cast<uint16_t>(w * 32), "width %u: %u entries high", w, high);
+            CHECK(oneRun, "width %u: high first, then low", w);
+        }
+        CHECK(lfoPulseValue(0, 3200, 1) == 1.0f && lfoPulseValue(31, 3200, 1) == 1.0f && lfoPulseValue(32, 3200, 1) == 0.0f, "the narrowest pulse is 32 entries");
+        CHECK(lfoPulseValue(3199, 3200, 99) == 0.0f && lfoPulseValue(3167, 3200, 99) == 1.0f, "the widest pulse leaves 32 entries low");
+        // The file block.
+        uint8_t widths[kLfoWidthFileLfos] = {50, 1, 99, 25, 75, 10, 90, 33, 66, 5};
+        uint8_t block[kLfoWidthFileSize];
+        lfoWidthWriteBlock(widths, block);
+        CHECK(kLfoWidthFileSize == 14 && block[0] == 'L' && block[1] == 'P' && block[2] == 'W' && block[3] == 1, "LPW header and size");
+        uint8_t back[kLfoWidthFileLfos] = {0};
+        CHECK(lfoWidthReadBlock(back, block, kLfoWidthFileSize) && memcmp(back, widths, sizeof back) == 0, "the block round trips");
+        uint8_t keep[kLfoWidthFileLfos];
+        memset(keep, 7, sizeof keep);
+        uint8_t bad[kLfoWidthFileSize];
+        memcpy(bad, block, sizeof bad);
+        bad[0] = 'X';
+        CHECK(!lfoWidthReadBlock(keep, bad, kLfoWidthFileSize) && keep[3] == 7, "wrong marker");
+        memcpy(bad, block, sizeof bad);
+        bad[3] = 2;
+        CHECK(!lfoWidthReadBlock(keep, bad, kLfoWidthFileSize) && keep[3] == 7, "unknown version");
+        CHECK(!lfoWidthReadBlock(keep, block, kLfoWidthFileSize - 1) && keep[3] == 7 && !lfoWidthReadBlock(keep, block, 0), "short or no block");
+        memcpy(bad, block, sizeof bad);
+        bad[4] = 0;
+        bad[5] = 200;
+        bad[6] = 100;
+        CHECK(lfoWidthReadBlock(keep, bad, kLfoWidthFileSize) && keep[0] == 50 && keep[1] == 50 && keep[2] == 50 && keep[3] == 25, "values out of range become 50");
+    }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

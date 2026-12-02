@@ -131,6 +131,26 @@ int main() {
         lcd.dump(name);
     }
 
+    // The pulse width: the plot of a pulse is high for its width's share of each cycle (the plot shows kLvPlotCycles cycles).
+    {
+        CHECK(lvTableAt(gTable[0], 3200, 0.10f, 25) == 1.0f && lvTableAt(gTable[0], 3200, 0.30f, 25) == 0.0f && lvTableAt(gTable[0], 3200, 0.74f, 75) == 1.0f && lvTableAt(gTable[0], 3200, 0.80f, 75) == 0.0f, "a pulse of 25 and of 75 percent");
+        CHECK(lvTableAt(gTable[2], 3200, 0.3f, 0) == gTable[2][960], "width 0: the table is read");
+        for (uint8_t w : {5, 25, 50, 75, 95}) {
+            FakeLcd lcd;
+            lcd.dirtyArea();
+            lvDrawPlotColumns(lcd, gTable[0], 3200, true, false, 100, 0, kLvPlotW - 1, w);
+            const uint16_t mid = kLvPlotY + kLvPlotH / 2;
+            const int16_t amp = kLvPlotH / 2 - 6;
+            int high = 0;
+            for (uint16_t x = 0; x < kLvPlotW; x++) {
+                if (pixelAt(lcd, kLvPlotX + x, mid - amp) == kGsCyan) high++;
+            }
+            const int expect = (kLvPlotW * w) / 100;
+            CHECK(std::abs(high - expect) <= 2 * kLvPlotCycles + 8, "width %u: %d columns high of %d (expected about %d)", w, high, kLvPlotW, expect);
+            if (w == 25) lcd.dump("lfo_pulse25");
+        }
+    }
+
     // The wave is where the numbers put it: a saw at full depth runs from the top left to the bottom right of the plot.
     {
         FakeLcd lcd;

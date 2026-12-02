@@ -5,8 +5,14 @@
 
 // An LFO's value now, 0..1 with 0.5 in the middle, as every reader of the LFOs takes it. INVERT turns the wave upside down
 // (it only turned the picture on the LFO page before; the sound did not follow).
+// The wave at an index of its table: the SQR type is a pulse of the LFO's WIDTH (LfoMod.h; at 50 it is the old square entry for entry),
+// the others read their table.
+static __attribute__((noinline)) float lfoWaveValue(const Lfo& lfo_, uint16_t index_) {  // read at each hit, not per sample: one copy, not one in each of the ten callers
+    return (lfo_.type == kLfoTypePulse) ? lfoPulseValue(index_, kLfoTableSize, lfo_.width) : kLfoDataLibrary[lfo_.type][index_];
+}
+
 static inline float lfoTableValue(const Lfo& lfo_) {
-    const float v = kLfoDataLibrary[lfo_.type][lfoTableIndex(lfo_.sampleCounter)];  // always inside the table, whatever moment the counter is read at
+    const float v = lfoWaveValue(lfo_, lfoTableIndex(lfo_.sampleCounter));  // always inside the table, whatever moment the counter is read at
     return lfo_.invert ? 1.0f - v : v;
 }
 
@@ -3710,7 +3716,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
     SubEffect& subEffect_1 = effect[1].subEffect[type_1];
 
     // INPUT VALIDATION: reject LFO/Layer edits when no target is selected.
-    if ((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH) && (selectedLfoNum == -1)) return;
+    if ((((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH)) || (encoder[encoderNum_].function == ENC_LFO_WIDTH)) && (selectedLfoNum == -1)) return;
     if ((encoder[encoderNum_].function >= ENC_INST_0_INST) && (encoder[encoderNum_].function <= ENC_SONG_VELOCITY) && (selectedLayerNum == -1)) return;
 
     // 2. PARAMETER INCREMENT DISPATCH
@@ -4186,6 +4192,11 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
                 lfo_setDepth(selectedLfoNum, lfoLibrary[selectedLfoNum].depth + 1);
             break;
 
+        case ENC_LFO_WIDTH:  // the pulse width counts for the SQR type only
+            if ((lfoLibrary[selectedLfoNum].type == kLfoTypePulse) && (lfoLibrary[selectedLfoNum].width < kLfoWidthMax))
+                lfo_setWidth(selectedLfoNum, static_cast<uint8_t>(lfoLibrary[selectedLfoNum].width + 1));
+            break;
+
             // Layer inst functions
 
         case ENC_INST_0_INST:
@@ -4424,7 +4435,7 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
     SubEffect& subEffect_1 = effect[1].subEffect[type_1];
 
     // INPUT VALIDATION: reject LFO/Layer edits when no target is selected.
-    if ((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH) && (selectedLfoNum == -1)) return;
+    if ((((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH)) || (encoder[encoderNum_].function == ENC_LFO_WIDTH)) && (selectedLfoNum == -1)) return;
     if ((encoder[encoderNum_].function >= ENC_INST_0_INST) && (encoder[encoderNum_].function <= ENC_SONG_VELOCITY) && (selectedLayerNum == -1)) return;
 
     // 2. PARAMETER DECREMENT DISPATCH
@@ -4868,6 +4879,11 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_LFO_DEPTH:
             if (lfoLibrary[selectedLfoNum].depth > kMinLfoDepth)
                 lfo_setDepth(selectedLfoNum, lfoLibrary[selectedLfoNum].depth - 1);
+            break;
+
+        case ENC_LFO_WIDTH:
+            if ((lfoLibrary[selectedLfoNum].type == kLfoTypePulse) && (lfoLibrary[selectedLfoNum].width > kLfoWidthMin))
+                lfo_setWidth(selectedLfoNum, static_cast<uint8_t>(lfoLibrary[selectedLfoNum].width - 1));
             break;
 
             // Layer inst functions
@@ -7148,6 +7164,7 @@ void Controller::file_readNotes(const char* fileName_) {
     dubClear(dubMix);  // a song without a DUB block plays as CHAIN
     chInitSettings();  // and without a CHN block no layer has a channel strip
     euclid_resetSettings();  // and without an EUC block every layer has the default EUCLID settings
+    for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfoLibrary[i].width = kInitialLfoWidth;  // and without an LPW block every pulse is a square (50)
     genClear(genMix);  // and without a GEN block it has no generators and no hiss
     rhythm.quantizeStrength = kQuantizeStrengthDefault;  // and without a QNT block recording snaps fully, as before
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // and without an LFD block no LFO is on a filter
@@ -7230,6 +7247,15 @@ void Controller::file_readNotes(const char* fileName_) {
                                                 uint8_t eubData[kEuclidBankFileSize] = {0};
                                                 UINT eubGot = 0;
                                                 if (f_read(&sd.file, eubData, kEuclidBankFileSize, &eubGot) == FR_OK) euclidBankReadBlock(euclidSet, eubData, static_cast<uint16_t>(eubGot), kEuclidGridCount, kInitialQuantize);
+                                                // The LPW block follows the EUB block (LfoMod.h): the pulse width of each LFO.
+                                                if (eubGot == kEuclidBankFileSize) {
+                                                    uint8_t lpwData[kLfoWidthFileSize] = {0};
+                                                    UINT lpwGot = 0;
+                                                    uint8_t widths[kLfoWidthFileLfos];
+                                                    if ((f_read(&sd.file, lpwData, kLfoWidthFileSize, &lpwGot) == FR_OK) && lfoWidthReadBlock(widths, lpwData, static_cast<uint16_t>(lpwGot))) {
+                                                        for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfo_setWidth(i, widths[i]);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -7254,7 +7280,11 @@ uint32_t Controller::file_dubCrc(uint32_t crc_) {
     euclidWriteBlock(partA, eucData);
     uint8_t eubData[kEuclidBankFileSize];  // every part's settings count: an edit in part C must make autosave write
     euclidBankWriteBlock(euclidSet, eubData);
-    return autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize), eubData, kEuclidBankFileSize);
+    uint8_t widths[kLfoWidthFileLfos];  // and the pulse widths
+    for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
+    uint8_t lpwData[kLfoWidthFileSize];
+    lfoWidthWriteBlock(widths, lpwData);
+    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize), eubData, kEuclidBankFileSize), lpwData, kLfoWidthFileSize);
 }
 
 SdResult Controller::sd_saveFile(uint8_t fileNum_) {
@@ -7348,6 +7378,12 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t eubData[kEuclidBankFileSize];
             euclidBankWriteBlock(euclidSet, eubData);
             out.write(eubData, kEuclidBankFileSize);
+            // and the LPW block after the EUB block (LfoMod.h): the pulse width of each LFO
+            uint8_t widths[kLfoWidthFileLfos];
+            for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
+            uint8_t lpwData[kLfoWidthFileSize];
+            lfoWidthWriteBlock(widths, lpwData);
+            out.write(lpwData, kLfoWidthFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -7521,12 +7557,19 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                 // and then every strip starts with every block off, as a kit sets everything else of the layers it holds.
                 ChSettings kitStrips[kLayerLibrarySize];
                 bool kitStripsRead = false;
+                uint8_t kitLfoWidths[kLfoWidthFileLfos];  // the LPW block follows the CHN block (LfoMod.h): the pulse width of each LFO
+                bool kitLfoWidthsRead = false;
                 {
                     uint8_t chnData[kChFileSize];
                     char eofRead[3] = {0, 0, 0};
                     UINT eofGot = 0, chnGot = 0;
                     if ((errorCount == 0) && (f_read(&sd.file, eofRead, 3, &eofGot) == FR_OK) && (eofGot == 3) && (f_read(&sd.file, chnData, kChFileSize, &chnGot) == FR_OK)) {
                         kitStripsRead = chReadBlock(kitStrips, chnData, static_cast<uint16_t>(chnGot));
+                        if (chnGot == kChFileSize) {
+                            uint8_t lpwData[kLfoWidthFileSize] = {0};
+                            UINT lpwGot = 0;
+                            if (f_read(&sd.file, lpwData, kLfoWidthFileSize, &lpwGot) == FR_OK) kitLfoWidthsRead = lfoWidthReadBlock(kitLfoWidths, lpwData, static_cast<uint16_t>(lpwGot));
+                        }
                     }
                 }
                 f_close(&sd.file);
@@ -7648,6 +7691,8 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                     // Channel strips: the kit's, or every block off for a kit without them (older firmware)
                     if (kitStripsRead) chPublishSettings(kitStrips);
                     else chInitSettings();
+                    // LFO pulse widths: the kit's, or 50 (a square) for a kit without them
+                    for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfo_setWidth(i, kitLfoWidthsRead ? kitLfoWidths[i] : kLfoWidthDefault);
 
                     // 5.4 ASSET REFERENCE EXTRACTION
                     // Extract instrument/sample names and activation markers per layer.
@@ -8003,6 +8048,12 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
             uint8_t chnData[kChFileSize];
             chWriteBlock(chSettings, chnData);
             out.write(chnData, kChFileSize);
+            // and the LPW block after the CHN block (LfoMod.h): the pulse width of each LFO
+            uint8_t widths[kLfoWidthFileLfos];
+            for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
+            uint8_t lpwData[kLfoWidthFileSize];
+            lfoWidthWriteBlock(widths, lpwData);
+            out.write(lpwData, kLfoWidthFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -12602,6 +12653,7 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
 
     uint8_t phaseOffset = kLfoPhaseDataLibrary[lfo.phase].graphStart;
     uint16_t centerY = kGraphLfoY + 29;
+    const uint8_t highColumns = static_cast<uint8_t>((static_cast<uint16_t>(lfoWidthClamp(lfo.width)) * 60u + 50u) / 100u);  // columns of the 60 that the pulse is high
 
     // 1. Draw bipolar graph
     lcd.setBackColor(BLACK);
@@ -12609,6 +12661,7 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
     for (uint8_t i = 0; i < 60; i++) {
         uint8_t dataIdx = (i + phaseOffset) % 60;
         int8_t rawValue = kLfoGraphDataLibrary[lfoGraph][dataIdx];
+        if (lfo.active && (lfo.type == kLfoTypePulse)) rawValue = (dataIdx < highColumns) ? static_cast<int8_t>(-30) : static_cast<int8_t>(30);  // the pulse of its width: high first (up is negative)
 
         // vertical flip implementation
         int16_t scaledValue = lfo.invert ? -rawValue : rawValue;
@@ -12643,12 +12696,20 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
         rateStr = "--- ";
     }
 
-    // 3. Render Rate metadata (left side)
+    // 3. Render Rate metadata (left side); for the SQR type the PULSE WIDTH instead (the third encoder of the top row sets it)
     lcd.setForeColor(WHITE);
     lcd.setAlignment(LEFT);
-    lcd.drawText(rateStr, 3, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
-    lcd.setForeColor(GRAY_75);
-    lcd.drawText("BAR", 3, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);
+    if (lfo.type == kLfoTypePulse) {
+        char widthBuf[8];
+        snprintf(widthBuf, sizeof widthBuf, "%3u%%", static_cast<unsigned>(lfoWidthClamp(lfo.width)));
+        lcd.drawText(widthBuf, 4, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
+        lcd.setForeColor(CYAN);
+        lcd.drawText("WIDTH", 5, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);
+    } else {
+        lcd.drawText(rateStr, 3, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
+        lcd.setForeColor(GRAY_75);
+        lcd.drawText("BAR   ", 6, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);  // (six characters: it also clears the WIDTH label)
+    }
 
     // 4. Render Duration metadata (right side)
     lcd.setForeColor(WHITE);
@@ -20102,6 +20163,7 @@ void Controller::lfo_reset(uint8_t lfoNum_) {
     lfo_setPhase(lfoNum_, kInitialLfoPhase);
     lfo_setInvert(lfoNum_, kInitialLfoInvert);
     lfo_setDepth(lfoNum_, kInitialLfoDepth);
+    lfo_setWidth(lfoNum_, kInitialLfoWidth);
 }
 
 void Controller::lfo_menuRight() {
@@ -20277,6 +20339,13 @@ void Controller::lfo_setType(uint8_t lfoNum_, uint8_t type_) {
     }
 }
 
+void Controller::lfo_setWidth(uint8_t lfoNum_, uint8_t width_) {
+    /// @brief Sets the pulse width (percent of the cycle that is high) of an LFO; it counts for the SQR type only. A value out of range becomes 50.
+    if (lfoNum_ >= kLfoLibrarySize) return;
+    lfoLibrary[lfoNum_].width = lfoWidthClamp(width_);
+    if ((menu == LFO_MENU) && (lfoNum_ == selectedLfoNum)) lcd_drawLfo_GraphData(lfoNum_);
+}
+
 void Controller::lfo_setRate(uint8_t lfoNum_, uint8_t rate_) {
     /// @brief Sets LFO rate and recalculates sample increment.
     if ((lfoNum_ >= kLfoLibrarySize) || (rate_ > kMaxLfoRate)) return;  // a value from a file indexes the LFO tables
@@ -20370,6 +20439,7 @@ void Controller::lfo_copy() {
         lfoCopy.rate = lfo.rate;
         lfoCopy.phase = lfo.phase;
         lfoCopy.depth = lfo.depth;
+        lfoCopy.width = lfo.width;
     }
 }
 
@@ -20386,6 +20456,7 @@ void Controller::lfo_paste() {
         lfo_setRate(selectedLfoNum, lfoCopy.rate);
         lfo_setPhase(selectedLfoNum, lfoCopy.phase);
         lfo_setDepth(selectedLfoNum, lfoCopy.depth);
+        lfo_setWidth(selectedLfoNum, lfoCopy.width);
     }
 }
 
@@ -25239,6 +25310,7 @@ uint32_t Controller::lfoViewState() const {
         mix(l.phase);
         mix(l.depth);
         mix(l.invert ? 1u : 0u);
+        mix(l.width);
     }
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         const Layer& y = layerLibrary[i];
@@ -25274,21 +25346,22 @@ void Controller::lcd_drawLfoViewData() {
     for (uint8_t n = 0; n < kLfoLibrarySize; n++) {
         const Lfo& l = lfoLibrary[n];
         const uint16_t count = lvCollect(static_cast<uint8_t>(n + 1), layerLfo, kLayerLibrarySize, filterLfo, uses, kLvMaxUses);
-        lvDrawRow(g, n, n == sel, l.active, count, kLfoDataLibrary[l.type], kLfoTableSize, l.invert, l.depth);
+        lvDrawRow(g, n, n == sel, l.active, count, kLfoDataLibrary[l.type], kLfoTableSize, l.invert, l.depth, (l.type == kLfoTypePulse) ? l.width : static_cast<uint8_t>(0));
     }
     const Lfo& lfo = lfoLibrary[sel];
     LvInfo info;
     memset(&info, 0, sizeof info);
     info.number = static_cast<uint8_t>(sel + 1);
     info.active = lfo.active;
-    snprintf(info.type, sizeof info.type, "%s", lfoTrimmed(kLfoTypeDataLibrary[lfo.type].nameLongR));
+    if (lfo.type == kLfoTypePulse) snprintf(info.type, sizeof info.type, "%s W%u", lfoTrimmed(kLfoTypeDataLibrary[lfo.type].nameLongR), static_cast<unsigned>(lfo.width));  // SQUARE W25: a pulse of 25 percent
+    else snprintf(info.type, sizeof info.type, "%s", lfoTrimmed(kLfoTypeDataLibrary[lfo.type].nameLongR));
     snprintf(info.rate, sizeof info.rate, "%s", kLfoRateDataLibrary[lfo.rate].nameShortR);
     snprintf(info.phase, sizeof info.phase, "%s", kLfoPhaseDataLibrary[lfo.phase].nameShortR);
     info.depth = lfo.depth;
     info.invert = lfo.invert;
     lvDrawTitle(g, info);
     lvDrawPlotFrame(g);
-    lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, 0, kLvPlotW - 1);
+    lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, 0, kLvPlotW - 1, (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     const uint16_t total = lvCollect(static_cast<uint8_t>(sel + 1), layerLfo, kLayerLibrarySize, filterLfo, uses, kLvMaxUses);
     lvDrawUsed(g, uses, layerNames, total, lfo.active);
     lfoDotDrawn = -1;  // the plot is new: no dot on it
@@ -25309,9 +25382,9 @@ void Controller::lcd_drawLfoViewPlay() {
     if (column == lfoDotDrawn) return;
     if (lfoDotDrawn >= 0) {  // the wave back under the old dot and its line
         const int16_t from = (lfoDotDrawn > 4) ? static_cast<int16_t>(lfoDotDrawn - 4) : static_cast<int16_t>(0);
-        lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, static_cast<uint16_t>(from), static_cast<uint16_t>(lfoDotDrawn + 4));
+        lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, static_cast<uint16_t>(from), static_cast<uint16_t>(lfoDotDrawn + 4), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     }
-    if (column >= 0) lvDrawDot(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column));
+    if (column >= 0) lvDrawDot(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     lfoDotDrawn = column;
 }
 
@@ -25950,7 +26023,8 @@ void Controller::lfo_updateModules() {
         if ((slot_ == 0) || !lfoLibrary[slot_ - 1].active) return false;
         const Lfo& lfo = lfoLibrary[slot_ - 1];
         const uint16_t at = lfoTableIndex(lfo.sampleCounter);  // the counter may be read between the interrupt's increment and its wrap
-        d_ = lfo.invert ? 1.0f - kLfoDataLibrary[lfo.type][at] : kLfoDataLibrary[lfo.type][at];
+        const float wave = lfoWaveValue(lfo, at);
+        d_ = lfo.invert ? 1.0f - wave : wave;
         dep_ = kNumberDataLibrary[lfo.depth].stdMultiplier;
         return true;
     };

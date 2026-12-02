@@ -1369,6 +1369,7 @@ typedef enum {
     ENC_STAGE_WIDTH                                 = 0xA4,
     ENC_STAGE_BASS                                  = 0xA5,
     ENC_STAGE_SPREAD                                = 0xA6,
+    ENC_LFO_WIDTH                                   = 0xA7,  // LFO page: the pulse width of the SQR type (LfoMod.h); the third field of the top row, beside the wave
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1403,7 +1404,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // REVERB_MENU = 0x0D
     {ENC_REVERB_ACTIVE, ENC_REVERB_SIZE, ENC_REVERB_DECAY, ENC_REVERB_DAMPING, ENC_REVERB_PREDELAY, ENC_REVERB_SURROUND, ENC_REVERB_DRY, ENC_REVERB_WET},
     // LFO_MENU = 0x0E
-    {ENC_LFO_ACTIVE, ENC_LFO_TYPE, ENC_FNC_OFF, ENC_FNC_OFF, ENC_LFO_RATE, ENC_LFO_PHASE, ENC_LFO_INVERT, ENC_LFO_DEPTH},
+    {ENC_LFO_ACTIVE, ENC_LFO_TYPE, ENC_LFO_WIDTH, ENC_FNC_OFF, ENC_LFO_RATE, ENC_LFO_PHASE, ENC_LFO_INVERT, ENC_LFO_DEPTH},
     // LAYER_INST_0_MENU = 0x0F
     {ENC_INST_0_INST, ENC_INST_0_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_0_LEVEL, ENC_INST_0_PITCH, ENC_INST_0_DIRECT, ENC_INST_0_RESOL},
     // LAYER_INST_1_MENU = 0x10
@@ -1651,7 +1652,8 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_STAGE_PAN,           ENC_RES_M, "PAN       ", "STAGE ", "   ", false},
     {ENC_STAGE_WIDTH,         ENC_RES_M, "WIDTH     ", "STAGE ", "  %", false},
     {ENC_STAGE_BASS,          ENC_RES_M, "BASS MONO ", "STAGE ", " HZ", false},
-    {ENC_STAGE_SPREAD,        ENC_RES_M, "SPREAD    ", "STAGE ", "  %", false}
+    {ENC_STAGE_SPREAD,        ENC_RES_M, "SPREAD    ", "STAGE ", "  %", false},
+    {ENC_LFO_WIDTH,           ENC_RES_F, "WIDTH     ", "LFO   ", "  %", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -6272,6 +6274,7 @@ const uint8_t kInitialLfoRate                       = 5;
 const uint8_t kInitialLfoPhase                      = 0;
 const bool kInitialLfoInvert                        = false;
 const uint8_t kInitialLfoDepth                      = 100;
+const uint8_t kInitialLfoWidth                      = 50;   // the pulse width of the SQR type, percent of the cycle (LfoMod.h)
 
 const float kLfoSampleSize                          = 3200;
 
@@ -6371,6 +6374,7 @@ struct Lfo {
     uint8_t phase                                   = kInitialLfoPhase;
     uint8_t invert                                  = kInitialLfoInvert;
     uint8_t depth                                   = kInitialLfoDepth;
+    uint8_t width                                   = kInitialLfoWidth;  // the SQR type's pulse width in percent (LfoMod.h); the other types ignore it
 
     float sampleStart                               = 0;
     float sampleCounter                             = 0;
@@ -6801,6 +6805,7 @@ struct LfoCopy {
     uint8_t rate                                    = kInitialLfoRate;
     uint8_t phase                                   = kInitialLfoPhase;
     uint8_t depth                                   = kInitialLfoDepth;
+    uint8_t width                                   = kInitialLfoWidth;
 };
 
 struct LayerInstCopy {

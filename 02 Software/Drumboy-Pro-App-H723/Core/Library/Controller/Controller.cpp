@@ -17,6 +17,7 @@ static Bank layerSongScratch;
 
 // Layer's beats when the EUCLID page was opened: the base for MERGE and what CLEAR restores.
 static Bank euclidSnapshot;
+static_assert(kBankLibrarySize == kEuclidBanks, "one set of EUCLID settings per song part (Euclid.h)");
 
 // The reverb's 72 KB (its delay lines) live in the DTCM RAM, not in the Controller object: the main RAM (RAM_D1)
 // had 1.4 KB left, no DMA touches the reverb, and the DTCM is also faster than the cached main RAM. main() zeroes
@@ -4275,8 +4276,9 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             break;
 
         case ENC_INST_2_STYLE: {
-            // ADD + turn: every layer gets the selected layer's new STYLE.
-            const bool style = !layerLibrary[selectedLayerNum].style;
+            // Turn right: STYLE ON; turn left: OFF (a turn of several clicks used to flip it once for every click and a half, so it often ended
+            // where it began). ADD + turn: every layer gets the same.
+            const bool style = true;
             if (keyboard.shiftKeyPress) {
                 for (uint8_t i = 0; i < kLayerLibrarySize; i++) layerInst_setStyle(i, style);
             } else {
@@ -4958,8 +4960,9 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
             break;
 
         case ENC_INST_2_STYLE: {
-            // ADD + turn: every layer gets the selected layer's new STYLE.
-            const bool style = !layerLibrary[selectedLayerNum].style;
+            // Turn right: STYLE ON; turn left: OFF (a turn of several clicks used to flip it once for every click and a half, so it often ended
+            // where it began). ADD + turn: every layer gets the same.
+            const bool style = false;
             if (keyboard.shiftKeyPress) {
                 for (uint8_t i = 0; i < kLayerLibrarySize; i++) layerInst_setStyle(i, style);
             } else {
@@ -7180,7 +7183,10 @@ void Controller::file_readNotes(const char* fileName_) {
                 uint8_t eucData[kEuclidFileSize] = {0};
                 UINT eucGot = 0;
                 if (f_read(&sd.file, eucData, kEuclidFileSize, &eucGot) == FR_OK) {
-                    euclidReadBlock(euclidSet, eucData, static_cast<uint16_t>(eucGot), kEuclidGridCount, kInitialQuantize);
+                    {   // a song from before V1.22 has this one set per layer: every song part starts with it (the EUB block, further on, has them per part)
+                        EuclidSettings layerSets[kLayerLibrarySize];
+                        if (euclidReadBlock(layerSets, eucData, static_cast<uint16_t>(eucGot), kEuclidGridCount, kInitialQuantize)) euclidSpreadLayerSets(layerSets, euclidSet);
+                    }
                     // The GEN block follows the EUC block (Generator.h): each layer's generator and the hiss bed.
                     if (eucGot == kEuclidFileSize) {
                         uint8_t genData[kGenFileSize] = {0};
@@ -7219,6 +7225,12 @@ void Controller::file_readNotes(const char* fileName_) {
                                             ChSettings chnLoaded[kLayerLibrarySize];  // read aside, then published at once: the audio interrupt never sees half a song's strips
                                             if ((f_read(&sd.file, chnData, kChFileSize, &chnGot) != FR_OK) || !chReadBlock(chnLoaded, chnData, static_cast<uint16_t>(chnGot))) chInitSettings();
                                             else chPublishSettings(chnLoaded);
+                                            // The EUB block follows the CHN block (Euclid.h): each layer's EUCLID settings in each song part.
+                                            if (chnGot == kChFileSize) {
+                                                uint8_t eubData[kEuclidBankFileSize] = {0};
+                                                UINT eubGot = 0;
+                                                if (f_read(&sd.file, eubData, kEuclidBankFileSize, &eubGot) == FR_OK) euclidBankReadBlock(euclidSet, eubData, static_cast<uint16_t>(eubGot), kEuclidGridCount, kInitialQuantize);
+                                            }
                                         }
                                     }
                                 }
@@ -7236,9 +7248,13 @@ uint32_t Controller::file_dubCrc(uint32_t crc_) {
     /// @brief Feeds the DUB block (as written) into a CRC, so autosave sees mixer edits.
     uint8_t dubData[kDubFileSize];
     dubWrite(dubMix, dubData);
+    EuclidSettings partA[kLayerLibrarySize];
+    euclidSetsOfBank(euclidSet, 0, partA);
     uint8_t eucData[kEuclidFileSize];
-    euclidWriteBlock(euclidSet, eucData);
-    return autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize);
+    euclidWriteBlock(partA, eucData);
+    uint8_t eubData[kEuclidBankFileSize];  // every part's settings count: an edit in part C must make autosave write
+    euclidBankWriteBlock(euclidSet, eubData);
+    return autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize), eubData, kEuclidBankFileSize);
 }
 
 SdResult Controller::sd_saveFile(uint8_t fileNum_) {
@@ -7301,8 +7317,11 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t dubData[kDubFileSize];
             dubWrite(dubMix, dubData);
             out.write(dubData, kDubFileSize);
+            // (the EUC block carries part A for firmware that does not know the EUB block below)
+            EuclidSettings partA[kLayerLibrarySize];
+            euclidSetsOfBank(euclidSet, 0, partA);
             uint8_t eucData[kEuclidFileSize];
-            euclidWriteBlock(euclidSet, eucData);
+            euclidWriteBlock(partA, eucData);
             out.write(eucData, kEuclidFileSize);
             // and the GEN block after the EUC block (Generator.h): each layer's generator and the hiss bed
             uint8_t genData[kGenFileSize];
@@ -7325,6 +7344,10 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t chnData[kChFileSize];
             chWriteBlock(chSettings, chnData);
             out.write(chnData, kChFileSize);
+            // and the EUB block after the CHN block (Euclid.h): each layer's EUCLID settings in each song part
+            uint8_t eubData[kEuclidBankFileSize];
+            euclidBankWriteBlock(euclidSet, eubData);
+            out.write(eubData, kEuclidBankFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -22935,6 +22958,7 @@ void Controller::song_copyBank() {
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         memcpy(static_cast<void*>(&bankClipboard[i]), static_cast<const void*>(&layerLibrary[i].bankLibrary[activeSongBank]), sizeof(Bank));
     }
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidClipboard[i] = euclidSet[i][activeSongBank];  // the EUCLID settings follow the part
     bankCopyActive = true;
     bankCopySource = activeSongBank;
     if (menu == SONG_MENU) lcd_drawSongOverview();
@@ -22947,6 +22971,7 @@ void Controller::song_pasteBank() {
     /// copy) are dropped.
     if (bankCopyActive) undo_captureAllLayers(UNDO_BANK, activeSongBank);
     if (!bankCopyActive) return;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidSet[i][activeSongBank] = euclidClipboard[i];
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         memcpy(static_cast<void*>(&layerSongScratch), static_cast<const void*>(&bankClipboard[i]), sizeof(Bank));
         for (uint8_t b = 0; b < kBeatLibrarySize; b++) {
@@ -23118,7 +23143,7 @@ void Controller::euclid_select() {
     /// page). Nothing changes until a field is turned.
 
     if ((menu == EUCLID_MENU) || (selectedLayerNum == -1)) return;
-    euclid_loadSettings();  // this layer's own STEPS, HITS, ROTATE, GRID, MODE and ACCENTS
+    euclid_loadSettings();  // this layer's own STEPS, HITS, ROTATE, GRID, MODE and ACCENTS in this song part
     euclidSnapshot = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
     euclidBank = activeSongBank;
     euclidApplied = false;
@@ -23139,7 +23164,8 @@ void Controller::euclid_select() {
 void Controller::euclid_loadSettings() {
     /// @brief Takes the selected layer's EUCLID settings as the ones the page shows and edits.
     if ((selectedLayerNum < 0) || (selectedLayerNum >= kLayerLibrarySize)) return;
-    const EuclidSettings s = euclidSettingsClamp(euclidSet[selectedLayerNum], kEuclidGridCount, kInitialQuantize);
+    const uint8_t part = (activeSongBank < kBankLibrarySize) ? activeSongBank : static_cast<uint8_t>(0);  // the song part now playing or edited
+    const EuclidSettings s = euclidSettingsClamp(euclidSet[selectedLayerNum][part], kEuclidGridCount, kInitialQuantize);
     euclidSteps = s.steps;
     euclidHits = s.hits;
     euclidRotate = s.rotate;
@@ -23149,9 +23175,9 @@ void Controller::euclid_loadSettings() {
 }
 
 void Controller::euclid_storeSettings() {
-    /// @brief Keeps the settings the page shows as the selected layer's own.
+    /// @brief Keeps the settings the page shows as the selected layer's own in the song part the page works on.
     if ((selectedLayerNum < 0) || (selectedLayerNum >= kLayerLibrarySize)) return;
-    EuclidSettings& s = euclidSet[selectedLayerNum];
+    EuclidSettings& s = euclidSet[selectedLayerNum][(euclidBank < kBankLibrarySize) ? euclidBank : 0];
     s.steps = euclidSteps;
     s.hits = euclidHits;
     s.rotate = euclidRotate;
@@ -23161,8 +23187,28 @@ void Controller::euclid_storeSettings() {
 }
 
 void Controller::euclid_resetSettings() {
-    /// @brief Every layer back to the default set (a new song, or a file without the EUC block).
-    for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidSet[i] = EuclidSettings();
+    /// @brief Every layer, in every song part, back to the default set (a new song, or a file without the EUC block).
+    const EuclidSettings fresh;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+#pragma GCC unroll 1
+        for (uint8_t b = 0; b < kBankLibrarySize; b++) euclidSet[i][b] = fresh;
+    }
+}
+
+void Controller::euclid_bankChanged() {
+    /// @brief The song part changed while the EUCLID page is open (a chain step, SONG + a pad, a jump): the page shows the settings
+    /// this layer's pattern in the new part was made with, and works on that part's beats. Main loop only.
+    if ((selectedLayerNum < 0) || (selectedLayerNum >= kLayerLibrarySize)) return;
+    const uint8_t part = activeSongBank;  // one read: the sequencer interrupt moves the chain
+    if (part >= kBankLibrarySize) return;
+    euclidBank = part;
+    euclid_loadSettings();
+    euclidSnapshot = layerLibrary[selectedLayerNum].bankLibrary[part];
+    euclidApplied = false;
+    euclidDropped = 0;
+    lcd_drawEuclid_Data();
+    lcd_drawEuclidOverview();
+    viewDirty = true;
 }
 
 void Controller::euclid_apply() {
@@ -23422,6 +23468,7 @@ void Controller::lcd_updateLaneView() {
     /// @brief Main loop: keeps the open page's full-area view current (redrawn at most every 80 ms
     /// while knobs turn), moves its playhead, and gives the lanes back when such a page was left.
     chDsp.meterOn = (menu == STAGE_MENU);  // the audio measures each layer's correlation only while the stage page is open
+    if ((menu == EUCLID_MENU) && (euclidBank != activeSongBank)) euclid_bankChanged();  // another song part: its own EUCLID settings
     if (perfFillLatch && !((menu == SONG_MENU) && (songPage == 1))) perfFillLatch = false;  // the PERFORM page's FILL lasts while the page is open
     if (qnApply != QN_READY) {  // QUANTIZE NOW: armed for five seconds and for one set of choices; DONE lasts while they stay
         const bool here = (menu == RHYTHM_MENU);

@@ -375,12 +375,14 @@ class Controller {
     bool layerModKeyUsed;    // a layer pad was pressed while L, I or S was held (so its release is not a tap)
 
     // EUCLID page (settings kept while powered; the layer's beats from before are in euclidSnapshot)
-    // The page works on this copy; every layer keeps its own set in euclidSet (loaded when the page opens, stored
-    // on every turn, saved in the song file).
-    EuclidSettings euclidSet[kLayerLibrarySize];
+    // The page works on this copy; every layer keeps its own set for each song part (bank) in euclidSet (loaded when the page
+    // opens and when the song part changes, stored on every turn, saved in the song file: Euclid.h, the EUB block).
+    EuclidSettings euclidSet[kLayerLibrarySize][kBankLibrarySize];
+    EuclidSettings euclidClipboard[kLayerLibrarySize];  // the sets of the bank COPY picked up (they follow the bank to PASTE)
     void euclid_loadSettings();
     void euclid_storeSettings();
-    void euclid_resetSettings();
+    void euclid_resetSettings() __attribute__((noinline));  // 50 sets: one copy of the loop, not one in every caller
+    void euclid_bankChanged() __attribute__((noinline));
     uint8_t euclidSteps = 16;
     uint8_t euclidHits = 4;
     uint8_t euclidRotate = 0;

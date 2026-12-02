@@ -578,6 +578,20 @@ class Controller {
     uint8_t note_effectiveVelocity(const Beat& beat_) const;
     void note_step(EncoderFunc function_, bool up_);
     void note_clear();
+    // The step edit screen as an editor (V1.22): an edit cursor on the QUANTIZE grid (CURSOR field), ADD places a note at it, a pad of the
+    // selected layer does the same while the song is stopped and moves the cursor on, ENC + the CURSOR encoder moves the selected note,
+    // ENC + CLEAR deletes it. The cursor and the play position are drawn in a band of their own (NoteView.h).
+    uint16_t noteCursor = 0;                           // the edit cursor, an interval on the grid
+    bool noteMarkDrawn = false;                        // the band holds a drawing
+    int32_t noteMarkCursorX = -1, noteMarkPlayX = -1;  // where the cursor and the play line were drawn
+    bool noteMarkOnBeat = false;                       // the cursor was drawn over a note
+    uint32_t noteMarkMs = 0;                           // when the band was last drawn (the play line moves 25 times a second at most)
+    void note_cursorStep(bool up_);
+    void note_cursorToSelected();
+    void note_place();
+    void note_stepEntry();
+    void note_deleteBeat();
+    void lcd_drawNoteViewMarkers(bool force_);
     void lcd_drawNoteMenu();
     void lcd_drawNote_Data();
     void lcd_drawNoteOverview();

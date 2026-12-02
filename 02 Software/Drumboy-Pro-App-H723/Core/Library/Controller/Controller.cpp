@@ -1819,6 +1819,7 @@ void Controller::keyboard_action() {
                                 dubStripSel = layerNum;  // the DUB page edits the strip of the pad just pressed
                                 lcd_drawDub_Data();
                             }
+                            if ((menu == NOTE_MENU) && (static_cast<int8_t>(layerNum) == selectedLayerNum) && !playActive && !recordActive) note_stepEntry();  // step entry: the pad places a note at the cursor and moves it on
                             if (layerAudible(layerNum) && layer_canPlay(layerNum)) layer_playBeat(layerNum, 1.0f);
                             if (recordActive) {
                                 undo_captureRecord(layerNum, activeSongBank);
@@ -2392,6 +2393,13 @@ void Controller::keyboard_action() {
                                             }
                                             break;
 
+                                        case NOTE_MENU:
+                                            // Released without using another key or encoder, ADD places a note at the edit cursor (see KEY_ADD release).
+                                            layerSongAddArmed = true;
+                                            layerSongAddUsed = false;
+                                            layerBeatKeyStage = 0;
+                                            break;
+
                                         case LAYER_SONG_MENU:
                                             // Released without using another key or encoder, and before the long-press
                                             // patterns start, ADD inserts a beat (see KEY_ADD release).
@@ -2429,6 +2437,8 @@ void Controller::keyboard_action() {
                                     }
                                 } else if (keyboard.styleKeyPress) {
                                     layerInst_clearSolo();  // SOLO + CLEAR: every layer back
+                                } else if (keyboard.encKeyPress && (menu == NOTE_MENU)) {
+                                    note_deleteBeat();  // ENC + CLEAR on the NOTE page: the selected note goes (CLEAR alone resets its settings)
                                 } else {
                                     switch (menu) {
                                         case RHYTHM_MENU:
@@ -2618,6 +2628,7 @@ void Controller::keyboard_action() {
                             case KEY_ADD:
                                 // Short ADD press on Layer Song: insert one beat after the selected one.
                                 if (layerSongAddArmed && !layerSongAddUsed && (layerBeatKeyStage == 0) && (menu == LAYER_SONG_MENU) && (!alertFlag)) layerSong_insertBeat();
+                                else if (layerSongAddArmed && !layerSongAddUsed && (layerBeatKeyStage == 0) && (menu == NOTE_MENU) && (!alertFlag)) note_place();
                                 layerSongAddArmed = false;
                                 stopLongKeyTimer();
                                 keyboard.shiftKeyPress = false;
@@ -4361,6 +4372,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_NOTE_PROB:
         case ENC_NOTE_COND:
         case ENC_NOTE_NUDGE:
+        case ENC_NOTE_CURSOR:
             if (menu == NOTE_MENU) note_step(encoder[encoderNum_].function, true);
             break;
 
@@ -5050,6 +5062,7 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_NOTE_PROB:
         case ENC_NOTE_COND:
         case ENC_NOTE_NUDGE:
+        case ENC_NOTE_CURSOR:
             if (menu == NOTE_MENU) note_step(encoder[encoderNum_].function, false);
             break;
 
@@ -23580,6 +23593,8 @@ void Controller::lcd_updateLaneView() {
         lcd_drawLfoViewPlay();
     } else if (menu == STAGE_MENU) {
         lcd_drawStageViewPlay();
+    } else if ((menu == NOTE_MENU) && (noteViewKey != 0)) {
+        lcd_drawNoteViewMarkers(false);  // the cursor moved, or the play line
     }
 }
 
@@ -25796,6 +25811,7 @@ void Controller::lcd_drawNoteViewData() {
     lcd.setForeColor(GRAY_50);
     lcd.drawHLine(kNoteViewX - 2, kNoteViewVelBase + 1, kNoteViewWidth + 4);
     lcd.drawHLine(kNoteViewX - 2, kNoteViewChanceBase + 1, kNoteViewWidth + 4);
+    lcd_drawNoteViewMarkers(true);  // the edit cursor and the play position
 
     // 5. THE SELECTED BEAT IN WORDS (top right)
     char line[72];
@@ -26243,6 +26259,7 @@ void Controller::note_select() {
         selectedBeatNum = 0;
     }
 
+    note_cursorToSelected();
     preMenu = menu;
     preMenuTab = menuTab;
     menuTab = -1;  // every field has its own encoder
@@ -26277,7 +26294,12 @@ uint8_t Controller::note_effectiveVelocity(const Beat& beat_) const {
 void Controller::note_step(EncoderFunc function_, bool up_) {
     /// @brief Steps one NOTE field for the selected beat; with ADD held, VELOCITY, CHANCE and
     /// NUDGE move every beat of the bank by the same amount and CONDITION sets them all alike.
+    /// The CURSOR field works with or without notes (it is how the first one is placed).
 
+    if (function_ == ENC_NOTE_CURSOR) {
+        note_cursorStep(up_);
+        return;
+    }
     if (!note_validSelection()) {
         lcd_drawNote_Data();
         lcd_drawNoteOverview();
@@ -26293,6 +26315,7 @@ void Controller::note_step(EncoderFunc function_, bool up_) {
         lcd_drawBeat(selectedLayerNum, activeSongBank, static_cast<uint8_t>(selectedBeatNum), false);
         selectedBeatNum = up_ ? ((selectedBeatNum < last) ? selectedBeatNum + 1 : 0) : ((selectedBeatNum > 0) ? selectedBeatNum - 1 : last);
         lcd_drawBeat(selectedLayerNum, activeSongBank, static_cast<uint8_t>(selectedBeatNum), true);
+        noteCursor = bank.beatLibrary[selectedBeatNum].getStartInterval();  // the cursor goes with the selected note
     } else {
         const Beat& selected = bank.beatLibrary[selectedBeatNum];
         const uint8_t cond = noteCondStep(noteCondCode(selected.getNote()), up_);
@@ -26323,6 +26346,106 @@ void Controller::note_step(EncoderFunc function_, bool up_) {
     if (function_ != ENC_NOTE_BEAT) lcd_drawSong(selectedLayerNum, activeSongBank);  // the marks follow the edit
     lcd_drawNote_Data();
     lcd_drawNoteOverview();
+}
+
+void Controller::note_cursorToSelected() {
+    /// @brief The edit cursor goes to the selected note; in a bank without one it stays where it is (kept inside the song).
+    if (note_validSelection()) noteCursor = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank].beatLibrary[selectedBeatNum].getStartInterval();
+    if (noteCursor >= songInterval) noteCursor = 0;
+}
+
+void Controller::note_cursorStep(bool up_) {
+    /// @brief The CURSOR field: the edit cursor one point of the QUANTIZE grid on (wrapping at the ends of the song); a note at the new point
+    /// is selected. With the ENC key held it moves the selected note instead, one point and over other notes, and the cursor goes with it.
+    if (selectedLayerNum < 0) return;
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    if (keyboard.encKeyPress) {
+        if (!note_validSelection()) return;
+        layerSongScratch = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+        const int16_t moved = beatListMove(layerSongScratch, static_cast<uint8_t>(selectedBeatNum), up_, grid, songInterval);
+        if (moved < 0) return;  // nowhere to go
+        undo_capture(UNDO_MOVE, selectedLayerNum, activeSongBank);
+        layerSong_commitBank(moved);
+        note_cursorToSelected();
+    } else {
+        if (noteCursor >= songInterval) noteCursor = 0;
+        noteCursor = beatListStep(noteCursor, up_, grid, songInterval);
+        const int16_t at = beatListFind(layerLibrary[selectedLayerNum].bankLibrary[activeSongBank], noteCursor);
+        if (at != -1) selectedBeatNum = static_cast<int8_t>(at);
+    }
+    lcd_drawNote_Data();
+    lcd_drawNoteOverview();
+    viewDirty = true;
+}
+
+void Controller::note_place() {
+    /// @brief ADD tapped on the NOTE page: a plain note at the edit cursor, selected afterwards. A note already there is just selected; a full
+    /// bank says so.
+    if (selectedLayerNum < 0) return;
+    if (noteCursor >= songInterval) noteCursor = 0;
+    const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+    layerSongScratch = bank;
+    bool added = false;
+    const int16_t idx = beatListPlace(layerSongScratch, noteCursor, songInterval, added);
+    if (idx < 0) {
+        if (bank.lastActiveBeatNum >= static_cast<int16_t>(kBeatLibrarySize) - 1) textFullFlag = true;
+        return;
+    }
+    if (added) {
+        undo_capture(UNDO_MOVE, selectedLayerNum, activeSongBank);
+        layerSong_commitBank(idx);
+    } else {
+        selectedBeatNum = static_cast<int8_t>(idx);
+    }
+    lcd_drawNote_Data();
+    lcd_drawNoteOverview();
+    viewDirty = true;
+}
+
+void Controller::note_stepEntry() {
+    /// @brief Step entry: a pad of the selected layer pressed on the NOTE page with the song stopped places a note at the edit cursor (the
+    /// pad plays its sound as always) and moves the cursor one point on. The note just placed stays selected.
+    if (selectedLayerNum < 0) return;
+    note_place();
+    noteCursor = beatListStep(noteCursor, true, quantizeSpec(rhythm.quantize), songInterval);
+    lcd_drawNote_Data();
+    viewDirty = true;
+}
+
+void Controller::note_deleteBeat() {
+    /// @brief ENC + CLEAR on the NOTE page: removes the selected note (the one before it is selected afterwards). The cursor stays where the
+    /// note was, ready to place another.
+    if (!note_validSelection()) return;
+    const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+    const uint16_t start = bank.beatLibrary[selectedBeatNum].getStartInterval();
+    layerSongScratch = bank;
+    const int16_t next = beatListRemove(layerSongScratch, static_cast<uint8_t>(selectedBeatNum), songInterval);
+    undo_capture(UNDO_DELETE, selectedLayerNum, activeSongBank);
+    layerSong_commitBank(next);
+    noteCursor = start;
+    lcd_drawNote_Data();
+    lcd_drawNoteOverview();
+    viewDirty = true;
+}
+
+void Controller::lcd_drawNoteViewMarkers(bool force_) {
+    /// @brief The band of the step edit screen (NoteView.h): the edit cursor, a triangle (magenta over a note, white over an empty point), and
+    /// while the song plays the play position, a yellow line. Drawn again only when one of them moved, the line 25 times a second at most.
+    if ((selectedLayerNum < 0) || (songInterval == 0)) return;
+    if (noteCursor >= songInterval) noteCursor = 0;
+    const bool playing = playActive;
+    if (!force_ && playing && ((HAL_GetTick() - noteMarkMs) < 40)) return;
+    const bool onBeat = (beatListFind(layerLibrary[selectedLayerNum].bankLibrary[activeSongBank], noteCursor) != -1);
+    const int32_t cx = noteViewX(noteCursor, songInterval);
+    const int32_t px = playing ? static_cast<int32_t>(noteViewX(playInterval % songInterval, songInterval)) : -1;
+    if (!force_ && noteMarkDrawn && (cx == noteMarkCursorX) && (px == noteMarkPlayX) && (onBeat == noteMarkOnBeat)) return;
+    GsLcd g{lcd};
+    noteViewDrawBand(g, kGsBlack, cx, onBeat ? kGsMagenta : kGsWhite, px, kGsYellow);
+    noteMarkDrawn = true;
+    noteMarkCursorX = cx;
+    noteMarkPlayX = px;
+    noteMarkOnBeat = onBeat;
+    noteMarkMs = HAL_GetTick();
 }
 
 void Controller::note_clear() {
@@ -26356,7 +26479,9 @@ void Controller::lcd_drawNoteMenu() {
         lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_BEAT + f].sign, kMenuSignTextSize, kMenuSignBoxX[tab], kMenuSignBoxY[tab]);
     }
     lcd_setMenuHeaderState(CYAN);
-    lcd.drawText("          ", kMenuHeaderTextSize, kMenuHeaderX[7], kMenuHeaderY[7]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_CURSOR].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[7], kMenuHeaderY[7]);
+    lcd_setMenuSignState(CYAN);
+    lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[7], kMenuSignBoxY[7]);
     lcd_drawNote_Data();
     lcd_drawNoteOverview();
 }
@@ -26390,6 +26515,12 @@ void Controller::lcd_drawNote_Data() {
         const uint8_t tab = kNoteTab[f];
         lcd.drawText(text[f], kMenuDataTextSize, kMenuDataX[tab], kMenuDataY[tab]);
     }
+    // The CURSOR field: where the edit cursor is, bar.beat.16th, and whether a note is there
+    char cursorText[kMenuDataTextSize + 8], cursorPos[24];
+    if (noteCursor >= songInterval) noteCursor = 0;
+    beatListPosition(noteCursor, barInterval, measureInterval, cursorPos, sizeof cursorPos);
+    snprintf(cursorText, sizeof cursorText, "%10.10s", cursorPos);
+    lcd.drawText(cursorText, kMenuDataTextSize, kMenuDataX[7], kMenuDataY[7]);
 }
 
 void Controller::lcd_drawNoteOverview() {
@@ -26426,12 +26557,13 @@ void Controller::lcd_drawNoteOverview() {
     len = snprintf(line, sizeof(line), "VEL %u  %u%%  %s", static_cast<unsigned>(note_effectiveVelocity(beat)), static_cast<unsigned>(noteChancePercent(beat.getNote())), c);
     lcd.setForeColor(WHITE);
     if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + kLineStep);
-    len = snprintf(line, sizeof(line), "%u OF %d BEATS HAVE SETTINGS", static_cast<unsigned>(set), bank.lastActiveBeatNum + 1);
+    (void)set;  // (the count of notes with settings gave way to the keys of the editor)
+    len = snprintf(line, sizeof(line), "ADD: PLACE  ADD+TURN: ALL");
     lcd.setForeColor(GRAY_75);
     if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 2 * kLineStep);
-    len = snprintf(line, sizeof(line), "ADD+TURN: ALL BEATS");
+    len = snprintf(line, sizeof(line), "ENC+CURSOR: MOVE  F: FKEY");
     if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 3 * kLineStep);
-    len = snprintf(line, sizeof(line), "CLEAR: RESET  HOLD F: FKEY BEATS");
+    len = snprintf(line, sizeof(line), "CLEAR: RESET  ENC+CLEAR: DELETE");
     if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 4 * kLineStep);
 }
 

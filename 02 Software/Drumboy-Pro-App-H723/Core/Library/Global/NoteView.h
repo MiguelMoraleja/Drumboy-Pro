@@ -17,6 +17,34 @@ const uint16_t kNoteViewVelBase = 322, kNoteViewVelHeight = 100;      // bars ri
 const uint16_t kNoteViewChanceBase = 425, kNoteViewChanceHeight = 60;
 const uint16_t kNoteViewBlockWidth = 8, kNoteViewBarWidth = 6;         // plain beats
 
+// The edit cursor and the play position (V1.22): a band of their own between the condition dots (they end at 201) and the tallest velocity bar
+// (222), so drawing them never touches a beat's rows. The cursor is a triangle pointing up at its grid position, the play position a thin
+// yellow line over the band.
+const uint16_t kNoteViewBandY = 204, kNoteViewBandHeight = 16;
+const uint16_t kNoteViewCursorHeight = 10;  // the triangle's rows, from the tip down
+// Half the width of the triangle's row r (0 at the tip): 1, 1, 3, 3, 5, 5, 7, 7, 9, 9 pixels wide.
+inline uint16_t noteViewCursorHalfWidth(uint16_t row_) { return static_cast<uint16_t>(row_ / 2); }
+
+// Draws the band: clears it, then the play position line (when playX_ >= 0) and the edit cursor's triangle (when cursorX_ >= 0), centred on
+// the x of their grid point. G is the LCD (setBackColor, setForeColor, clearRect, fillRect); nothing is drawn outside the band.
+template <class G>
+inline void noteViewDrawBand(G& g, uint16_t backColor_, int32_t cursorX_, uint16_t cursorColor_, int32_t playX_, uint16_t playColor_) {
+    g.setBackColor(backColor_);
+    g.clearRect(static_cast<uint16_t>(kNoteViewX - 8), kNoteViewBandY, static_cast<uint32_t>(kNoteViewWidth + 16), kNoteViewBandHeight);
+    if (playX_ >= 0) {
+        g.setForeColor(playColor_);
+        g.fillRect(static_cast<uint16_t>(playX_), kNoteViewBandY, 2, kNoteViewBandHeight);
+    }
+    if (cursorX_ >= 0) {
+        g.setForeColor(cursorColor_);
+        g.fillRect(static_cast<uint16_t>(cursorX_), kNoteViewBandY, 1, 4);  // a stem up from the tip to the dots' row
+        for (uint16_t r = 0; r < kNoteViewCursorHeight; r++) {
+            const uint16_t hw = noteViewCursorHalfWidth(r);
+            g.fillRect(static_cast<uint16_t>(cursorX_ - hw), static_cast<uint16_t>(kNoteViewBandY + 4 + r), static_cast<uint32_t>(2 * hw + 1), 1);
+        }
+    }
+}
+
 // x of an interval (0 .. songInterval_) on the plot.
 inline uint16_t noteViewX(uint32_t interval_, uint32_t songInterval_) {
     if (songInterval_ == 0) return kNoteViewX;

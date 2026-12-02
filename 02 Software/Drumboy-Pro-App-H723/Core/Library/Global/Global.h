@@ -1370,6 +1370,7 @@ typedef enum {
     ENC_STAGE_BASS                                  = 0xA5,
     ENC_STAGE_SPREAD                                = 0xA6,
     ENC_LFO_WIDTH                                   = 0xA7,  // LFO page: the pulse width of the SQR type (LfoMod.h); the third field of the top row, beside the wave
+    ENC_NOTE_CURSOR                                 = 0xA8,  // NOTE page (the step edit screen as an editor): the edit cursor along the QUANTIZE grid; with the ENC key held it moves the selected note
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1427,7 +1428,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     {ENC_CHAIN_STEP, ENC_CHAIN_BANK, ENC_FNC_NONE, ENC_FNC_NONE, ENC_CHAIN_REPEATS, ENC_CHAIN_LENGTH, ENC_CHAIN_END, ENC_CHAIN_PLAY},
     // NOTE_MENU = 0x17
     // Tabs 2-3 show the selected note.
-    {ENC_NOTE_BEAT, ENC_NOTE_VEL, ENC_FNC_NONE, ENC_FNC_NONE, ENC_NOTE_PROB, ENC_NOTE_COND, ENC_NOTE_NUDGE, ENC_FNC_NONE},
+    {ENC_NOTE_BEAT, ENC_NOTE_VEL, ENC_FNC_NONE, ENC_FNC_NONE, ENC_NOTE_PROB, ENC_NOTE_COND, ENC_NOTE_NUDGE, ENC_NOTE_CURSOR},
     // DUB_MENU = 0x18
     // Top row: the selected strip. Bottom row: the desk.
     {ENC_DUB_LEVEL, ENC_DUB_BUS, ENC_DUB_ECHO, ENC_DUB_VERB, ENC_DUB_MODE, ENC_DUB_FEEDBACK, ENC_DUB_ECHORTN, ENC_DUB_VERBRTN},
@@ -1653,7 +1654,8 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_STAGE_WIDTH,         ENC_RES_M, "WIDTH     ", "STAGE ", "  %", false},
     {ENC_STAGE_BASS,          ENC_RES_M, "BASS MONO ", "STAGE ", " HZ", false},
     {ENC_STAGE_SPREAD,        ENC_RES_M, "SPREAD    ", "STAGE ", "  %", false},
-    {ENC_LFO_WIDTH,           ENC_RES_F, "WIDTH     ", "LFO   ", "  %", false}
+    {ENC_LFO_WIDTH,           ENC_RES_F, "WIDTH     ", "LFO   ", "  %", false},
+    {ENC_NOTE_CURSOR,         ENC_RES_F, "CURSOR    ", "NOTE  ", "   ", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");

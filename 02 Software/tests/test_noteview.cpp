@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "NoteView.h"
+#include "fakelcd.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(cond, ...)                                                    \
@@ -18,6 +19,67 @@ static int failures = 0, checks = 0;
     } while (0)
 
 int main() {
+    // The band of the edit cursor and the play position: below the condition dots and the rows of the beats, above the tallest velocity bar.
+    CHECK(kNoteViewBandY > kNoteViewDotY + 3 + 1, "the band is below the dots: %u", kNoteViewBandY);
+    CHECK(kNoteViewBandY + kNoteViewBandHeight < kNoteViewVelBase - kNoteViewVelHeight, "the band is above the velocity bars");
+    CHECK(kNoteViewBandY + kNoteViewBandHeight <= kNoteViewVelBase - kNoteViewVelHeight - 2, "and clear of them by two rows");
+    CHECK(kNoteViewBlockY + kNoteViewBlockHeight < kNoteViewBandY && kNoteViewDotY + 4 <= kNoteViewBandY, "and clear of the blocks and the dots (the clearing stops at the dots' bottom)");
+    CHECK(4 + kNoteViewCursorHeight <= kNoteViewBandHeight, "the triangle, 4 rows down in the band, fits");
+    {
+        uint16_t width = 0;
+        for (uint16_t r = 0; r < kNoteViewCursorHeight; r++) {
+            const uint16_t w = static_cast<uint16_t>(2 * noteViewCursorHalfWidth(r) + 1);
+            CHECK(w >= width && w <= 9 && (w % 2) == 1, "row %u is %u px", r, w);
+            width = w;
+        }
+        CHECK(noteViewCursorHalfWidth(0) == 0 && noteViewCursorHalfWidth(kNoteViewCursorHeight - 1) == 4, "from a point to nine pixels");
+    }
+    // The band drawn on a pixel buffer: only inside the band, the cursor at its point, the play line over it, and redrawing clears the old ones.
+    {
+        const uint32_t song = 6400;
+        for (uint32_t at : {0u, 1u, 800u, 3200u, 6399u}) {
+            FakeLcd lcd;
+            lcd.dirtyArea();
+            const int32_t cx = noteViewX(at, song), px = noteViewX((at + 1600) % song, song);
+            noteViewDrawBand(lcd, 0x0000, cx, 0xFFFF, px, 0xFFE0);
+            int outside = 0, inside = 0;
+            for (int y = 0; y < FakeLcd::H; y++) {
+                for (int x = 0; x < FakeLcd::W; x++) {
+                    if (!lcd.touched[y * FakeLcd::W + x]) continue;
+                    const bool in = (x >= kNoteViewX - 8) && (x < kNoteViewX + kNoteViewWidth + 8) && (y >= kNoteViewBandY) && (y < kNoteViewBandY + kNoteViewBandHeight);
+                    (in ? inside : outside)++;
+                }
+            }
+            CHECK(outside == 0 && inside > 0, "at %u: %d pixels outside the band", at, outside);
+            CHECK(lcd.pixels[(kNoteViewBandY + 4 + kNoteViewCursorHeight - 1) * FakeLcd::W + cx] == 0xFFFF, "the triangle's base is white at the cursor (%u)", at);
+            CHECK(lcd.pixels[(kNoteViewBandY + 4) * FakeLcd::W + cx] == 0xFFFF && lcd.pixels[(kNoteViewBandY + 1) * FakeLcd::W + cx] == 0xFFFF, "the tip and the stem");
+            CHECK(lcd.pixels[(kNoteViewBandY + 2) * FakeLcd::W + px] == 0xFFE0 || px == cx || px == cx - 1, "the play line is yellow at its point");
+            CHECK(lcd.offscreen == 0 && lcd.outsideArea == 0, "inside the lane area");
+            // Drawn again with the cursor moved and no play line: nothing is left of the first drawing (the band equals a fresh drawing of the second).
+            noteViewDrawBand(lcd, 0x0000, noteViewX(4000, song), 0xFFFF, -1, 0xFFE0);
+            FakeLcd fresh;
+            fresh.dirtyArea();
+            noteViewDrawBand(fresh, 0x0000, noteViewX(4000, song), 0xFFFF, -1, 0xFFE0);
+            bool same = true;
+            for (int y = kNoteViewBandY; y < kNoteViewBandY + kNoteViewBandHeight; y++) {
+                for (int x = kNoteViewX - 8; x < kNoteViewX + kNoteViewWidth + 8; x++) same = same && (lcd.pixels[y * FakeLcd::W + x] == fresh.pixels[y * FakeLcd::W + x]);
+            }
+            CHECK(same, "redrawing leaves no trace of the old cursor or play line (%u)", at);
+            if (at == 800) {
+                FakeLcd pic;
+                pic.dirtyArea();
+                noteViewDrawBand(pic, 0x0000, noteViewX(800, song), 0xFFFF, px, 0xFFE0);
+                pic.dump("noteview_band");
+            }
+        }
+        // No cursor, no play line: the band is clear.
+        FakeLcd e;
+        e.dirtyArea();
+        noteViewDrawBand(e, 0x0000, -1, 0xFFFF, -1, 0xFFE0);
+        int lit = 0;
+        for (int x = kNoteViewX; x < kNoteViewX + kNoteViewWidth; x++) lit += (e.pixels[(kNoteViewBandY + 8) * FakeLcd::W + x] != 0x0000) ? 1 : 0;
+        CHECK(lit == 0, "an empty band is black");
+    }
     // x positions
     CHECK(noteViewX(0, 3200) == kNoteViewX && noteViewX(3199, 3200) == kNoteViewX + 850, "x ends: %u", noteViewX(3199, 3200));
     CHECK(noteViewX(1600, 3200) == kNoteViewX + 425 && noteViewX(99999, 3200) == noteViewX(3199, 3200) && noteViewX(5, 0) == kNoteViewX, "x middle");

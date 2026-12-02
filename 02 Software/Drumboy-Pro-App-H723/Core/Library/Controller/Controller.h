@@ -586,6 +586,29 @@ class Controller {
     int32_t noteMarkCursorX = -1, noteMarkPlayX = -1;  // where the cursor and the play line were drawn
     bool noteMarkOnBeat = false;                       // the cursor was drawn over a note
     uint32_t noteMarkMs = 0;                           // when the band was last drawn (the play line moves 25 times a second at most)
+    // Automation (Automation.h): DROP, ECHO and REVERB events per layer and song part, recorded live, edited on the NOTE page, played by the tick
+    AutoSet autoSet;                                   // the events of every lane of every layer in every bank
+    AutoLaneData autoClipboard[kLayerLibrarySize][kAutoLanes];  // the lanes of the bank COPY picked up (they follow the bank to PASTE)
+    AutoRecorder autoRec;                              // the gestures held while REC runs
+    volatile uint8_t autoThrow[kLayerLibrarySize];     // the throws the automation holds now (THROW_ECHO, THROW_VERB), set by the sequencer's tick
+    volatile bool autoDrop[kLayerLibrarySize];         // the layers the automation holds back now: their notes are not played, what rings runs on
+    volatile bool autoBusy = false;                    // autoSet is being replaced (a song loads): the tick leaves it alone
+    uint8_t autoThrowPrev[kLayerLibrarySize];          // the throws held at the last look, to find the presses and the releases
+    uint8_t noteLane = 0;                              // the NOTE page edits: 0 the notes, 1 DROP, 2 ECHO, 3 REVERB
+    uint8_t noteAutoPoints = 4;                        // the length of the event ADD places, in points of the QUANTIZE grid
+    uint32_t noteAutoKey = 0;                          // what the lanes on the screen were drawn from
+    void auto_addEvent(uint8_t layer_, uint8_t bank_, uint8_t lane_, uint16_t start_, uint16_t end_);
+    void auto_recordTick();
+    void auto_recordThrows(const uint8_t* want_) __attribute__((noinline));
+    void layer_performMute(uint8_t layerNum_, bool mute_) __attribute__((noinline));  // called in loops over the layers: one copy
+    uint8_t auto_throwsNow(uint8_t layerNum_) const __attribute__((noinline));  // the throws open for a layer: held on the controller or by the automation
+    uint16_t auto_endAfter(uint16_t start_, uint8_t points_) const;
+    uint8_t auto_pointsOf(uint16_t start_, uint16_t end_) const;
+    uint32_t auto_laneKey() const __attribute__((noinline));
+    void auto_copyBank(bool toClipboard_) __attribute__((noinline));
+    void note_laneStep(bool up_);
+    void note_lengthStep(bool up_);
+    void lcd_drawNoteViewAuto(bool force_);
     void note_cursorStep(bool up_);
     void note_cursorToSelected();
     void note_place();

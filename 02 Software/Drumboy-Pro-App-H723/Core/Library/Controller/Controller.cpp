@@ -16,6 +16,17 @@ static inline float lfoTableValue(const Lfo& lfo_) {
     return lfo_.invert ? 1.0f - v : v;
 }
 
+// The automation block (Automation.h) goes to the file, to the autosave's CRC and back through these three plain functions.
+static void autoSinkToWriter(void* ctx_, const uint8_t* data_, size_t size_) { static_cast<SaveWriter*>(ctx_)->write(data_, static_cast<uint32_t>(size_)); }
+static void autoSinkToCrc(void* ctx_, const uint8_t* data_, size_t size_) {
+    uint32_t& crc = *static_cast<uint32_t*>(ctx_);
+    crc = autosaveCrc32(crc, data_, static_cast<uint32_t>(size_));
+}
+static bool autoSourceFromFile(void* ctx_, uint8_t* data_, size_t size_) {
+    UINT got = 0;
+    return (f_read(static_cast<FIL*>(ctx_), data_, static_cast<UINT>(size_), &got) == FR_OK) && (got == static_cast<UINT>(size_));
+}
+
 // Edited copy of the selected layer's bank. Beat-list edits (BeatList.h) are made here and
 // swapped in by layerSong_commitBank() with the sequencer interrupt held off, so playback
 // never sees a half-edited bank.
@@ -679,6 +690,7 @@ void Controller::update() {
 
         watchdog_stage(WD_STAGE_CC);  // (so that a stall here names itself in the crash record)
         midi_serviceCc();  // the controller's faders, knobs and buttons
+        auto_recordTick();  // what is held while REC runs, cut at the song end and closed at a stop
         watchdog_stage(WD_STAGE_LFO);
         lfo_updateModules();  // the LFOs on the filters
 
@@ -1769,7 +1781,7 @@ void Controller::keyboard_action() {
                         layerSongAddUsed = true;
                         layerModKeyUsed = true;
                         if (keyboard.muteKeyPress) {
-                            layerInst_setMute(layerNum, !layerLibrary[layerNum].mute);
+                            layer_performMute(layerNum, !layerLibrary[layerNum].mute);
                         } else if (keyboard.fillKeyPress) {
                             layerInst_setFill(layerNum, !layerLibrary[layerNum].fill);
                         } else if (keyboard.styleKeyPress) {
@@ -1799,7 +1811,7 @@ void Controller::keyboard_action() {
                             // Browsing samples: the pad replays the preview, not the loaded sample.
                         } else if ((menu == SONG_MENU) && (songPage == 1)) {
                             // The PERFORM page: a pad toggles its layer's MUTE (the pad does not play the sound).
-                            layerInst_setMute(layerNum, !layerLibrary[layerNum].mute);
+                            layer_performMute(layerNum, !layerLibrary[layerNum].mute);
                         } else {
                             if ((menu == RHYTHM_MENU) && (menuTab >= 5) && (qnLayer != layerNum)) {
                                 qnLayer = layerNum;  // QUANTIZE NOW: THIS LAYER is the layer of the pad just pressed (the pad still plays)
@@ -1819,7 +1831,7 @@ void Controller::keyboard_action() {
                                 dubStripSel = layerNum;  // the DUB page edits the strip of the pad just pressed
                                 lcd_drawDub_Data();
                             }
-                            if ((menu == NOTE_MENU) && (static_cast<int8_t>(layerNum) == selectedLayerNum) && !playActive && !recordActive) note_stepEntry();  // step entry: the pad places a note at the cursor and moves it on
+                            if ((menu == NOTE_MENU) && (static_cast<int8_t>(layerNum) == selectedLayerNum) && !playActive && !recordActive && (noteLane == 0)) note_stepEntry();  // step entry: the pad places a note at the cursor and moves it on
                             if (layerAudible(layerNum) && layer_canPlay(layerNum)) layer_playBeat(layerNum, 1.0f);
                             if (recordActive) {
                                 undo_captureRecord(layerNum, activeSongBank);
@@ -2283,7 +2295,7 @@ void Controller::keyboard_action() {
                                     }
                                 } else if (keyboard.muteKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-                                        if (!layerLibrary[i].mute) layerInst_setMute(i, true);
+                                        if (!layerLibrary[i].mute) layer_performMute(i, true);
                                     }
                                 } else if (keyboard.fillKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
@@ -2429,7 +2441,7 @@ void Controller::keyboard_action() {
                                     if (wasCrash) autosave_offerRestore();  // the crash note is read: now the autosave
                                 } else if (keyboard.muteKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-                                        if (layerLibrary[i].mute) layerInst_setMute(i, false);
+                                        if (layerLibrary[i].mute) layer_performMute(i, false);
                                     }
                                 } else if (keyboard.fillKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
@@ -4373,6 +4385,8 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_NOTE_COND:
         case ENC_NOTE_NUDGE:
         case ENC_NOTE_CURSOR:
+        case ENC_NOTE_LANE:
+        case ENC_NOTE_LENGTH:
             if (menu == NOTE_MENU) note_step(encoder[encoderNum_].function, true);
             break;
 
@@ -5063,6 +5077,8 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_NOTE_COND:
         case ENC_NOTE_NUDGE:
         case ENC_NOTE_CURSOR:
+        case ENC_NOTE_LANE:
+        case ENC_NOTE_LENGTH:
             if (menu == NOTE_MENU) note_step(encoder[encoderNum_].function, false);
             break;
 
@@ -7177,6 +7193,10 @@ void Controller::file_readNotes(const char* fileName_) {
     dubClear(dubMix);  // a song without a DUB block plays as CHAIN
     chInitSettings();  // and without a CHN block no layer has a channel strip
     euclid_resetSettings();  // and without an EUC block every layer has the default EUCLID settings
+    autoBusy = true;  // and without an AUT block nothing is automated
+    autoClearAll(autoSet);
+    autoRecReset(autoRec);
+    autoBusy = false;
     for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfoLibrary[i].width = kInitialLfoWidth;  // and without an LPW block every pulse is a square (50)
     genClear(genMix);  // and without a GEN block it has no generators and no hiss
     rhythm.quantizeStrength = kQuantizeStrengthDefault;  // and without a QNT block recording snaps fully, as before
@@ -7268,6 +7288,12 @@ void Controller::file_readNotes(const char* fileName_) {
                                                     if ((f_read(&sd.file, lpwData, kLfoWidthFileSize, &lpwGot) == FR_OK) && lfoWidthReadBlock(widths, lpwData, static_cast<uint16_t>(lpwGot))) {
                                                         for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfo_setWidth(i, widths[i]);
                                                     }
+                                                    // The AUT block follows the LPW block (Automation.h): the DROP, ECHO and REVERB events. A damaged one leaves the set empty.
+                                                    if (lpwGot == kLfoWidthFileSize) {
+                                                        autoBusy = true;  // the sequencer's tick leaves the set alone while it is replaced
+                                                        autoReadBlock(autoSet, autoSourceFromFile, &sd.file);
+                                                        autoBusy = false;
+                                                    }
                                                 }
                                             }
                                         }
@@ -7297,7 +7323,9 @@ uint32_t Controller::file_dubCrc(uint32_t crc_) {
     for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
     uint8_t lpwData[kLfoWidthFileSize];
     lfoWidthWriteBlock(widths, lpwData);
-    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize), eubData, kEuclidBankFileSize), lpwData, kLfoWidthFileSize);
+    uint32_t crc = autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize), eubData, kEuclidBankFileSize), lpwData, kLfoWidthFileSize);
+    autoWriteBlock(autoSet, autoSinkToCrc, &crc);  // and the automation
+    return crc;
 }
 
 SdResult Controller::sd_saveFile(uint8_t fileNum_) {
@@ -7397,6 +7425,8 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t lpwData[kLfoWidthFileSize];
             lfoWidthWriteBlock(widths, lpwData);
             out.write(lpwData, kLfoWidthFileSize);
+            // and the AUT block after the LPW block (Automation.h): the DROP, ECHO and REVERB events of every layer and song part
+            autoWriteBlock(autoSet, autoSinkToWriter, &out);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -14779,6 +14809,10 @@ void Controller::file_newAction() {
     chInitSettings();
     fileSlotCurrent = -1;  // a new song is in no slot
     euclid_resetSettings();
+    autoBusy = true;  // a new song: nothing is automated
+    autoClearAll(autoSet);
+    autoRecReset(autoRec);
+    autoBusy = false;
     genClear(genMix);
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // a new song has no LFO on a filter
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;
@@ -23043,6 +23077,7 @@ void Controller::song_copyBank() {
         memcpy(static_cast<void*>(&bankClipboard[i]), static_cast<const void*>(&layerLibrary[i].bankLibrary[activeSongBank]), sizeof(Bank));
     }
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidClipboard[i] = euclidSet[i][activeSongBank];  // the EUCLID settings follow the part
+    auto_copyBank(true);  // and so do the automation lanes
     bankCopyActive = true;
     bankCopySource = activeSongBank;
     if (menu == SONG_MENU) lcd_drawSongOverview();
@@ -23056,6 +23091,7 @@ void Controller::song_pasteBank() {
     if (bankCopyActive) undo_captureAllLayers(UNDO_BANK, activeSongBank);
     if (!bankCopyActive) return;
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidSet[i][activeSongBank] = euclidClipboard[i];
+    auto_copyBank(false);  // the automation lanes of the copy replace this part's
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         memcpy(static_cast<void*>(&layerSongScratch), static_cast<const void*>(&bankClipboard[i]), sizeof(Bank));
         for (uint8_t b = 0; b < kBeatLibrarySize; b++) {
@@ -25631,6 +25667,7 @@ uint32_t Controller::noteViewState() const {
     mix(activeSongBank);
     mix(songInterval);
     if (selectedLayerNum < 0) return h;
+    mix(auto_laneKey());  // the automation lanes and which one is chosen
     const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
     mix(static_cast<uint32_t>(bank.lastActiveBeatNum + 2));
     for (int16_t b = 0; b <= bank.lastActiveBeatNum; b++) {
@@ -25738,6 +25775,12 @@ void Controller::lcd_drawNoteViewData() {
         lcd.setForeColor(CYAN);
         lcd.drawText(title, static_cast<uint16_t>(strlen(title)), 30, kNoteViewTitleY);
         lcd.setFont(FONT_05x07);
+        lcd.setForeColor(GRAY_50);
+        {   // the keys of the editor, along the bottom
+            static const char kKeys[] = "ADD: PLACE   ENC+CURSOR: MOVE NOTE   ENC+CLEAR: DELETE   ADD+ENC+CLEAR: CLEAR LANE   CLEAR: RESET NOTE   LANE: NOTES DROP ECHO REVERB";
+            lcd.drawText(kKeys, static_cast<uint16_t>(sizeof kKeys - 1), 30, 430);
+        }
+        noteAutoKey = 0;  // the lanes are drawn new
         lcd.setForeColor(GRAY_75);
         lcd.drawText("BEAT", 4, 30, kNoteViewBlockY + 8);
         lcd.drawText("VEL", 3, 30, kNoteViewVelBase - 60);
@@ -25811,6 +25854,7 @@ void Controller::lcd_drawNoteViewData() {
     lcd.setForeColor(GRAY_50);
     lcd.drawHLine(kNoteViewX - 2, kNoteViewVelBase + 1, kNoteViewWidth + 4);
     lcd.drawHLine(kNoteViewX - 2, kNoteViewChanceBase + 1, kNoteViewWidth + 4);
+    lcd_drawNoteViewAuto(false);    // the automation lanes (drawn again only when they changed)
     lcd_drawNoteViewMarkers(true);  // the edit cursor and the play position
 
     // 5. THE SELECTED BEAT IN WORDS (top right)
@@ -26168,7 +26212,7 @@ void Controller::midi_serviceCc() {
     for (uint8_t s = 0; s < kCcStrips; s++) {
         const uint8_t presses = t.takePresses(static_cast<uint8_t>(kCcMuteBase + s));
         const uint8_t column = ccColumn(ccWindow, s);
-        if ((presses & 1) && (column < kDubStrips)) layerInst_setMute(column, !layerLibrary[column].mute);
+        if ((presses & 1) && (column < kDubStrips)) layer_performMute(column, !layerLibrary[column].mute);
         if ((presses & 1) && (column == kDubLineColumn)) {
             dubMix.lineMute = !dubMix.lineMute;
             ccUiDirty = true;
@@ -26202,6 +26246,7 @@ void Controller::midi_serviceCc() {
             if (t.held(kCcSolo[s])) want[column] |= THROW_ECHO;
             if (t.held(static_cast<uint8_t>(kCcRecBase + s))) want[column] |= THROW_VERB;
         }
+        auto_recordThrows(want);  // while REC runs a held throw becomes an event of the ECHO or REVERB lane
         for (uint8_t i = 0; i < kDubStrips; i++) dubThrow[i] = want[i];
     }
 
@@ -26300,6 +26345,14 @@ void Controller::note_step(EncoderFunc function_, bool up_) {
         note_cursorStep(up_);
         return;
     }
+    if (function_ == ENC_NOTE_LANE) {
+        note_laneStep(up_);
+        return;
+    }
+    if (function_ == ENC_NOTE_LENGTH) {
+        note_lengthStep(up_);
+        return;
+    }
     if (!note_validSelection()) {
         lcd_drawNote_Data();
         lcd_drawNoteOverview();
@@ -26360,7 +26413,7 @@ void Controller::note_cursorStep(bool up_) {
     if (selectedLayerNum < 0) return;
     const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
     if (keyboard.encKeyPress) {
-        if (!note_validSelection()) return;
+        if ((noteLane != 0) || !note_validSelection()) return;  // (moving is for notes; an automation event is deleted and placed again)
         layerSongScratch = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
         const int16_t moved = beatListMove(layerSongScratch, static_cast<uint8_t>(selectedBeatNum), up_, grid, songInterval);
         if (moved < 0) return;  // nowhere to go
@@ -26383,6 +26436,20 @@ void Controller::note_place() {
     /// bank says so.
     if (selectedLayerNum < 0) return;
     if (noteCursor >= songInterval) noteCursor = 0;
+    if (noteLane != 0) {  // an automation lane: an event of the chosen length from the cursor (one that it reaches or touches becomes one with it)
+        const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
+        AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
+        if (!autoAdd(tmp, noteCursor, auto_endAfter(noteCursor, noteAutoPoints), songInterval)) {
+            textFullFlag = true;  // the lane holds eight events
+            return;
+        }
+        __disable_irq();
+        autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+        __enable_irq();
+        lcd_drawNote_Data();
+        viewDirty = true;
+        return;
+    }
     const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
     layerSongScratch = bank;
     bool added = false;
@@ -26414,7 +26481,19 @@ void Controller::note_stepEntry() {
 
 void Controller::note_deleteBeat() {
     /// @brief ENC + CLEAR on the NOTE page: removes the selected note (the one before it is selected afterwards). The cursor stays where the
-    /// note was, ready to place another.
+    /// note was, ready to place another. On an automation lane it removes the event under the cursor, or with ADD held every event of the lane.
+    if ((noteLane != 0) && (selectedLayerNum >= 0)) {
+        const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
+        AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
+        if (keyboard.shiftKeyPress) autoClearLane(tmp);
+        else if (!autoRemoveAt(tmp, noteCursor)) return;
+        __disable_irq();
+        autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+        __enable_irq();
+        lcd_drawNote_Data();
+        viewDirty = true;
+        return;
+    }
     if (!note_validSelection()) return;
     const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
     const uint16_t start = bank.beatLibrary[selectedBeatNum].getStartInterval();
@@ -26428,6 +26507,187 @@ void Controller::note_deleteBeat() {
     viewDirty = true;
 }
 
+void Controller::auto_copyBank(bool toClipboard_) {
+    /// @brief Whole-bank COPY (to the clipboard) and PASTE (from it) of the automation lanes of the active song part. The paste swaps each layer's
+    /// three lanes (about 100 bytes) in with the sequencer's tick held off.
+    if (activeSongBank >= kAutoBanks) return;
+#pragma GCC unroll 1
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        if (toClipboard_) {
+            memcpy(autoClipboard[i], autoSet.lane[i][activeSongBank], sizeof autoClipboard[i]);
+        } else {
+            __disable_irq();
+            memcpy(autoSet.lane[i][activeSongBank], autoClipboard[i], sizeof autoClipboard[i]);
+            __enable_irq();
+        }
+    }
+}
+
+uint16_t Controller::auto_endAfter(uint16_t start_, uint8_t points_) const {
+    /// @brief The end of an event that begins at start_ and lasts points_ points of the QUANTIZE grid; at most the song's end.
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    uint16_t end = start_;
+    for (uint8_t n = 0; n < points_; n++) {
+        const uint16_t next = beatListStep(end, true, grid, songInterval);
+        if (next <= end) return songInterval;  // stepped past the song's end
+        end = next;
+    }
+    return end;
+}
+
+uint8_t Controller::auto_pointsOf(uint16_t start_, uint16_t end_) const {
+    /// @brief How many points of the QUANTIZE grid an event from start_ to end_ lasts (at least 1).
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    uint16_t at = start_;
+    uint8_t points = 0;
+    while ((at < end_) && (points < 255)) {
+        const uint16_t next = beatListStep(at, true, grid, songInterval);
+        points++;
+        if (next <= at) break;  // the song's end
+        at = next;
+    }
+    return (points == 0) ? static_cast<uint8_t>(1) : points;
+}
+
+uint32_t Controller::auto_laneKey() const {
+    /// @brief A fingerprint of the automation lanes the NOTE page shows: the events of the selected layer and bank, and the chosen lane.
+    uint32_t h = 2166136261u;
+    h = (h ^ noteLane) * 16777619u;
+    h = (h ^ noteAutoPoints) * 16777619u;
+    if ((selectedLayerNum < 0) || (activeSongBank >= kAutoBanks)) return h;
+#pragma GCC unroll 1
+    for (uint8_t k = 0; k < kAutoLanes; k++) {
+        const AutoLaneData& lane = autoSet.lane[selectedLayerNum][activeSongBank][k];
+        h = (h ^ lane.count) * 16777619u;
+        for (uint8_t i = 0; i < lane.count; i++) {
+            h = (h ^ lane.ev[i].start) * 16777619u;
+            h = (h ^ lane.ev[i].end) * 16777619u;
+        }
+    }
+    return h;
+}
+
+void Controller::auto_addEvent(uint8_t layer_, uint8_t bank_, uint8_t lane_, uint16_t start_, uint16_t end_) {
+    /// @brief An event the recorder has finished: its ends are snapped to the QUANTIZE grid (as a recorded note is) and it is added to its lane,
+    /// merging with those it reaches. A take shorter than a point lasts one point. Main loop only; the lane is swapped in with the tick held off.
+    if ((layer_ >= kAutoLayers) || (bank_ >= kAutoBanks) || (lane_ >= kAutoLanes) || (songInterval == 0)) return;
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    uint16_t start = quantizeSnap(start_, rhythm.quantize, rhythm.quantizeStrength, songInterval);
+    uint16_t end;
+    if (end_ >= songInterval) {
+        end = songInterval;
+    } else {
+        end = quantizeSnap(end_, rhythm.quantize, rhythm.quantizeStrength, songInterval);
+        if ((end == 0) && (end_ > 0)) end = songInterval;  // snapped past the song's end
+    }
+    if (end <= start) {
+        end = beatListStep(start, true, grid, songInterval);
+        if (end <= start) end = songInterval;
+    }
+    AutoLaneData tmp = autoSet.lane[layer_][bank_][lane_];
+    if (!autoAdd(tmp, start, end, songInterval)) return;  // a ninth event: the lane keeps its eight
+    __disable_irq();
+    autoSet.lane[layer_][bank_][lane_] = tmp;
+    __enable_irq();
+    if (menu == NOTE_MENU) viewDirty = true;
+}
+
+uint8_t Controller::auto_throwsNow(uint8_t layerNum_) const {
+    /// @brief The throws open for a layer now: those held on the controller's S and R buttons and those the automation holds at this point of the song.
+    return static_cast<uint8_t>(dubThrow[layerNum_] | (playActive ? autoThrow[layerNum_] : 0));
+}
+
+void Controller::auto_recordThrows(const uint8_t* want_) {
+    /// @brief The throws held on the controller's S and R buttons at this pass: while REC runs, one that went on opens an event of the ECHO or
+    /// REVERB lane of its layer and one that went off closes it (Automation.h).
+    const bool recording = recordActive && playActive;
+#pragma GCC unroll 1
+    for (uint8_t i = 0; i < kDubStrips; i++) {
+        const uint8_t changed = static_cast<uint8_t>(want_[i] ^ autoThrowPrev[i]);
+        if (recording && changed) {
+            const uint8_t bits[2] = {THROW_ECHO, THROW_VERB}, lanes[2] = {AUTO_ECHO, AUTO_VERB};
+            for (uint8_t k = 0; k < 2; k++) {
+                if (!(changed & bits[k])) continue;
+                if (want_[i] & bits[k]) autoRecPress(autoRec, i, lanes[k], playInterval, activeSongBank);
+                else autoRecRelease(autoRec, i, lanes[k], playInterval, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+            }
+        }
+        autoThrowPrev[i] = want_[i];
+    }
+}
+
+void Controller::auto_recordTick() {
+    /// @brief Main loop: the recorder follows the song. A gesture held across the song end is cut there and goes on at the start; when REC or the
+    /// song stops, what is held ends at the last point seen.
+    autoRecTick(autoRec, playInterval, songInterval, activeSongBank, recordActive && playActive,
+                [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+}
+
+void Controller::layer_performMute(uint8_t layerNum_, bool mute_) {
+    /// @brief A mute made by a performance gesture (MUTE + pad, the PERFORM page's pad, the M buttons, MUTE + ADD and MUTE + CLEAR). While REC runs
+    /// it is also the DROP lane: the mute going on opens an event, going off closes it.
+    if (layerNum_ >= kLayerLibrarySize) return;
+    const bool was = layerLibrary[layerNum_].mute;
+    layerInst_setMute(layerNum_, mute_);
+    if ((was != mute_) && recordActive && playActive) {
+        if (mute_) autoRecPress(autoRec, layerNum_, AUTO_DROP, playInterval, activeSongBank);
+        else autoRecRelease(autoRec, layerNum_, AUTO_DROP, playInterval, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+    }
+}
+
+void Controller::note_laneStep(bool up_) {
+    /// @brief The LANE field: what the NOTE page edits, the notes or the DROP, ECHO or REVERB lane (wrapping). The screen shows all three lanes;
+    /// the chosen one has the bright frame.
+    noteLane = up_ ? ((noteLane < 3) ? static_cast<uint8_t>(noteLane + 1) : static_cast<uint8_t>(0)) : ((noteLane > 0) ? static_cast<uint8_t>(noteLane - 1) : static_cast<uint8_t>(3));
+    lcd_drawNote_Data();
+    viewDirty = true;
+    noteMarkDrawn = false;  // the cursor's colour depends on the lane
+}
+
+void Controller::note_lengthStep(bool up_) {
+    /// @brief The LENGTH field, on an automation lane: the length of the event under the cursor (it is stretched or shortened, one point of the
+    /// grid a step) or, where there is none, of the one ADD will place. 1 to 64 points.
+    if ((noteLane == 0) || (selectedLayerNum < 0) || (activeSongBank >= kAutoBanks)) return;
+    const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
+    AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
+    const int8_t at = autoFind(tmp, noteCursor);
+    uint8_t points = (at >= 0) ? auto_pointsOf(tmp.ev[at].start, tmp.ev[at].end) : noteAutoPoints;
+    if (up_ && (points < 64)) points++;
+    if (!up_ && (points > 1)) points--;
+    noteAutoPoints = points;
+    if (at >= 0) {
+        if (autoSetEnd(tmp, at, auto_endAfter(tmp.ev[at].start, points), songInterval)) {
+            __disable_irq();
+            autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+            __enable_irq();
+        }
+    }
+    lcd_drawNote_Data();
+    viewDirty = true;
+}
+
+void Controller::lcd_drawNoteViewAuto(bool force_) {
+    /// @brief The three automation lanes of the step edit screen (NoteView.h): the events of the selected layer and bank, the chosen lane in the
+    /// bright frame, a label for each. Drawn again only when an event, the lane or the layer changed.
+    if ((selectedLayerNum < 0) || (songInterval == 0) || (activeSongBank >= kAutoBanks)) return;
+    const uint32_t key = auto_laneKey() ^ (static_cast<uint32_t>(selectedLayerNum + 1) << 24) ^ songInterval;
+    if (!force_ && (key == noteAutoKey) && (noteAutoKey != 0)) return;
+    noteAutoKey = key ? key : 1;
+    AutoLaneData lanes[kAutoLanes];
+    for (uint8_t k = 0; k < kAutoLanes; k++) lanes[k] = autoSet.lane[selectedLayerNum][activeSongBank][k];
+    static const uint16_t kColors[kAutoLanes] = {0xF800, kGsYellow, kGsGreen};  // DROP red, ECHO yellow, REVERB green
+    GsLcd g{lcd};
+    noteViewDrawAuto(g, kGsBlack, lanes, songInterval, static_cast<int8_t>(noteLane) - 1, kGsGray25, kGsCyan, kColors);
+    lcd.setFont(FONT_05x07);
+    lcd.setAlignment(LEFT);
+    lcd.setBackColor(BLACK);
+    static const char* const kLabels[kAutoLanes] = {"DROP  ", "ECHO  ", "REVERB"};
+    for (uint8_t k = 0; k < kAutoLanes; k++) {
+        lcd.setForeColor((static_cast<int8_t>(noteLane) - 1 == static_cast<int8_t>(k)) ? CYAN : GRAY_75);
+        lcd.drawText(kLabels[k], 6, 30, static_cast<uint16_t>(noteViewAutoRowY(k) + 1));
+    }
+}
+
 void Controller::lcd_drawNoteViewMarkers(bool force_) {
     /// @brief The band of the step edit screen (NoteView.h): the edit cursor, a triangle (magenta over a note, white over an empty point), and
     /// while the song plays the play position, a yellow line. Drawn again only when one of them moved, the line 25 times a second at most.
@@ -26435,7 +26695,8 @@ void Controller::lcd_drawNoteViewMarkers(bool force_) {
     if (noteCursor >= songInterval) noteCursor = 0;
     const bool playing = playActive;
     if (!force_ && playing && ((HAL_GetTick() - noteMarkMs) < 40)) return;
-    const bool onBeat = (beatListFind(layerLibrary[selectedLayerNum].bankLibrary[activeSongBank], noteCursor) != -1);
+    const bool onBeat = (noteLane == 0) ? (beatListFind(layerLibrary[selectedLayerNum].bankLibrary[activeSongBank], noteCursor) != -1)
+                                        : autoActive(autoSet.lane[selectedLayerNum][activeSongBank][noteLane - 1], noteCursor);  // over a note, or over an event of the lane
     const int32_t cx = noteViewX(noteCursor, songInterval);
     const int32_t px = playing ? static_cast<int32_t>(noteViewX(playInterval % songInterval, songInterval)) : -1;
     if (!force_ && noteMarkDrawn && (cx == noteMarkCursorX) && (px == noteMarkPlayX) && (onBeat == noteMarkOnBeat)) return;
@@ -26480,8 +26741,12 @@ void Controller::lcd_drawNoteMenu() {
     }
     lcd_setMenuHeaderState(CYAN);
     lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_CURSOR].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[7], kMenuHeaderY[7]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_LANE].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[2], kMenuHeaderY[2]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_LENGTH].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[3], kMenuHeaderY[3]);
     lcd_setMenuSignState(CYAN);
     lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[7], kMenuSignBoxY[7]);
+    lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[2], kMenuSignBoxY[2]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_LENGTH].sign, kMenuSignTextSize, kMenuSignBoxX[3], kMenuSignBoxY[3]);
     lcd_drawNote_Data();
     lcd_drawNoteOverview();
 }
@@ -26521,50 +26786,23 @@ void Controller::lcd_drawNote_Data() {
     beatListPosition(noteCursor, barInterval, measureInterval, cursorPos, sizeof cursorPos);
     snprintf(cursorText, sizeof cursorText, "%10.10s", cursorPos);
     lcd.drawText(cursorText, kMenuDataTextSize, kMenuDataX[7], kMenuDataY[7]);
+    // The LANE field: what the editor edits; the LENGTH field: the event under the cursor on an automation lane, else the length ADD places
+    static const char* const kLaneNames[4] = {"     NOTES", "      DROP", "      ECHO", "    REVERB"};
+    lcd.drawText(kLaneNames[noteLane < 4 ? noteLane : 0], kMenuDataTextSize, kMenuDataX[2], kMenuDataY[2]);
+    char lengthText[kMenuDataTextSize + 8];
+    if (noteLane == 0) {
+        snprintf(lengthText, sizeof lengthText, "%10s", "-");
+    } else {
+        const AutoLaneData& lane = autoSet.lane[selectedLayerNum >= 0 ? selectedLayerNum : 0][activeSongBank < kAutoBanks ? activeSongBank : 0][noteLane - 1];
+        const int8_t at = autoFind(lane, noteCursor);
+        snprintf(lengthText, sizeof lengthText, "%10u", static_cast<unsigned>((at >= 0) ? auto_pointsOf(lane.ev[at].start, lane.ev[at].end) : noteAutoPoints));
+    }
+    lcd.drawText(lengthText, kMenuDataTextSize, kMenuDataX[3], kMenuDataY[3]);
 }
 
 void Controller::lcd_drawNoteOverview() {
-    /// @brief The selected note in words, in the top-right area (tabs 2-3), and the keys.
-    const uint16_t kX = 494, kY = 32, kLineStep = 11, kAreaX = 493, kAreaY = 30, kAreaW = 325, kAreaH = 60;
-    lcd.setBackColor(BLACK);
-    lcd.clearRect(kAreaX, kAreaY, kAreaW, kAreaH);
-    lcd.setFont(FONT_07x09);
-    lcd.setAlignment(LEFT);
-    char line[44];
-    int len;
-    if (!note_validSelection()) {
-        len = snprintf(line, sizeof(line), "NO BEATS IN THIS BANK");
-        lcd.setForeColor(GRAY_75);
-        if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY);
-        return;
-    }
-    const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
-    const Beat& beat = bank.beatLibrary[selectedBeatNum];
-    char position[32];
-    beatListPosition(beat.getStartInterval(), barInterval, measureInterval, position, sizeof(position));
-    uint8_t set = 0;
-    for (int8_t k = 0; k <= bank.lastActiveBeatNum; k++) {
-        if (!noteIsDefault(bank.beatLibrary[k].getVelocity(), bank.beatLibrary[k].getNote())) set++;
-    }
-    len = snprintf(line, sizeof(line), "NOTE %d AT %s", selectedBeatNum + 1, position);
-    lcd.setForeColor(CYAN);
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY);
-
-    char cond[12];
-    noteCondName(noteCondCode(beat.getNote()), cond, sizeof(cond));
-    const char* c = cond;
-    while (*c == ' ') c++;
-    len = snprintf(line, sizeof(line), "VEL %u  %u%%  %s", static_cast<unsigned>(note_effectiveVelocity(beat)), static_cast<unsigned>(noteChancePercent(beat.getNote())), c);
-    lcd.setForeColor(WHITE);
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + kLineStep);
-    (void)set;  // (the count of notes with settings gave way to the keys of the editor)
-    len = snprintf(line, sizeof(line), "ADD: PLACE  ADD+TURN: ALL");
-    lcd.setForeColor(GRAY_75);
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 2 * kLineStep);
-    len = snprintf(line, sizeof(line), "ENC+CURSOR: MOVE  F: FKEY");
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 3 * kLineStep);
-    len = snprintf(line, sizeof(line), "CLEAR: RESET  ENC+CLEAR: DELETE");
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 4 * kLineStep);
+    /// @brief (The top-right area of the NOTE page held the selected note in words and the keys; since V1.22 the fields LANE and LENGTH are
+    /// there, the screen's own top right line says what the note is, and its bottom line has the keys. The function stays for its callers.)
 }
 
 // EUCLID page fields (index -> tab): STEPS, HITS | pattern | ROTATE, GRID, MODE, ACCENTS.
@@ -29201,7 +29439,7 @@ void Controller::processAudioRouting() {
         panGain[i][0] = panCacheGain[i][0];
         panGain[i][1] = panCacheGain[i][1];
         // A throw (S and R buttons of the controller) opens the strip's echo or reverb send fully while held, smoothed.
-        const uint8_t heldThrows = dubThrow[i];
+        const uint8_t heldThrows = auto_throwsNow(i);  // held on the controller, or by the automation
         dubThrowStep(dubThrowEnv[i][0], (heldThrows & THROW_ECHO) != 0);
         dubThrowStep(dubThrowEnv[i][1], (heldThrows & THROW_VERB) != 0);
         if (dubMix.on) {
@@ -30454,6 +30692,19 @@ void Controller::interruptPlay() {
             for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
                 Layer& layer = layerLibrary[i];
                 Bank& bank = layer.bankLibrary[activeSongBank];
+                // The automation (Automation.h): at this point of the song, is the layer dropped, is a throw open?
+                {
+                    uint8_t throws = 0;
+                    bool dropped = false;
+                    if (!autoBusy && (activeSongBank < kAutoBanks)) {
+                        const AutoLaneData* lanes = autoSet.lane[i][activeSongBank];
+                        dropped = autoActive(lanes[AUTO_DROP], playInterval);
+                        if (autoActive(lanes[AUTO_ECHO], playInterval)) throws = static_cast<uint8_t>(throws | THROW_ECHO);
+                        if (autoActive(lanes[AUTO_VERB], playInterval)) throws = static_cast<uint8_t>(throws | THROW_VERB);
+                    }
+                    autoDrop[i] = dropped;
+                    autoThrow[i] = throws;
+                }
                 int8_t playBeatNum = bank.playBeatNum;
                 int8_t playBeatMicroNum = bank.playBeatMicroNum;
                 float fillVolMultiplier = 0.0f;
@@ -30468,7 +30719,7 @@ void Controller::interruptPlay() {
                         if (noteDueInterval(beat.getStartInterval(), beat.getNote(), songInterval) == playInterval) {
                             // Condition and chance first (they also feed PRE), then the level:
                             // FLAT 100 / GHOST 50 unless the beat has its own velocity; MUTED stays silent.
-                            if (note_plays(i, beat.getNote()) && layerAudible(i) && layer_canPlay(i) && (beat.getFillPattern() != 2)) {
+                            if (note_plays(i, beat.getNote()) && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && (beat.getFillPattern() != 2)) {
                                 const uint8_t level = noteLevel(beat.getVelocity(), (beat.getFillPattern() == 0) ? 100 : 50);
                                 fillVolMultiplier = kNumberDataLibrary[level].powMultiplier;
                             }
@@ -30489,7 +30740,7 @@ void Controller::interruptPlay() {
                             // The whole fill plays or not (condition and chance at its first hit);
                             // its own velocity scales every hit.
                             if (playBeatMicroNum == 0) noteFillSkip[i] = !note_plays(i, beat.getNote());
-                            if (!noteFillSkip[i] && layerAudible(i) && layer_canPlay(i) && ((playBeatMicroNum == 0) || ((playBeatMicroNum != 0) && (layer.fill)))) {
+                            if (!noteFillSkip[i] && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && ((playBeatMicroNum == 0) || ((playBeatMicroNum != 0) && (layer.fill)))) {
                                 fillVolMultiplier = kNumberDataLibrary[beatMicro.getLevel()].powMultiplier;
                                 if (beat.getVelocity() != 0) fillVolMultiplier *= kNumberDataLibrary[noteLevel(beat.getVelocity(), 100)].powMultiplier;
                                 if (fillVolMultiplier > 0.0f) layer_playBeat(layer.number, fillVolMultiplier);

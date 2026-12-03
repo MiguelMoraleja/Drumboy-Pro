@@ -32,7 +32,7 @@ The MCU sits at the center of six subsystems: an NT35510 display driven over a 1
 - **10 sample layers**, each independently modulated by a 10-slot LFO matrix (sample-and-hold at note-trigger time)
 - **Per-layer routing** into a shared DSP chain: parametric EQ → 2× multimode filter → 2× send effect → stereo reverb
 - **9 effect types** per send slot: Delay, Chorus, Flanger, Phaser, Compressor, Expander, Overdrive, Distortion, Bitcrusher
-- **Freeverb/Schroeder-Moorer style reverb** with pre-delay and stereo surround derivation
+- **Reverb with three types** (V1.22): ROOM (the Freeverb/Schroeder-Moorer reverb with pre-delay and stereo surround), SPRING (a dual-spring tank as a dispersive waveguide: the chirp and the drip of a real spring) and SPACE (an eight-line feedback delay network with drifting lines and a decorrelated stereo tail). The REVERB key tapped again opens page 2 with the TYPE and the type's own settings (SPRING: TWANG, DRIP, CRACK, TONE; SPACE: DIFFUSE, DRIFT, SPEED); each type remembers its own SIZE, DECAY, DAMPING and SURROUND, and songs and kits save all three
 - **Sequencer** with 5 song banks per layer, 64 beats per bank, and algorithmic complex-fill generation (timing alignment × level curve templates)
 - **Layer pages** (V1.10): hold I or S (right side, L I S row) and press a layer pad to open that layer's instrument or song page; tap I or S on its own to step through the current layer's pages (instrument 1 → 2 → 3, song ↔ EUCLID) or to switch between its instrument and song pages
 - **Beat editing** on the Layer Song page (V1.10): MOVE a beat past its neighbours while keeping its fill (position shown as bar.beat.16th), SHIFT ALL to rotate a whole layer, and a short ADD press to insert a beat

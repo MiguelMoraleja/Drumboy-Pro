@@ -2896,7 +2896,8 @@ void Controller::keyboard_action() {
                                 break;
 
                             case KEY_REVERB:
-                                if (!alertFlag) reverb_select();
+                                // REVERB, then its second page (the TYPE and the type's settings), then back
+                                if (!alertFlag) (menu == REVERB_MENU) ? reverb_togglePage() : reverb_select();
                                 break;
 
                             case KEY_LFO:
@@ -3594,6 +3595,7 @@ void Controller::encoder_update() {
             if ((menuSafe == DUB_MENU) && (dubPage == 1)) enc.function = kDubPage2Function[i];
             if ((menuSafe == DUB_MENU) && (dubPage == kDubPageHiss)) enc.function = kDubPage3Function[i];
             if ((menuSafe == SONG_MENU) && (songPage == 1)) enc.function = kPerfFunction[i];
+            if ((menuSafe == REVERB_MENU) && (reverbPage == 1)) enc.function = kReverbPage2Function[i];
         }
 
         // 2. COUNTER STATE RESET
@@ -4203,6 +4205,14 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             } else if ((reverb.wet == kMaxReverbWet) && (reverb.dry > kMinReverbDry)) {
                 reverb_setDry(reverb.dry - 1);
             }
+            break;
+
+        case ENC_REVERB_TYPE:
+        case ENC_REVERB_X1:
+        case ENC_REVERB_X2:
+        case ENC_REVERB_X3:
+        case ENC_REVERB_X4:
+            reverb_pageStep(encoder[encoderNum_].function, true);
             break;
 
             // Lfo functions
@@ -4898,6 +4908,14 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_REVERB_WET:
             if (reverb.wet > kMinReverbWet)
                 reverb_setWet(reverb.wet - 1);
+            break;
+
+        case ENC_REVERB_TYPE:
+        case ENC_REVERB_X1:
+        case ENC_REVERB_X2:
+        case ENC_REVERB_X3:
+        case ENC_REVERB_X4:
+            reverb_pageStep(encoder[encoderNum_].function, false);
             break;
 
             // Lfo functions
@@ -6398,7 +6416,8 @@ SdResult Controller::sd_loadFile(uint8_t fileNum_) {
                         }
                     }
 
-                    // Reverb processor parameters
+                    // Reverb processor parameters (the ROOM first: a song or a kit starts from it, the RVB block follows)
+                    reverb_beginLoad();
                     reverb_setActive(data[167]);
                     reverb_setSize(data[168]);
                     reverb_setDecay(data[169]);
@@ -6776,14 +6795,17 @@ void Controller::file_encodeKit(uint8_t* data) {
     }
 
     // 2.9 REVERB SETTINGS
-    data[167] = reverb.active;
-    data[168] = reverb.size;
-    data[169] = reverb.decay;
-    data[170] = reverb.damping;
-    data[171] = reverb.preDelay;
-    data[172] = reverb.surround;
-    data[173] = reverb.dry;
-    data[174] = reverb.wet;
+    {
+        const ReverbSet roomSet = reverb.setOf(REVERB_ROOM);  // the body keeps the ROOM's settings (older firmware reads them); the RVB block has the rest
+        data[167] = reverb.active;
+        data[168] = roomSet.size;
+        data[169] = roomSet.decay;
+        data[170] = roomSet.damping;
+        data[171] = reverb.preDelay;
+        data[172] = roomSet.surround;
+        data[173] = reverb.dry;
+        data[174] = reverb.wet;
+    }
 
     // 2.10 LFO SETTINGS
     for (uint8_t i = 0; i < kLfoLibrarySize; i++) {
@@ -7226,9 +7248,15 @@ void Controller::file_readNotes(const char* fileName_) {
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // and without an LFD block no LFO is on a filter
     memset(apanLfo, 0, sizeof apanLfo);  // and without an APN block no LFO is on a pan or on the balance
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;  // an echo pushed past 100 % with the X-Y pad is back to its song's feedback
-    if (f_open(&sd.file, fileName_, FA_READ) != FR_OK) return;
+    if (f_open(&sd.file, fileName_, FA_READ) != FR_OK) {
+        reverb_endLoad(false, REVERB_ROOM, nullptr);  // no block to read: the ROOM of the body
+        return;
+    }
     uint8_t buffer[kNoteHeaderSize + 64 * kNoteEntrySize];
     UINT got = 0;
+    bool rvbRead = false;  // the RVB block follows the APN block (ReverbTypes.h): the reverb type and each type's settings
+    uint8_t rvbType = REVERB_ROOM;
+    ReverbSet rvbSets[kReverbTypeCount];
     if ((f_lseek(&sd.file, strlen(kFileRef) + kFileByteSize + 3 + kChainFileSize) == FR_OK) &&
         (f_read(&sd.file, buffer, kNoteHeaderSize, &got) == FR_OK)) {
         int32_t remaining = noteReadHeader(buffer, static_cast<uint16_t>(got));
@@ -7323,6 +7351,12 @@ void Controller::file_readNotes(const char* fileName_) {
                                                             UINT apnGot = 0;
                                                             uint8_t apnAssign[kApanDests];
                                                             if ((f_read(&sd.file, apnData, kApanFileSize, &apnGot) == FR_OK) && apanReadBlock(apnAssign, apnData, static_cast<uint16_t>(apnGot))) memcpy(apanLfo, apnAssign, sizeof apanLfo);
+                                                            // The RVB block follows the APN block (ReverbTypes.h): the reverb type and each type's settings.
+                                                            if (apnGot == kApanFileSize) {
+                                                                uint8_t rvbData[kReverbFileSize] = {0};
+                                                                UINT rvbGot = 0;
+                                                                if (f_read(&sd.file, rvbData, kReverbFileSize, &rvbGot) == FR_OK) rvbRead = reverbReadBlock(rvbType, rvbSets, rvbData, static_cast<uint16_t>(rvbGot));
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -7338,6 +7372,7 @@ void Controller::file_readNotes(const char* fileName_) {
         }
     }
     f_close(&sd.file);
+    reverb_endLoad(rvbRead, rvbType, rvbSets);  // a song without the block has the ROOM of its body
 }
 
 uint32_t Controller::file_dubCrc(uint32_t crc_) {
@@ -7462,6 +7497,10 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t apnData[kApanFileSize];
             apanWriteBlock(apanLfo, apnData);
             out.write(apnData, kApanFileSize);
+            // and the RVB block after the APN block (ReverbTypes.h): the reverb type and each type's own settings
+            uint8_t rvbData[kReverbFileSize];
+            reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);
+            out.write(rvbData, kReverbFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -7637,6 +7676,9 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                 bool kitStripsRead = false;
                 uint8_t kitLfoWidths[kLfoWidthFileLfos];  // the LPW block follows the CHN block (LfoMod.h): the pulse width of each LFO
                 bool kitLfoWidthsRead = false;
+                uint8_t kitReverbType = REVERB_ROOM;      // the RVB block follows the LPW block (ReverbTypes.h): the reverb type and each type's settings
+                ReverbSet kitReverbSets[kReverbTypeCount];
+                bool kitReverbRead = false;
                 {
                     uint8_t chnData[kChFileSize];
                     char eofRead[3] = {0, 0, 0};
@@ -7647,6 +7689,11 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                             uint8_t lpwData[kLfoWidthFileSize] = {0};
                             UINT lpwGot = 0;
                             if (f_read(&sd.file, lpwData, kLfoWidthFileSize, &lpwGot) == FR_OK) kitLfoWidthsRead = lfoWidthReadBlock(kitLfoWidths, lpwData, static_cast<uint16_t>(lpwGot));
+                            if (lpwGot == kLfoWidthFileSize) {
+                                uint8_t rvbData[kReverbFileSize] = {0};
+                                UINT rvbGot = 0;
+                                if (f_read(&sd.file, rvbData, kReverbFileSize, &rvbGot) == FR_OK) kitReverbRead = reverbReadBlock(kitReverbType, kitReverbSets, rvbData, static_cast<uint16_t>(rvbGot));
+                            }
                         }
                     }
                 }
@@ -7715,7 +7762,8 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                         }
                     }
 
-                    // Reverb processor parameters
+                    // Reverb processor parameters (the ROOM first: a song or a kit starts from it, the RVB block follows)
+                    reverb_beginLoad();
                     reverb_setActive(data[167]);
                     reverb_setSize(data[168]);
                     reverb_setDecay(data[169]);
@@ -7724,6 +7772,7 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                     reverb_setSurround(data[172]);
                     reverb_setDry(data[173]);
                     reverb_setWet(data[174]);
+                    reverb_endLoad(kitReverbRead, kitReverbType, kitReverbSets);  // the RVB block after the LPW block, if the kit has one
 
                     // Module destinations (Routing.h); files without them get the default chain.
                     routing_setPatch(reinterpret_cast<const uint8_t*>(data));
@@ -8023,14 +8072,17 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
     }
 
     // 2.9 REVERB SETTINGS
-    data[167] = reverb.active;
-    data[168] = reverb.size;
-    data[169] = reverb.decay;
-    data[170] = reverb.damping;
-    data[171] = reverb.preDelay;
-    data[172] = reverb.surround;
-    data[173] = reverb.dry;
-    data[174] = reverb.wet;
+    {
+        const ReverbSet roomSet = reverb.setOf(REVERB_ROOM);  // the body keeps the ROOM's settings (older firmware reads them); the RVB block has the rest
+        data[167] = reverb.active;
+        data[168] = roomSet.size;
+        data[169] = roomSet.decay;
+        data[170] = roomSet.damping;
+        data[171] = reverb.preDelay;
+        data[172] = roomSet.surround;
+        data[173] = reverb.dry;
+        data[174] = reverb.wet;
+    }
 
     // 2.10 LFO SETTINGS
     for (uint8_t i = 0; i < kLfoLibrarySize; i++) {
@@ -8131,6 +8183,10 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
             uint8_t lpwData[kLfoWidthFileSize];
             lfoWidthWriteBlock(widths, lpwData);
             out.write(lpwData, kLfoWidthFileSize);
+            // and the RVB block after the LPW block (ReverbTypes.h): the reverb type and each type's own settings
+            uint8_t rvbData[kReverbFileSize];
+            reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);
+            out.write(rvbData, kReverbFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -12507,6 +12563,10 @@ void Controller::lcd_drawEffect_FData(uint8_t effectNum_) {
 
 void Controller::lcd_drawReverbMenu() {
     /// @brief Draws Reverb menu layout and parameter values.
+    if (reverbPage == 1) {
+        lcd_drawReverbPage2();
+        return;
+    }
 
     // 1. MENU ICON DRAW
     // Draw reverb menu icon area.
@@ -12649,6 +12709,37 @@ void Controller::lcd_drawReverb_WetData() {
     // 2. VALUE DRAW
     // Draw wet-mix text.
     lcd.drawText(kNumberDataLibrary[reverb.wet].nameLongR, kMenuDataTextSize, kMenuDataX[7], kMenuDataY[7]);
+}
+
+void Controller::lcd_drawReverbPage2() {
+    /// @brief Draws REVERB page 2: the TYPE and the type's own extra settings, named by the type (ReverbTypes.h).
+    lcd_drawMenuIcon(REVERB_MENU);
+    lcd_setMenuHeaderState(CYAN);
+    lcd.clearRect(kMenuNumX, kMenuNumY, 7, 9);
+    lcd.drawText("2", 1, kMenuNumX, kMenuNumY);  // the page, where a layer menu shows its layer
+    for (uint8_t f = 0; f < 8; f++) {
+        const char* header = (f == 0) ? "TYPE      " : ((f <= kReverbExtras) ? reverbExtraHeader(reverb.type, static_cast<uint8_t>(f - 1)) : "");
+        const bool used = (f == 0) || ((f <= kReverbExtras) && ((f - 1) < reverbExtraCount(reverb.type)));
+        lcd_setMenuHeaderState(CYAN);
+        lcd.drawText(used ? header : "          ", kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
+        lcd_setMenuSignState(CYAN);
+        lcd.drawText((used && (f > 0)) ? "  %" : "   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+        lcd_drawReverb_P2Data(f);
+    }
+}
+
+void Controller::lcd_drawReverb_P2Data(uint8_t field_) {
+    /// @brief Draws one value of REVERB page 2 (0 the type, 1 to 4 the extra settings; a setting the type does not have stays blank).
+    char text[kMenuDataTextSize + 1];
+    if (field_ == 0) {
+        snprintf(text, sizeof text, "%s", reverbTypeName(reverb.type));
+    } else if ((field_ <= kReverbExtras) && ((field_ - 1) < reverbExtraCount(reverb.type))) {
+        snprintf(text, sizeof text, "%10u", static_cast<unsigned>(reverb.x[field_ - 1]));
+    } else {
+        snprintf(text, sizeof text, "%10s", "");
+    }
+    lcd_setMenuDataState(WHITE);
+    lcd.drawText(text, kMenuDataTextSize, kMenuDataX[field_], kMenuDataY[field_]);
 }
 
 /* Lcd Lfo Menu Functions ----------------------------------------------------*/
@@ -19695,6 +19786,7 @@ void Controller::reverb_select() {
         menu = REVERB_MENU;
         preMenuTab = menuTab;
         menuTab = 0;
+        reverbPage = 0;  // the first page; the REVERB key tapped again is the second
 
         // 2. CONTEXT CLEANUP
         // Clear layer/LFO selection artifacts from previously active menu.
@@ -19716,7 +19808,9 @@ void Controller::reverb_reset() {
     /// @brief Restores reverb state parameters to default values.
 
     // 1. PARAMETER RESET
-    // Re-apply default active, time-domain, modulation, and mix values.
+    // The ROOM and the other types' defaults, then re-apply default active, time-domain, modulation, and mix values.
+    reverb.resetTypes();
+    if (menu == REVERB_MENU) lcd_drawReverbMenu();
     reverb_setActive(kInitialReverbActive);
     reverb_setSize(kInitialReverbSize);
     reverb_setDecay(kInitialReverbDecay);
@@ -19731,9 +19825,10 @@ void Controller::reverb_menuRight() {
     /// @brief Advances Reverb menu tab to the right with wrap-around.
 
     // 1. TAB STATE UPDATE
-    // Advance tab index and wrap to first tab at upper boundary.
+    // Advance tab index and wrap to first tab at upper boundary (page 2 has the type and four settings).
+    const uint8_t lastTab = (reverbPage == 1) ? kReverbExtras : kMaxMenu8Tab;
     preMenuTab = menuTab;
-    menuTab = (menuTab < kMaxMenu8Tab) ? (menuTab + 1) : kMinMenu8Tab;
+    menuTab = (menuTab < lastTab) ? (menuTab + 1) : kMinMenu8Tab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -19744,9 +19839,10 @@ void Controller::reverb_menuLeft() {
     /// @brief Moves Reverb menu tab to the left with wrap-around.
 
     // 1. TAB STATE UPDATE
-    // Decrement tab index and wrap to last tab at lower boundary.
+    // Decrement tab index and wrap to last tab at lower boundary (page 2 has the type and four settings).
+    const uint8_t lastTab = (reverbPage == 1) ? kReverbExtras : kMaxMenu8Tab;
     preMenuTab = menuTab;
-    menuTab = (menuTab > kMinMenu8Tab) ? (menuTab - 1) : kMaxMenu8Tab;
+    menuTab = (menuTab > kMinMenu8Tab) ? (menuTab - 1) : lastTab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -19755,6 +19851,10 @@ void Controller::reverb_menuLeft() {
 
 void Controller::reverb_menuUp() {
     /// @brief Increments or toggles parameter mapped to active Reverb tab.
+    if (reverbPage == 1) {
+        reverb_pageStep(kReverbPage2Function[(menuTab < 8) ? menuTab : 0], true);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     // Route encoder-up action to tab-specific reverb setting.
@@ -19807,6 +19907,10 @@ void Controller::reverb_menuUp() {
 
 void Controller::reverb_menuDown() {
     /// @brief Decrements or toggles parameter mapped to active Reverb tab.
+    if (reverbPage == 1) {
+        reverb_pageStep(kReverbPage2Function[(menuTab < 8) ? menuTab : 0], false);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     // Route encoder-down action to tab-specific reverb setting.
@@ -19961,6 +20065,13 @@ void Controller::reverb_setSurround(uint8_t surround_) {
     // 1. INPUT VALIDATION
     // Accept only values inside configured surround limits.
     if ((surround_ >= kMinReverbSurround) && (surround_ <= kMaxReverbSurround)) {
+        // 1b. SPRING AND SPACE: SURROUND is their width, read by the audio path at once (no delay to change, nothing to fade)
+        if (reverb.type != REVERB_ROOM) {
+            reverb.surround = surround_;
+            if (menu == REVERB_MENU) lcd_drawReverb_SurroundData();
+            lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
+            return;
+        }
         // 2. TRANSITION GUARD
         // Ignore requests while a previous reverb transition is still active.
         if ((!reverb.genTransition.active)) {
@@ -20202,6 +20313,68 @@ void Controller::reverb_calculateMixTransition() {
     } else if (reverb.wetFloat > mTransition.targetWet) {
         mTransition.actionWet = REV_ACTION_DOWN;
     }
+}
+
+void Controller::reverb_togglePage() {
+    /// @brief The REVERB key tapped again on the REVERB page: its second page (the TYPE and the type's settings), and back.
+    reverbPage = reverbPage ? 0 : 1;
+    preMenuTab = menuTab;
+    menuTab = 0;
+    lcd_drawReverbMenu();
+    lcd_transitionSelect();
+    encoder_update();
+}
+
+void Controller::reverb_setType(uint8_t type_) {
+    /// @brief Shows another reverb type: its own settings come in at once; the engine changes in the audio path, after a 10 ms fade of
+    /// the return (processAudioReverb), so nothing clicks and the other types' settings are kept as they were.
+    if ((type_ >= kReverbTypeCount) || (type_ == reverb.type)) return;
+    reverb.selectType(type_);
+    if (menu == REVERB_MENU) lcd_drawReverbMenu();
+    lcd_updateGlobalMenuData(ENC_REVERB_SIZE);
+    lcd_updateGlobalMenuData(ENC_REVERB_DECAY);
+    lcd_updateGlobalMenuData(ENC_REVERB_DAMPING);
+    lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
+}
+
+void Controller::reverb_setExtra(uint8_t extra_, uint8_t value_) {
+    /// @brief Sets one of the type's extra settings (page 2).
+    if ((extra_ >= kReverbExtras) || (value_ > kReverbSetMax)) return;
+    reverb.setExtra(extra_, value_);
+    if ((menu == REVERB_MENU) && (reverbPage == 1)) lcd_drawReverb_P2Data(static_cast<uint8_t>(extra_ + 1));
+}
+
+void Controller::reverb_pageStep(EncoderFunc function_, bool up_) {
+    /// @brief One step of a page 2 field: the type (wrapping round) or one of the type's extra settings.
+    if (function_ == ENC_REVERB_TYPE) {
+        const uint8_t t = reverb.type;
+        reverb_setType(up_ ? static_cast<uint8_t>((t + 1) % kReverbTypeCount) : static_cast<uint8_t>((t + kReverbTypeCount - 1) % kReverbTypeCount));
+        return;
+    }
+    if ((function_ < ENC_REVERB_X1) || (function_ > ENC_REVERB_X4)) return;
+    const uint8_t i = static_cast<uint8_t>(function_ - ENC_REVERB_X1);
+    if (i >= reverbExtraCount(reverb.type)) return;  // a setting this type does not have
+    const uint8_t v = reverb.x[i];
+    if (up_ && (v < kReverbSetMax)) reverb_setExtra(i, static_cast<uint8_t>(v + 1));
+    if (!up_ && (v > 0)) reverb_setExtra(i, static_cast<uint8_t>(v - 1));
+}
+
+void Controller::reverb_beginLoad() {
+    /// @brief A song or a kit starts from the ROOM and the other types' defaults; the bytes 167 to 174 of its body (the ROOM's settings,
+    /// as older firmware writes them) come next, and the RVB block, if it has one, after them (reverb_endLoad).
+    reverb.resetTypes();
+}
+
+void Controller::reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount]) {
+    /// @brief The RVB block of a song or a kit, if it had one: the type shown and each type's own settings. The engine follows in the audio
+    /// path when the type is another one, else it is given the settings now.
+    if (haveBlock_) reverb.loadAll(type_, sets_);
+    reverb.applyEngine();
+    if (menu == REVERB_MENU) lcd_drawReverbMenu();
+    lcd_updateGlobalMenuData(ENC_REVERB_SIZE);
+    lcd_updateGlobalMenuData(ENC_REVERB_DECAY);
+    lcd_updateGlobalMenuData(ENC_REVERB_DAMPING);
+    lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -21023,7 +21196,9 @@ uint32_t Controller::file_genCrc(uint32_t crc_) {
     chWriteBlock(chSettings, chnData);  // and the channel strips
     uint8_t apnData[kApanFileSize];
     apanWriteBlock(apanLfo, apnData);  // and the LFOs on the pans and on the balance
-    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize);
+    uint8_t rvbData[kReverbFileSize];
+    reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);  // and the reverb type and each type's settings
+    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize), rvbData, kReverbFileSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -29773,6 +29948,23 @@ void Controller::processAudioReverb() {
     // 1. REVERB ENGINE PROCESSING
     // Run pre-delay, comb/all-pass, and surround output generation.
     if ((reverb.active) || (reverb.genTransition.active)) {
+        // A change of the type (REVERB page 2): the return fades out over 10 ms, the engine of the new type starts from silence, the return
+        // fades back. Here, in the audio path, so nothing else can be reading the memory the engines share.
+        if ((reverb.engineType != reverb.type) && !(reverb.typeFade > 0.0f)) reverb.startEngine();
+        float fade = reverb.typeFade;
+        const float fadeTarget = (reverb.engineType != reverb.type) ? 0.0f : 1.0f;
+        const float kFadeStep = 1.0f / 441.0f;
+        auto nextFade = [&fade, fadeTarget, kFadeStep]() -> float {
+            if (fade < fadeTarget) {
+                fade += kFadeStep;
+                if (fade > fadeTarget) fade = fadeTarget;
+            } else if (fade > fadeTarget) {
+                fade -= kFadeStep;
+                if (fade < fadeTarget) fade = fadeTarget;
+            }
+            return fade;
+        };
+
         // Cache parameters locally for faster access during the sample loop
         float cFB = reverb.combFeedback;
         float cD1 = reverb.combDecay1;
@@ -29785,6 +29977,50 @@ void Controller::processAudioReverb() {
         // The reverb runs once on the mid signal (L+R)/2; the difference between the channels (the pan
         // of the dry signal) goes around it with the reverb's dry level (centred: no difference).
         const float revDry = (reverb.genTransition.active ? ((reverb.dryFloat * reverb.genTransition.activeWet) + reverb.genTransition.activeDry) : reverb.dryFloat) * fxDryScale;
+        if (reverb.engineType != REVERB_ROOM) {
+            // SPRING or SPACE (ReverbTypes.h): the engine gives a stereo pair of its own; SURROUND is its width (the side signal's share).
+            float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE], dryIn[I2S_BLOCK_SIZE];
+            const bool spring = (reverb.engineType == REVERB_SPRING);
+            const float outScale = reverbOutScale(reverb.engineType);
+            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+                const float inputSample = 0.5f * (audioReverb_L[i] + audioReverb_R[i]) + REVERB_ANTI_DENORMAL;
+                dryIn[i] = inputSample;
+                reverb.preDelayBuffer[reverb.preDelay_recordInterval] = inputSample;
+                const float reverbInput = finiteOrZero(reverb.preDelayBuffer[reverb.preDelay_playInterval]);
+                if (++reverb.preDelay_playInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_playInterval = 0;
+                if (++reverb.preDelay_recordInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_recordInterval = 0;
+                float l, r;
+                if (spring) {
+                    reverb.spring.process(reverbInput, l, r);
+                } else {
+                    reverb.space.process(reverbInput, l, r);
+                }
+                wetL[i] = l * outScale;
+                wetR[i] = r * outScale;
+            }
+            if (!spring) reverb.space.renorm();
+            const float width = reverbWidth(reverb.surround);
+            const float wetGain = reverb.wetFloat * dubReverbGain(dubMix.on);
+            const float dryGain = reverb.dryFloat * fxDryScale;
+            const bool gt = reverb.genTransition.active;
+            const float aW = reverb.genTransition.activeWet, aD = reverb.genTransition.activeDry;
+            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+                const float side = 0.5f * (audioReverb_L[i] - audioReverb_R[i]) * revDry;
+                const float mid = 0.5f * (wetL[i] + wetR[i]);
+                const float sd = 0.5f * (wetL[i] - wetR[i]) * width;
+                const float wg = wetGain * nextFade();
+                float outL = (mid + sd) * wg + dryIn[i] * dryGain;
+                float outR = (mid - sd) * wg + dryIn[i] * dryGain;
+                if (gt) {  // the fade of ACTIVE or PREDELAY: the same crossfade as the ROOM's (the dry of a transition is off in DUB too)
+                    outL = (outL * aW) + (dryIn[i] * aD * fxDryScale);
+                    outR = (outR * aW) + (dryIn[i] * aD * fxDryScale);
+                }
+                audioReverb_L[i] = outL + side;
+                audioReverb_R[i] = outR - side;
+            }
+            reverb.typeFade = fade;
+            return;
+        }
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
             const float inL = audioReverb_L[i], inR = audioReverb_R[i];
             float inputSample = 0.5f * (inL + inR);
@@ -29827,7 +30063,7 @@ void Controller::processAudioReverb() {
             float outL, outR;
 
             // Apply manual wet/dry mix
-            float mixedSignal = (processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on)) + (inputSample * reverb.dryFloat * fxDryScale);
+            float mixedSignal = (processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on) * nextFade()) + (inputSample * reverb.dryFloat * fxDryScale);
 
             // Handle Parameter Transitions
             if (reverb.genTransition.active) {
@@ -29856,6 +30092,7 @@ void Controller::processAudioReverb() {
             audioReverb_L[i] = outL + side;
             audioReverb_R[i] = outR - side;
         }
+        reverb.typeFade = fade;
     } else {
         // Bypass mode: the reverb is off and leaves the pair it got unchanged (the router fills both
         // channels; copying the left into the right would undo every pan).

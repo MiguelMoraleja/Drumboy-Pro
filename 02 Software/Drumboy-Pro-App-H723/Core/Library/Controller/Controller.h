@@ -331,6 +331,7 @@ class Controller {
     uint32_t stageTick = 0;
     uint8_t chBlockSel = 0;                     // the block the chain page edits
     uint8_t songPage = 0;                       // the SONG key's pages: 0 the chain, 1 PERFORM (PerformView.h)
+    uint8_t reverbPage = 0;                     // the REVERB key's pages: 0 as it always was, 1 the TYPE and the type's extra settings (ReverbTypes.h)
     bool perfFillLatch = false;                 // PERFORM's FILL field: the FILL condition holds as if the F key were held
     uint32_t perfViewKey = 0;                   // 0 = the PERFORM view is not drawn
     uint32_t perfViewStateDrawn = 0;
@@ -1055,6 +1056,8 @@ class Controller {
     void lcd_drawReverb_SurroundData();
     void lcd_drawReverb_DryData();
     void lcd_drawReverb_WetData();
+    void lcd_drawReverbPage2();
+    void lcd_drawReverb_P2Data(uint8_t field_);
     // Lfo menu functions
     void lcd_drawLfoMenu(uint8_t lfoNum_);
     void lcd_drawLfo_ActiveData(uint8_t lfoNum_);
@@ -1331,6 +1334,12 @@ class Controller {
 
     void reverb_select();
     void reverb_reset();
+    void reverb_togglePage();
+    void reverb_setType(uint8_t type_);
+    void reverb_setExtra(uint8_t extra_, uint8_t value_);
+    void reverb_pageStep(EncoderFunc function_, bool up_);
+    void reverb_beginLoad();
+    void reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount]);
 
     void reverb_menuRight();
     void reverb_menuLeft();

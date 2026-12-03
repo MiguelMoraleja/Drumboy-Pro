@@ -1,5 +1,6 @@
-// Reverb audition (V1.22, backlog 77): renders the reverb the firmware has today (a faithful copy of its Freeverb layout and constants,
-// Global.h and Controller::processAudioReverb) next to the spring and the space reverb of Global/SpringReverb.h and Global/SpaceReverb.h,
+// Reverb audition (V1.22, backlog 77): renders the ROOM reverb the firmware has always had (a faithful copy of its Freeverb layout and
+// constants, Global.h and Controller::processAudioReverb) next to the SPRING and SPACE types as the firmware builds them (the settings
+// go through ReverbTypes.h: springFromSet, spaceFromSet, reverbWidth, reverbOutScale, the same as the unit's REVERB page 2),
 // on a snare and a one-drop groove, as 44.1 kHz 16-bit stereo WAV files, and prints what can be measured about each: the decay time,
 // how smooth the tail's spectrum is (a diffuse tail's level varies by about 5.6 dB from one frequency to the next; a metallic one
 // by more) and how different the two channels are.
@@ -20,8 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "SpaceReverb.h"
-#include "SpringReverb.h"
+#include "ReverbTypes.h"
 
 static const float kFs = 44100.0f;
 
@@ -93,28 +93,36 @@ struct RoomEngine : Engine {
     RoomEngine(uint8_t size_, uint8_t decay_, uint8_t damping_) { r.init(size_, decay_, damping_, 5, 5); }
     void process(float in_, float& l_, float& r_) override { r.process(in_, l_, r_); }
 };
-struct SpringEngine : Engine {
-    SpringLine l, r;
-    std::vector<float> ml, mr;
-    SpringEngine(SpringSettings (*make_)(uint16_t), uint16_t lenL_, uint16_t lenR_) {
-        ml.assign(lenL_, 0.0f);
-        mr.assign(lenR_, 0.0f);
-        l.init(ml.data(), make_(lenL_), kFs);
-        r.init(mr.data(), make_(lenR_), kFs);
+// SPRING and SPACE as the firmware runs them: the settings of a type (ReverbSet) through the mappings of ReverbTypes.h, the engine's
+// output times reverbOutScale, and SURROUND as the width of the pair (Controller::processAudioReverb).
+struct TypeEngine : Engine {
+    uint8_t type;
+    ReverbSet set;
+    SpringPair spring;
+    SpaceReverb space;
+    std::vector<float> mem;
+    TypeEngine(uint8_t type_, const ReverbSet& set_) : type(type_), set(set_) {
+        mem.assign(type_ == REVERB_SPRING ? springMemoryFloats() : spaceMemoryFloats(), 0.0f);
+        if (type == REVERB_SPRING) {
+            spring.init(mem.data(), springFromSet(set), kFs);
+        } else {
+            space.init(mem.data(), spaceFromSet(set), kFs);
+        }
     }
     void process(float in_, float& l_, float& r_) override {
-        l_ = l.process(in_);
-        r_ = r.process(in_);
+        float l, r;
+        if (type == REVERB_SPRING) {
+            spring.process(in_, l, r);
+        } else {
+            space.process(in_, l, r);
+        }
+        if ((++n & 31) == 0 && type == REVERB_SPACE) space.renorm();
+        const float k = reverbOutScale(type), width = reverbWidth(set.surround);
+        const float mid = 0.5f * (l + r) * k, side = 0.5f * (l - r) * k * width;
+        l_ = mid + side;
+        r_ = mid - side;
     }
-};
-struct SpaceEngine : Engine {
-    SpaceReverb s;
-    std::vector<float> m;
-    SpaceEngine(const SpaceLayout& layout_, const SpaceSettings& set_) {
-        m.assign(layout_.floats(), 0.0f);
-        s.init(m.data(), layout_, set_, kFs);
-    }
-    void process(float in_, float& l_, float& r_) override { s.process(in_, l_, r_); }
+    uint32_t n = 0;
 };
 
 // ---- Drums, synthesised (there are no samples in the repository) -------------------------------------------------------
@@ -369,10 +377,10 @@ int main(int argc, char** argv) {
     const Entry entries[] = {
         {"1_room_current_default", "ROOM as it is now (size 25, decay 50, damping 30: the defaults)", [] { return static_cast<Engine*>(new RoomEngine(25, 50, 30)); }},
         {"2_room_current_big", "ROOM as it is now, set big (size 80, decay 80, damping 30)", [] { return static_cast<Engine*>(new RoomEngine(80, 80, 30)); }},
-        {"3_spring_tight", "SPRING, tight: a small tank, bright, 64 dispersion sections, about 1.5 s", [] { return static_cast<Engine*>(new SpringEngine(springTight, 1103, 1297)); }},
-        {"4_spring_long", "SPRING, long: a dub tank, darker, 96 sections, about 3 s", [] { return static_cast<Engine*>(new SpringEngine(springLong, 1601, 1871)); }},
-        {"5_space_small", "SPACE, small (fits the memory the room reverb uses now), 2.8 s, damped highs", [] { return static_cast<Engine*>(new SpaceEngine(kSpaceSmall, SpaceSettings{2.8f, 0.30f, 0.62f, 4.0f, 0.23f})); }},
-        {"6_space_large", "SPACE, large (1.6 times the memory), 4 s, damped highs", [] { return static_cast<Engine*>(new SpaceEngine(kSpaceLarge, SpaceSettings{4.0f, 0.30f, 0.62f, 5.0f, 0.19f})); }},
+        {"3_spring_default", "SPRING at its defaults (size 45, decay 50, damping 30, twang 50, drip 50, crack 30, tone 50)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPRING, reverbDefaultSet(REVERB_SPRING))); }},
+        {"4_spring_long", "SPRING, a long dub tank (size 75, decay 85, damping 45, drip 80)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPRING, ReverbSet{75, 85, 45, 20, {50, 80, 30, 40}})); }},
+        {"5_space_default", "SPACE at its defaults (size 40, decay 65, damping 50, diffuse 78, drift 50, speed 35)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPACE, reverbDefaultSet(REVERB_SPACE))); }},
+        {"6_space_large", "SPACE, large and long (size 100, decay 85, damping 55)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPACE, ReverbSet{100, 85, 55, 20, {78, 60, 30, 0}})); }},
     };
 
     // The level every return is brought to: the RMS of the first second of the tail after the lone snare (0.25 s to 1.25 s after it),

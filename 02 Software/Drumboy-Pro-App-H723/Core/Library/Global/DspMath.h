@@ -10,8 +10,10 @@
 
 #if defined(__GNUC__)
 #define DSPINLINE __attribute__((always_inline)) inline
+#define DSPNOINLINE __attribute__((noinline))  // big set-up code that a few places call: one copy, not one in every caller
 #else
 #define DSPINLINE inline
+#define DSPNOINLINE
 #endif
 
 // Soft knee: the identity up to 2/3, then a cubic that leaves 2/3 with slope 1 and reaches exactly 1.0 with

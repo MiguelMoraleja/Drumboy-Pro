@@ -26520,22 +26520,15 @@ void Controller::midi_serviceCc() {
         for (uint8_t i = 0; i < kDubStrips; i++) dubThrow[i] = want[i];
     }
 
-    // 4c. THE JOG WHEEL: the echo's TIME, a step per click (a step the setter refuses, while a transition runs, waits)
+    // 4c. THE JOG WHEEL: the cutoff of Filter 1, the dub filter (MidiCc.h: a step of the cutoff table per click, more when turned fast).
+    // It sets the FREQ of the FILTER 1 page whether the filter is on or not; the sound follows when the filter is on.
     {
         const int16_t clicks = t.takeRelative(kCcJog);
-        ccJogPending = (effect[0].type == EF_DELAY) ? static_cast<int16_t>(ccJogPending + clicks) : static_cast<int16_t>(0);  // clicks with another effect on are dropped, not saved up
-        if (ccJogPending > 6) ccJogPending = 6;
-        if (ccJogPending < -6) ccJogPending = -6;
-        if ((ccJogPending != 0) && (effect[0].type == EF_DELAY)) {
-            const uint8_t current = effect[0].subEffect[EF_DELAY].aData;
-            const int next = static_cast<int>(current) + ((ccJogPending > 0) ? 1 : -1);
-            if ((next >= kMinDelayTime) && (next <= kMaxDelayTime)) {
-                effect_setAData(0, EF_DELAY, static_cast<uint8_t>(next));
-                if (effect[0].subEffect[EF_DELAY].aData != current) ccJogPending = static_cast<int16_t>(ccJogPending + ((ccJogPending > 0) ? -1 : 1));
-                ccUiDirty = true;
-            } else {
-                ccJogPending = 0;  // at the end of the range
-            }
+        if (clicks != 0) {
+            const uint32_t now = HAL_GetTick();
+            const int next = ccJogTarget(filter[0].frequency, clicks, now - ccJogMs, kMinFilterFrequency, kMaxFilterFrequency);
+            ccJogMs = now;
+            if (next != filter[0].frequency) filter_setFrequency(0, static_cast<uint8_t>(next));
         }
     }
 

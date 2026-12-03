@@ -13,7 +13,7 @@
 //   TRACK <  and  >    60, 61              the strips move one column
 //   S button 1..8      29 30 31 33..37     ECHO throw while held      -                    -
 //   R button 1..8      38..45              VERB throw while held      -                    -
-//   jog wheel          86                  echo TIME, a step per click
+//   jog wheel          86                  the cutoff of Filter 1, the dub filter (V1.22; it was the echo TIME in V1.21)
 // The S, R and wheel numbers were read from the owner's unit (V1.21); the SELECT buttons (46..53) are not used and the
 // unit has no X-Y pad. The numbers are corrected at one place, here; the DUB desk shows the last controller message
 // ("CC 37 127") for a few seconds so they can be read off the Drumboy itself.
@@ -150,6 +150,30 @@ struct CcTable {
         return n;
     }
 };
+
+// The jog wheel: the cutoff of Filter 1, the dub filter (V1.22). A click moves the cutoff one step of its table (200 steps: 10 Hz
+// apart up to 1 kHz, 100 Hz apart up to 10 kHz, then 1 kHz apart to 20 kHz), and the faster the wheel is turned the more steps a
+// click is worth, so a sweep from the bottom to the top is a flick of the wrist and a slow turn is still fine. The time since the
+// previous click pass, shared among the clicks of this one, tells the speed: a pause longer than kCcJogFirstMs starts again at one
+// step. The numbers are a first guess to be tuned on the unit (the wheel's clicks per turn are not known yet).
+const uint32_t kCcJogFirstMs = 250;  // a gap this long or longer is a new turn: one step per click
+
+inline uint8_t ccJogMultiplier(uint32_t msPerClick_) {
+    if (msPerClick_ >= 60) return 1;
+    if (msPerClick_ >= 30) return 2;
+    if (msPerClick_ >= 15) return 4;
+    return 8;
+}
+
+// current_: the cutoff's step now; clicks_: up minus down since the last pass (not 0); gapMs_: the time since the last pass that had
+// clicks. Returns the new step, held inside min_ and max_.
+inline int ccJogTarget(int current_, int16_t clicks_, uint32_t gapMs_, int min_, int max_) {
+    if (clicks_ == 0) return current_;
+    const int n = (clicks_ < 0) ? -static_cast<int>(clicks_) : static_cast<int>(clicks_);
+    const uint32_t perClick = (gapMs_ >= kCcJogFirstMs) ? kCcJogFirstMs : (gapMs_ / static_cast<uint32_t>(n));
+    const int target = current_ + static_cast<int>(clicks_) * static_cast<int>(ccJogMultiplier(perClick));
+    return (target < min_) ? min_ : ((target > max_) ? max_ : target);
+}
 
 // Take-over of one fader or knob: it applies only once it has reached the value the screen shows (within 2
 // percent), or has moved across it since the last message. It lets go again when the value changed by

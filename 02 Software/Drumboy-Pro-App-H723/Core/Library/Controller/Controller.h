@@ -309,7 +309,7 @@ class Controller {
     uint32_t filterLiveTick = 0;
     volatile uint8_t dubThrow[kDubStrips];      // the throws held on the controller's S and R buttons (THROW_ECHO, THROW_VERB), per layer
     float dubThrowEnv[kDubStrips][2];           // their smoothed envelopes, stepped once per audio block
-    int16_t ccJogPending = 0;                   // jog clicks not yet applied to the echo time (the setter refuses while a transition runs)
+    uint32_t ccJogMs = 0;                       // when the jog wheel last turned (its speed makes a click worth more steps)
     uint16_t ccMonitorSeen[128];                // the last controller message shown on the desk (every CC, mapped or not)
     uint8_t ccLastCc = 0, ccLastValue = 0;
     uint32_t ccLastMs = 0;

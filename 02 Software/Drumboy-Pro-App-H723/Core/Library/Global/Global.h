@@ -1374,6 +1374,7 @@ typedef enum {
     ENC_NOTE_CURSOR                                 = 0xA8,  // NOTE page (the step edit screen as an editor): the edit cursor along the QUANTIZE grid; with the ENC key held it moves the selected note
     ENC_NOTE_LANE                                   = 0xA9,  // NOTE page: what the editor edits, the NOTES or one of the automation lanes DROP, ECHO, REVERB (Automation.h)
     ENC_NOTE_LENGTH                                 = 0xAA,  // NOTE page: the length of an automation event (placed, or the one under the cursor), in points of the grid
+    ENC_STAGE_APAN                                  = 0xAB,  // STAGE page: the LFO on the layer's pan (AutoPan.h), OFF or 1 to 10
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1440,7 +1441,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     {ENC_CH_BLOCK, ENC_CH_ON, ENC_CH_P1, ENC_CH_P2, ENC_CH_P3, ENC_CH_P4, ENC_CH_P5, ENC_CH_P6},
     // STAGE_MENU = 0x1A
     // The selected layer's place on the stereo stage.
-    {ENC_STAGE_PAN, ENC_STAGE_WIDTH, ENC_STAGE_BASS, ENC_STAGE_SPREAD, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE}};
+    {ENC_STAGE_PAN, ENC_STAGE_WIDTH, ENC_STAGE_BASS, ENC_STAGE_SPREAD, ENC_STAGE_APAN, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE}};
 
 // DUB page 2 (the next step in the MIXER cycle): the selected strip's pan and FX send on the top row,
 // the echo's width on the bottom row.
@@ -1660,7 +1661,8 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_LFO_WIDTH,           ENC_RES_F, "WIDTH     ", "LFO   ", "  %", false},
     {ENC_NOTE_CURSOR,         ENC_RES_F, "CURSOR    ", "NOTE  ", "   ", false},
     {ENC_NOTE_LANE,           ENC_RES_S, "LANE      ", "NOTE  ", "   ", false},
-    {ENC_NOTE_LENGTH,         ENC_RES_M, "LENGTH    ", "NOTE  ", "STP", false}
+    {ENC_NOTE_LENGTH,         ENC_RES_M, "LENGTH    ", "NOTE  ", "STP", false},
+    {ENC_STAGE_APAN,          ENC_RES_M, "AUTOPAN   ", "STAGE ", "LFO", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");

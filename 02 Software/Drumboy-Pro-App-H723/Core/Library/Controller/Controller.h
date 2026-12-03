@@ -5,6 +5,7 @@
 
 #include "Dac.h"
 #include "BeatList.h"
+#include "AutoPan.h"
 #include "Euclid.h"
 #include "Global.h"
 #include "FileSummary.h"
@@ -326,6 +327,7 @@ class Controller {
     int8_t stageCorr[kLayerLibrarySize];        // each layer's correlation as shown (StageView.h), kStNoCorr = none
     int8_t stageCorrDrawn[kLayerLibrarySize];
     uint8_t stageSilent[kLayerLibrarySize];     // readings without signal in a row
+    uint8_t stagePanDrawn[kLayerLibrarySize];   // the pan the stage page drew for each layer (it follows an autopan)
     uint32_t stageTick = 0;
     uint8_t chBlockSel = 0;                     // the block the chain page edits
     uint8_t songPage = 0;                       // the SONG key's pages: 0 the chain, 1 PERFORM (PerformView.h)
@@ -348,6 +350,15 @@ class Controller {
     uint32_t fileViewState() const;
     uint32_t quantizeViewState() const;
     void lfo_updateModules();                   // main loop: the LFOs on the filters (LfoMod.h), while the sequencer plays
+    // Autopan (AutoPan.h): an LFO on a layer's pan and on the master balance, followed continuously while the song plays
+    uint8_t apanLfo[kApanDests] = {0};          // the LFO number (0 = none) on each layer's pan and, last, on the master balance; saved in the song's APN block
+    volatile float apanLive[kLayerLibrarySize]; // the pan position the audio gave each layer in its last block (the stage page draws it)
+    float apanMasterPos = 20.0f;                // the master balance's position as the audio last used it (slewed toward the LFO's)
+    float apanMasterL = 1.0f, apanMasterR = 1.0f;  // the master balance gains the last block ended with: the next one ramps from them
+    bool apanMasterHold = false;                // the block after the autopan stops also ramps (back to the set balance)
+    bool lfo_valueOf(uint8_t slot_, float& d_, float& dep_) const;  // an LFO's value now (0..1) and its depth (0..1); false when it is off
+    void apan_setLfo(uint8_t dest_, uint8_t lfo_);                  // dest_: a layer 0..9 or kApanMaster
+    uint8_t stage_panOf(uint8_t layerNum_) const;                   // the pan the stage shows: the live position while an autopan moves it
     void filter_setLfo(uint8_t filterNum_, bool reson_, uint8_t lfo_);
     void lcd_drawFilter_LfoBox(uint8_t filterNum_, uint8_t tab_);
     uint32_t filter_liveKey(uint8_t filterNum_, bool reson_) const;

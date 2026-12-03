@@ -16,6 +16,17 @@ static inline float lfoTableValue(const Lfo& lfo_) {
     return lfo_.invert ? 1.0f - v : v;
 }
 
+static_assert(kLayerLibrarySize == kApanLayers, "one autopan assignment per layer (AutoPan.h)");
+
+// The NUMBER table's power multiplier at an index that is not a whole number (0..100): the master balance's gain between two steps of the table.
+static float numberPowAt(float index_) {
+    if (!(index_ > 0.0f)) return kNumberDataLibrary[0].powMultiplier;
+    if (index_ >= 100.0f) return kNumberDataLibrary[100].powMultiplier;
+    const uint8_t i = static_cast<uint8_t>(index_);
+    const float f = index_ - static_cast<float>(i);
+    return kNumberDataLibrary[i].powMultiplier * (1.0f - f) + kNumberDataLibrary[i + 1].powMultiplier * f;
+}
+
 // The automation block (Automation.h) goes to the file, to the autosave's CRC and back through these three plain functions.
 static void autoSinkToWriter(void* ctx_, const uint8_t* data_, size_t size_) { static_cast<SaveWriter*>(ctx_)->write(data_, static_cast<uint32_t>(size_)); }
 static void autoSinkToCrc(void* ctx_, const uint8_t* data_, size_t size_) {
@@ -3781,7 +3792,9 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             break;
 
         case ENC_MIXER_PAN:
-            if (mixer.pan < kMaxMixerPan)
+            if (keyboard.shiftKeyPress && (menu == MIXER_MENU))  // SHIFT + turn: the LFO on the balance (AutoPan.h)
+                apan_setLfo(kApanMaster, (apanLfo[kApanMaster] < kApanLfoMax) ? static_cast<uint8_t>(apanLfo[kApanMaster] + 1) : static_cast<uint8_t>(0));
+            else if (mixer.pan < kMaxMixerPan)
                 mixer_setPan(mixer.pan + 1);
             break;
 
@@ -4431,6 +4444,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_STAGE_WIDTH:
         case ENC_STAGE_BASS:
         case ENC_STAGE_SPREAD:
+        case ENC_STAGE_APAN:
             if (menu == STAGE_MENU) stage_step(encoder[encoderNum_].function, true);
             break;
 
@@ -4503,7 +4517,9 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
             break;
 
         case ENC_MIXER_PAN:
-            if (mixer.pan > kMinMixerPan)
+            if (keyboard.shiftKeyPress && (menu == MIXER_MENU))
+                apan_setLfo(kApanMaster, (apanLfo[kApanMaster] > 0) ? static_cast<uint8_t>(apanLfo[kApanMaster] - 1) : kApanLfoMax);
+            else if (mixer.pan > kMinMixerPan)
                 mixer_setPan(mixer.pan - 1);
             break;
 
@@ -5123,6 +5139,7 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_STAGE_WIDTH:
         case ENC_STAGE_BASS:
         case ENC_STAGE_SPREAD:
+        case ENC_STAGE_APAN:
             if (menu == STAGE_MENU) stage_step(encoder[encoderNum_].function, false);
             break;
 
@@ -7207,6 +7224,7 @@ void Controller::file_readNotes(const char* fileName_) {
     genClear(genMix);  // and without a GEN block it has no generators and no hiss
     rhythm.quantizeStrength = kQuantizeStrengthDefault;  // and without a QNT block recording snaps fully, as before
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // and without an LFD block no LFO is on a filter
+    memset(apanLfo, 0, sizeof apanLfo);  // and without an APN block no LFO is on a pan or on the balance
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;  // an echo pushed past 100 % with the X-Y pad is back to its song's feedback
     if (f_open(&sd.file, fileName_, FA_READ) != FR_OK) return;
     uint8_t buffer[kNoteHeaderSize + 64 * kNoteEntrySize];
@@ -7297,8 +7315,15 @@ void Controller::file_readNotes(const char* fileName_) {
                                                     // The AUT block follows the LPW block (Automation.h): the DROP, ECHO and REVERB events. A damaged one leaves the set empty.
                                                     if (lpwGot == kLfoWidthFileSize) {
                                                         autoBusy = true;  // the sequencer's tick leaves the set alone while it is replaced
-                                                        autoReadBlock(autoSet, autoSourceFromFile, &sd.file);
+                                                        const bool autRead = autoReadBlock(autoSet, autoSourceFromFile, &sd.file);
                                                         autoBusy = false;
+                                                        // The APN block follows the AUT block (AutoPan.h): the LFOs on the pans and on the balance.
+                                                        if (autRead) {
+                                                            uint8_t apnData[kApanFileSize] = {0};
+                                                            UINT apnGot = 0;
+                                                            uint8_t apnAssign[kApanDests];
+                                                            if ((f_read(&sd.file, apnData, kApanFileSize, &apnGot) == FR_OK) && apanReadBlock(apnAssign, apnData, static_cast<uint16_t>(apnGot))) memcpy(apanLfo, apnAssign, sizeof apanLfo);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -7433,6 +7458,10 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             out.write(lpwData, kLfoWidthFileSize);
             // and the AUT block after the LPW block (Automation.h): the DROP, ECHO and REVERB events of every layer and song part
             autoWriteBlock(autoSet, autoSinkToWriter, &out);
+            // and the APN block after the AUT block (AutoPan.h): the LFOs on the pans and on the balance
+            uint8_t apnData[kApanFileSize];
+            apanWriteBlock(apanLfo, apnData);
+            out.write(apnData, kApanFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -11263,6 +11292,17 @@ void Controller::lcd_drawMixer_PanData() {
     // 2. VALUE DRAW
     // Draw current pan value.
     lcd.drawText(kMixerPanDataLibrary[mixer.pan].nameLongR, kMenuDataTextSize, kMenuDataX[5], kMenuDataY[5]);
+
+    // 3. THE LFO ON THE BALANCE (AutoPan.h): "LFO 03" in yellow under the field, blank when none
+    if (apanLfo[kApanMaster] != 0) {
+        char text[12];
+        snprintf(text, sizeof text, "  LFO %02u", static_cast<unsigned>(apanLfo[kApanMaster]));
+        lcd_setMenuTextState(YELLOW);
+        lcd.drawText(text, kMenuTextBoxTextSize, kMenuTextBoxX[5], kMenuTextBoxY[5]);
+    } else {
+        lcd_setMenuTextState(BLACK);
+        lcd.drawText("        ", kMenuTextBoxTextSize, kMenuTextBoxX[5], kMenuTextBoxY[5]);
+    }
 }
 
 void Controller::lcd_drawMixer_LimiterData() {
@@ -14822,6 +14862,7 @@ void Controller::file_newAction() {
     autoBusy = false;
     genClear(genMix);
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // a new song has no LFO on a filter
+    memset(apanLfo, 0, sizeof apanLfo);  // nor on a pan or on the balance
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;
     chainRestart(songChain, chainPlay);
     songStepSel = 0;
@@ -20980,7 +21021,9 @@ uint32_t Controller::file_genCrc(uint32_t crc_) {
     dubLineWrite(dubMix, linData);  // and the LINE IN channel
     uint8_t chnData[kChFileSize];
     chWriteBlock(chSettings, chnData);  // and the channel strips
-    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize);
+    uint8_t apnData[kApanFileSize];
+    apanWriteBlock(apanLfo, apnData);  // and the LFOs on the pans and on the balance
+    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -25198,7 +25241,7 @@ void Controller::stage_select(uint8_t layerNum_) {
 }
 
 void Controller::lcd_drawStage_Slot(uint8_t slot_) {
-    /// @brief One of the four fields of the stage page: PAN, WIDTH, BASS MONO, SPREAD of the selected layer.
+    /// @brief One of the five fields of the stage page: PAN, WIDTH, BASS MONO, SPREAD and AUTOPAN of the selected layer.
     if (selectedLayerNum < 0) return;
     const uint8_t layer = static_cast<uint8_t>(selectedLayerNum);
     char header[16], sign[8] = "   ", text[24];
@@ -25207,6 +25250,11 @@ void Controller::lcd_drawStage_Slot(uint8_t slot_) {
         panLabel(label, sizeof label, dubMix.pan[layer]);
         snprintf(header, sizeof header, "PAN       ");
         snprintf(text, sizeof text, "%10s", label);
+    } else if (slot_ == 4) {  // AUTOPAN: the LFO that moves the pan (AutoPan.h)
+        snprintf(header, sizeof header, "AUTOPAN   ");
+        char lfoText[12] = "OFF";
+        if (apanLfo[layer] != 0) snprintf(lfoText, sizeof lfoText, "LFO%.3s", kLfoNameDataLibrary[apanLfo[layer] <= kApanLfoMax ? apanLfo[layer] : 0].nameShortR);
+        snprintf(text, sizeof text, "%10s", lfoText);
     } else {
         const uint8_t i = static_cast<uint8_t>(slot_ - 1);  // WIDTH, BASS, SPREAD: the IMAGE block's parameters
         snprintf(header, sizeof header, "%s", chParam(CH_IMAGE, i).name);
@@ -25222,12 +25270,12 @@ void Controller::lcd_drawStage_Slot(uint8_t slot_) {
 }
 
 void Controller::lcd_drawStageMenu() {
-    /// @brief The stage page: the layer number next to the icon and the four fields.
+    /// @brief The stage page: the layer number next to the icon and the five fields.
     lcd_drawMenuIcon(STAGE_MENU);
     lcd_setMenuHeaderState(CYAN);
     if (selectedLayerNum >= 0) lcd.drawText(kDataMenuNum + selectedLayerNum, 1, kMenuNumX, kMenuNumY);
-    for (uint8_t f = 0; f < 4; f++) lcd_drawStage_Slot(f);
-    for (uint8_t f = 4; f < 8; f++) {  // the chain page's fields on the bottom row are gone: blank them
+    for (uint8_t f = 0; f < 5; f++) lcd_drawStage_Slot(f);
+    for (uint8_t f = 5; f < 8; f++) {  // the chain page's fields on the bottom row are gone: blank them
         lcd_setMenuHeaderState(CYAN);
         lcd.drawText("          ", kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
         lcd_setMenuSignState(CYAN);
@@ -25249,6 +25297,11 @@ void Controller::stage_step(EncoderFunc function_, bool up_) {
         lcd_drawStage_Slot(0);
         return;
     }
+    if (function_ == ENC_STAGE_APAN) {  // the LFO on the pan: OFF, 1 to 10 (wrapping)
+        const uint8_t cur = apanLfo[layer];
+        apan_setLfo(layer, up_ ? ((cur < kApanLfoMax) ? static_cast<uint8_t>(cur + 1) : static_cast<uint8_t>(0)) : ((cur > 0) ? static_cast<uint8_t>(cur - 1) : kApanLfoMax));
+        return;
+    }
     const uint8_t i = static_cast<uint8_t>(function_ - ENC_STAGE_WIDTH);  // 0 WIDTH, 1 BASS MONO, 2 SPREAD
     ChSettings& s = chSettings[layer];
     chParamStep(s, CH_IMAGE, i, up_);
@@ -25263,6 +25316,7 @@ uint32_t Controller::stageViewState() const {
     mix(static_cast<uint32_t>(selectedLayerNum + 2));
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         mix(dubMix.pan[i]);
+        mix(apanLfo[i]);
         mix((static_cast<uint32_t>(chSettings[i].imgWidth) << 24) | (static_cast<uint32_t>(chSettings[i].imgBass) << 16) | (static_cast<uint32_t>(chSettings[i].imgSpread) << 8) | (chOn(chSettings[i], CH_IMAGE) ? 1u : 0u));
         const int8_t sec = layerLibrary[i].playSampleSector;
         mix((sec >= 0 && sampleSectorLibrary[sec].stereo) ? 1u : 0u);
@@ -25275,9 +25329,10 @@ uint32_t Controller::stageViewState() const {
 
 StRow Controller::stageRowOfLayer(uint8_t layerNum_, int8_t corr_) const {
     /// @brief What the stage shows for a layer: its pan, its image (the settings of its channel strip), whether its sample is stereo, the correlation.
+    if (layerNum_ >= kLayerLibrarySize) layerNum_ = 0;
     const int8_t sec = layerLibrary[layerNum_].playSampleSector;
     const bool stereoSample = (sec >= 0) && sampleSectorLibrary[sec].stereo && (genMix.type[layerNum_] == GEN_OFF);
-    return stRowOf(dubMix.pan[layerNum_], chSettings[layerNum_], stereoSample, corr_);
+    return stRowOf(stage_panOf(layerNum_), chSettings[layerNum_], stereoSample, corr_);
 }
 
 void Controller::lcd_drawStageViewData() {
@@ -25291,6 +25346,7 @@ void Controller::lcd_drawStageViewData() {
         layerShortName(i, name, sizeof name);
         stDrawRow(g, i, name, row, static_cast<int8_t>(i) == selectedLayerNum, layerAudible(i));
         stageCorrDrawn[i] = stageCorr[i];
+        stagePanDrawn[i] = row.pan;
     }
 }
 
@@ -25316,9 +25372,11 @@ void Controller::lcd_drawStageViewPlay() {
             stageSilent[i] = 0;
             stageCorr[i] = stCorrSmooth(stageCorr[i], reading);
         }
-        if (stageCorr[i] == stageCorrDrawn[i]) continue;
+        const uint8_t panNow = stage_panOf(i);  // an autopan moves the bar
+        if ((stageCorr[i] == stageCorrDrawn[i]) && (panNow == stagePanDrawn[i])) continue;
         stageCorrDrawn[i] = stageCorr[i];
         const StRow row = stageRowOfLayer(i, stageCorr[i]);
+        stagePanDrawn[i] = row.pan;
         char name[16];
         layerShortName(i, name, sizeof name);
         stDrawRow(g, i, name, row, static_cast<int8_t>(i) == selectedLayerNum, layerAudible(i));
@@ -26078,6 +26136,35 @@ void Controller::filter_setLfo(uint8_t filterNum_, bool reson_, uint8_t lfo_) {
     if ((filterNum_ > 1) || (lfo_ > kMaxLfo)) return;
     (reson_ ? filter[filterNum_].lfoReson : filter[filterNum_].lfoFreq) = lfo_;
     if (((menu == FILTER_0_MENU) && (filterNum_ == 0)) || ((menu == FILTER_1_MENU) && (filterNum_ == 1))) lcd_drawFilter_LfoBox(filterNum_, reson_ ? 4 : 3);
+}
+
+bool Controller::lfo_valueOf(uint8_t slot_, float& d_, float& dep_) const {
+    /// @brief An LFO's value now, 0..1 with 0.5 in the middle, and its depth 0..1, as every reader of the LFOs takes them (slot 1 to 10; 0 or an LFO that
+    /// is not active gives false). Safe in the audio interrupt: it reads the counter the sequencer advances and a table.
+    if ((slot_ == 0) || (slot_ > kLfoLibrarySize) || !lfoLibrary[slot_ - 1].active) return false;
+    const Lfo& lfo = lfoLibrary[slot_ - 1];
+    d_ = lfoTableValue(lfo);
+    dep_ = kNumberDataLibrary[lfo.depth].stdMultiplier;
+    return true;
+}
+
+void Controller::apan_setLfo(uint8_t dest_, uint8_t lfo_) {
+    /// @brief The LFO on a layer's pan (the STAGE page's AUTOPAN) or on the master balance (the MIXER page, SHIFT + PAN): 0 = none, 1 to 10. Shows it.
+    if ((dest_ >= kApanDests) || (lfo_ > kApanLfoMax)) return;
+    apanLfo[dest_] = lfo_;
+    if ((dest_ == kApanMaster) && (menu == MIXER_MENU)) lcd_drawMixer_PanData();
+    if ((dest_ < kApanLayers) && (menu == STAGE_MENU) && (selectedLayerNum == static_cast<int8_t>(dest_))) lcd_drawStage_Slot(4);
+    if (menu == STAGE_MENU) viewDirty = true;
+}
+
+uint8_t Controller::stage_panOf(uint8_t layerNum_) const {
+    /// @brief The pan the stage page shows for a layer: its set pan, or while an LFO moves it (the song plays) the position the audio last gave it.
+    if (layerNum_ >= kLayerLibrarySize) return kPanCentre;
+    if ((apanLfo[layerNum_] != 0) && playActive && !metronome.precountState) {
+        const float p = apanLive[layerNum_];
+        return static_cast<uint8_t>((p <= 0.0f) ? 0.0f : ((p >= static_cast<float>(kPanMax)) ? static_cast<float>(kPanMax) : p + 0.5f));
+    }
+    return dubMix.pan[layerNum_];
 }
 
 void Controller::lfo_updateModules() {
@@ -29464,13 +29551,25 @@ void Controller::processAudioRouting() {
     // one destination latched at the note.
     float dubGains[kDubStrips][kRouteNodeCount];
     float panGain[kDubStrips][2];
+    const bool apanRun = playActive && !metronome.precountState;  // the LFOs of the autopan move while the song plays
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-        if (panCachePos[i] != dubMix.pan[i]) {  // cosf and sinf only when the pan changed
-            panCachePos[i] = dubMix.pan[i];
-            panGains(panCachePos[i], panCacheGain[i][0], panCacheGain[i][1]);
+        float apanD, apanDep;
+        if ((apanLfo[i] != 0) && apanRun && lfo_valueOf(apanLfo[i], apanD, apanDep)) {
+            // An LFO on the pan (AutoPan.h): the position it gives in this block, at constant power (cosf and sinf for this layer only); the
+            // gains are ramped through the block with the others, so the sweep has no steps.
+            const float pos = apanPosition(static_cast<float>(dubMix.pan[i]), apanD, apanDep);
+            apanGains(pos, panGain[i][0], panGain[i][1]);
+            apanLive[i] = pos;
+            panCachePos[i] = 0xFF;  // the whole-step gains are found again when the autopan stops
+        } else {
+            if (panCachePos[i] != dubMix.pan[i]) {  // cosf and sinf only when the pan changed
+                panCachePos[i] = dubMix.pan[i];
+                panGains(panCachePos[i], panCacheGain[i][0], panCacheGain[i][1]);
+            }
+            panGain[i][0] = panCacheGain[i][0];
+            panGain[i][1] = panCacheGain[i][1];
+            apanLive[i] = static_cast<float>(dubMix.pan[i]);
         }
-        panGain[i][0] = panCacheGain[i][0];
-        panGain[i][1] = panCacheGain[i][1];
         // A throw (S and R buttons of the controller) opens the strip's echo or reverb send fully while held, smoothed.
         const uint8_t heldThrows = auto_throwsNow(i);  // held on the controller, or by the automation
         dubThrowStep(dubThrowEnv[i][0], (heldThrows & THROW_ECHO) != 0);
@@ -29798,14 +29897,44 @@ void Controller::processAudioSend(uint32_t* outputBuffer) {
         hissRender(genDsp.hiss, genMix.hissType, genMix.hissLevel, genMix.hissTone, genMix.hissDuck, key, genDsp.hissL, genDsp.hissR, I2S_BLOCK_SIZE);
     }
 
+    // The master balance: the mixer's own left and right gains, or, with an LFO on it (AutoPan.h, set on the MIXER page), the position the
+    // LFO gives, slewed (a jump takes 15 ms) and ramped through the block from where the last one ended. The block after the autopan stops
+    // ramps back to the set balance.
+    float balL = mixer.volumeLeftFloat, balR = mixer.volumeRightFloat, balStepL = 0.0f, balStepR = 0.0f;
+    {
+        float d, dep;
+        const bool apanOn = (apanLfo[kApanMaster] != 0) && playActive && !metronome.precountState && lfo_valueOf(apanLfo[kApanMaster], d, dep);
+        float tL = mixer.volumeLeftFloat, tR = mixer.volumeRightFloat;
+        if (apanOn) {
+            apanMasterPos = apanSlew(apanMasterPos, apanPosition(static_cast<float>(mixer.pan), d, dep), kApanMasterSlew);
+            float li, ri;
+            apanBalanceIndex(apanMasterPos, li, ri);
+            tL = numberPowAt(li);
+            tR = numberPowAt(ri);
+        } else {
+            apanMasterPos = static_cast<float>(mixer.pan);
+        }
+        if (apanOn || apanMasterHold) {
+            balL = apanMasterL;
+            balR = apanMasterR;
+            balStepL = (tL - balL) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+            balStepR = (tR - balR) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+        }
+        apanMasterHold = apanOn;
+        apanMasterL = tL;
+        apanMasterR = tR;
+    }
+
     for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
         // One NaN or infinity here would sit in the master low-pass for good and silence the output.
         float outL = finiteOrZero(audioSend_L[i] + previewBlock[i] + (hissOn ? genDsp.hissL[i] : 0.0f));
         float outR = finiteOrZero(audioSend_R[i] + previewBlock[i] + (hissOn ? genDsp.hissR[i] : 0.0f));
 
-        // Apply master volume gains
-        outL *= mixer.volumeLeftFloat;
-        outR *= mixer.volumeRightFloat;
+        // Apply master volume gains (the balance)
+        balL += balStepL;
+        balR += balStepR;
+        outL *= balL;
+        outR *= balR;
 
         // Apply low-pass filters if active
         if (lpf[0].active) outL = processAudioLpfHelper(0, outL);

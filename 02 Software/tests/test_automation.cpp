@@ -296,10 +296,82 @@ static void testRecorder() {
     CHECK(got.size() == 3 && got[0].start == 2000 && got[0].end == 3200 && got[1].start == 0 && got[1].end == 3200 && got[2].start == 0 && got[2].end == 3200, "held for three loops: one event cut at each end");
 }
 
+// The whole path of a gesture across the song end, as the Controller runs it: the recorder looks at the position first (auto_recordSync), then
+// the release is put at the same position, and each finished event is snapped (autoSnapSpan) and added to the lane.
+static void testGestureAcrossLoop() {
+    struct Lane {
+        AutoLaneData l;
+    } lane = {};
+    auto emit = [&](uint8_t, uint8_t, uint8_t, uint16_t st, uint16_t en) {
+        uint16_t a, b;
+        if (autoSnapSpan(st, en, 3200, 2, 100, a, b)) autoAdd(lane.l, a, b, 3200);
+    };
+    AutoRecorder r;
+    autoRecReset(r);
+    autoRecTick(r, 2990, 3200, 0, true, emit);
+    autoRecPress(r, 3, AUTO_DROP, 3150, 0);  // MUTE + pad a little before the end of the song
+    autoRecTick(r, 3190, 3200, 0, true, emit);
+    // The song loops; the performer lets go at 50. The recorder looks first, then the release:
+    const uint16_t at = 50;
+    autoRecTick(r, at, 3200, 0, true, emit);
+    autoRecRelease(r, 3, AUTO_DROP, at, emit);
+    CHECK(lane.l.count == 2 && lane.l.ev[0].start == 0 && lane.l.ev[0].end == 200 && lane.l.ev[1].start == 3000 && lane.l.ev[1].end == 3200,
+          "a drop held across the song end is its last point and the first one: %u events, [%u,%u) [%u,%u)", lane.l.count, lane.l.ev[0].start, lane.l.ev[0].end, lane.l.ev[1].start, lane.l.ev[1].end);
+    // Without the look (the old order) the release came first and the take was lost.
+    AutoRecorder r2;
+    autoRecReset(r2);
+    int emitted = 0;
+    auto count = [&](uint8_t, uint8_t, uint8_t, uint16_t, uint16_t) { emitted++; };
+    autoRecTick(r2, 2990, 3200, 0, true, count);
+    autoRecPress(r2, 3, AUTO_DROP, 3150, 0);
+    autoRecTick(r2, 3190, 3200, 0, true, count);
+    autoRecRelease(r2, 3, AUTO_DROP, 50, count);
+    CHECK(emitted == 0, "(a release put before the recorder saw the loop is lost: that is why the Controller looks first)");
+}
+
+// The span a recorded gesture becomes (autoSnapSpan): snapped to the grid, never wrapped to the start, always inside the song.
+static void testSnapSpan() {
+    uint16_t a = 0, b = 0;
+    CHECK(autoSnapSpan(3150, 3200, 3200, 2, 100, a, b) && a == 3000 && b == 3200, "a gesture pressed just before the song end is the last point of the grid ([%u,%u)), not the whole song", a, b);
+    CHECK(autoSnapSpan(3000, 3200, 3200, 2, 100, a, b) && a == 3000 && b == 3200, "a take on the grid up to the end stays as it is");
+    CHECK(autoSnapSpan(0, 50, 3200, 2, 100, a, b) && a == 0 && b == 200, "the part after the loop (0 to 50) lasts one point: [%u,%u)", a, b);
+    CHECK(autoSnapSpan(100, 110, 3200, 2, 100, a, b) && a == 200 && b == 400, "a short take in the middle lasts one point (200 to 400)");
+    CHECK(autoSnapSpan(1000, 1400, 3200, 2, 100, a, b) && a == 1000 && b == 1400, "a take on the grid keeps its ends");
+    CHECK(autoSnapSpan(1030, 1390, 3200, 2, 100, a, b) && a == 1000 && b == 1400, "ends snap to the nearest points");
+    CHECK(autoSnapSpan(3190, 3199, 3200, 2, 100, a, b) && a == 3000 && b == 3200, "a take wholly after the last point is that point to the end");
+    CHECK(autoSnapSpan(5, 9, 100, 2, 100, a, b) && a == 0 && b == 100, "a song shorter than the grid step: the whole song");
+    CHECK(autoSnapSpan(0, 1, 1, 13, 100, a, b) && a == 0 && b == 1, "the shortest song");
+    CHECK(!autoSnapSpan(0, 10, 0, 2, 100, a, b), "a song of no length has no span");
+    // Every grid, strength and song length: start < end <= song, no longer than the take plus one grid step.
+    const uint16_t songs[] = {3200, 1600, 800, 400, 100, 7, 1};
+    for (uint16_t song : songs) {
+        for (uint8_t grid = 0; grid < kQuantizeGridCount; grid++) {
+            const QuantizeGridInfo& g = quantizeGrid(grid);
+            const uint32_t step = (grid == kQuantizeGridOff) ? 50u : (g.periodThirds + 2u) / 3u;  // (OFF is snapped to 1 interval but a take lasts at least a 1:64)
+            for (uint8_t strength : {100, 50, 0}) {
+                for (int n = 0; n < 400; n++) {
+                    const uint16_t s0 = static_cast<uint16_t>(rnd(song + 40)), len = static_cast<uint16_t>(rnd(rnd(2) ? 60 : 3000));
+                    const uint16_t e0 = static_cast<uint16_t>(s0 + len > 65000 ? 65000 : s0 + len);
+                    if (!autoSnapSpan(s0, e0, song, grid, strength, a, b)) {
+                        CHECK(false, "a span exists (song %u grid %u in %u..%u)", song, grid, s0, e0);
+                        continue;
+                    }
+                    const bool okRange = (a < b) && (b <= song) && (a < song);
+                    const bool okLen = (s0 >= song) || (static_cast<uint32_t>(b - a) <= static_cast<uint32_t>(len) + step + 2u) || (b == song && a + step >= song);
+                    CHECK(okRange, "inside the song: song %u grid %u strength %u %u..%u gave %u..%u", song, grid, strength, s0, e0, a, b);
+                    CHECK(okLen, "no longer than the take plus a step: song %u grid %u strength %u %u..%u gave %u..%u", song, grid, strength, s0, e0, a, b);
+                }
+            }
+        }
+    }
+}
+
 int main() {
     testLane();
     testBlock();
     testRecorder();
+    testSnapSpan();
+    testGestureAcrossLoop();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

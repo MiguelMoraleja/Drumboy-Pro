@@ -12,6 +12,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "Quantize.h"
+
 // The functions that loop over events or over every lane are kept out of line: the firmware build (-Ofast) unrolled and inlined them into every
 // caller, 19 KB of flash for what is a few hundred bytes of code.
 #if defined(__GNUC__)
@@ -235,6 +237,38 @@ AUTO_NOINLINE inline bool autoReadBlock(AutoSet& s_, AutoSource source_, void* c
     }
     if (!ok) autoClearAll(s_);
     return ok;
+}
+
+// The span a recorded gesture becomes: both ends snapped to the QUANTIZE grid (at the grid's strength) and kept inside the song. Unlike a
+// recorded note, an end never wraps to the start (quantizeSnap does): a gesture released just before the song end ends AT it, and one pressed
+// just before it is the last point of the grid, so [3150, 3200) of a song of 3200 is [3000, 3200) at 1:16 and not the whole song. A take shorter
+// than a point lasts one point. Always start < end <= song_ afterwards. False only for a song of length 0.
+AUTO_NOINLINE inline bool autoSnapSpan(uint16_t start_, uint16_t end_, uint16_t song_, uint8_t grid_, uint8_t strength_, uint16_t& outStart_, uint16_t& outEnd_) {
+    if (song_ == 0) return false;
+    const QuantizeSpec spec = quantizeSpec(grid_);
+    const struct {
+        uint8_t grid, strength;
+        uint16_t song;
+        uint32_t snap(uint16_t x_) const {
+            int32_t v = static_cast<int32_t>(quantizeNearest(x_, grid));
+            if (strength < 100) {
+                const int32_t delta = v - static_cast<int32_t>(x_);
+                v = static_cast<int32_t>(x_) + (delta * static_cast<int32_t>(strength) + ((delta >= 0) ? 50 : -50)) / 100;
+            }
+            return (v < 0) ? 0u : ((static_cast<uint32_t>(v) > song) ? song : static_cast<uint32_t>(v));
+        }
+    } snapper = {grid_, strength_, song_};
+    uint32_t s = snapper.snap(start_);
+    uint32_t e = (end_ >= song_) ? song_ : snapper.snap(end_);
+    if (s >= song_) s = quantizeSpecPrev(song_, spec);  // pressed after the last point: that point
+    if (e <= s) {
+        e = quantizeSpecNext(s, spec);
+        if ((e <= s) || (e > song_)) e = song_;
+    }
+    if (s >= e) return false;
+    outStart_ = static_cast<uint16_t>(s);
+    outEnd_ = static_cast<uint16_t>(e);
+    return true;
 }
 
 // --- Recording: the gestures of a performance become events ----------------------------------------------------

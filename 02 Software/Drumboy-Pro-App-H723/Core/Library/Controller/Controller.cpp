@@ -54,6 +54,12 @@ struct ChDsp {
 };
 static ChDsp chDsp __attribute__((section(".dtcm")));
 
+// The automation (Automation.h) in the DTCM RAM as well: the sequencer's tick reads it at every step and no DMA touches it. All zero is its
+// empty state (no events, nothing held), so main()'s zeroing is the whole initialisation.
+static AutoSet autoSet __attribute__((section(".dtcm")));                                  // the events of every lane of every layer in every bank
+static AutoLaneData autoClipboard[kLayerLibrarySize][kAutoLanes] __attribute__((section(".dtcm")));  // the lanes of the bank COPY picked up (they follow the bank to PASTE)
+static AutoRecorder autoRec __attribute__((section(".dtcm")));                             // the gestures held while REC runs
+
 Controller::Controller()
 
     /* --- SECTION 1: DSP MODULES (hardware drivers: see Controller.h) ----- */
@@ -7731,9 +7737,8 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                         layerInst_setStyle(i, (bool)data[offset + 22]);
                     }
 
-                    // Channel strips: the kit's, or every block off for a kit without them (older firmware)
+                    // Channel strips: the kit's; a kit without them (made by older firmware) leaves the strips as they are
                     if (kitStripsRead) chPublishSettings(kitStrips);
-                    else chInitSettings();
                     // LFO pulse widths: the kit's, or 50 (a square) for a kit without them
                     for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfo_setWidth(i, kitLfoWidthsRead ? kitLfoWidths[i] : kLfoWidthDefault);
 
@@ -12749,7 +12754,9 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
         lcd.setForeColor(CYAN);
         lcd.drawText("WIDTH", 5, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);
     } else {
-        lcd.drawText(rateStr, 3, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
+        char rateBuf[5];
+        snprintf(rateBuf, sizeof rateBuf, "%-4.3s", rateStr);  // (four characters: it also clears the % of the WIDTH text, which is one wider)
+        lcd.drawText(rateBuf, 4, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
         lcd.setForeColor(GRAY_75);
         lcd.drawText("BAR   ", 6, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);  // (six characters: it also clears the WIDTH label)
     }
@@ -23368,6 +23375,7 @@ void Controller::euclid_clear() {
 void Controller::euclid_step(EncoderFunc function_, bool up_) {
     /// @brief Steps one EUCLID field (wrapping) and applies the pattern.
 
+    if (euclidBank != activeSongBank) euclid_bankChanged();  // the song part moved since update() looked: the turn belongs to the new part's settings
     switch (function_) {
         case ENC_EUC_STEPS:
             euclidSteps = up_ ? ((euclidSteps < kEuclidMaxSteps) ? euclidSteps + 1 : 1) : ((euclidSteps > 1) ? euclidSteps - 1 : kEuclidMaxSteps);
@@ -26443,9 +26451,10 @@ void Controller::note_place() {
             textFullFlag = true;  // the lane holds eight events
             return;
         }
-        __disable_irq();
-        autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
-        __enable_irq();
+        {
+            IrqGuard irq;
+            autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+        }
         lcd_drawNote_Data();
         viewDirty = true;
         return;
@@ -26480,22 +26489,26 @@ void Controller::note_stepEntry() {
 }
 
 void Controller::note_deleteBeat() {
-    /// @brief ENC + CLEAR on the NOTE page: removes the selected note (the one before it is selected afterwards). The cursor stays where the
-    /// note was, ready to place another. On an automation lane it removes the event under the cursor, or with ADD held every event of the lane.
+    /// @brief ENC + CLEAR on the NOTE page: removes the note under the edit cursor (the one before it is selected afterwards); with the cursor on
+    /// no note nothing is removed. The cursor stays where the note was, ready to place another. On an automation lane it removes the event under the cursor, or with ADD held every event of the lane.
     if ((noteLane != 0) && (selectedLayerNum >= 0)) {
         const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
         AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
         if (keyboard.shiftKeyPress) autoClearLane(tmp);
         else if (!autoRemoveAt(tmp, noteCursor)) return;
-        __disable_irq();
-        autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
-        __enable_irq();
+        {
+            IrqGuard irq;
+            autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+        }
         lcd_drawNote_Data();
         viewDirty = true;
         return;
     }
-    if (!note_validSelection()) return;
+    if (selectedLayerNum < 0) return;
     const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+    const int16_t under = beatListFind(bank, noteCursor);  // the note under the cursor: the one the screen's cursor marks (not a selected note elsewhere)
+    if (under < 0) return;
+    selectedBeatNum = static_cast<int8_t>(under);
     const uint16_t start = bank.beatLibrary[selectedBeatNum].getStartInterval();
     layerSongScratch = bank;
     const int16_t next = beatListRemove(layerSongScratch, static_cast<uint8_t>(selectedBeatNum), songInterval);
@@ -26516,9 +26529,10 @@ void Controller::auto_copyBank(bool toClipboard_) {
         if (toClipboard_) {
             memcpy(autoClipboard[i], autoSet.lane[i][activeSongBank], sizeof autoClipboard[i]);
         } else {
-            __disable_irq();
-            memcpy(autoSet.lane[i][activeSongBank], autoClipboard[i], sizeof autoClipboard[i]);
-            __enable_irq();
+            {
+                IrqGuard irq;
+                memcpy(autoSet.lane[i][activeSongBank], autoClipboard[i], sizeof autoClipboard[i]);
+            }
         }
     }
 }
@@ -26571,45 +26585,61 @@ void Controller::auto_addEvent(uint8_t layer_, uint8_t bank_, uint8_t lane_, uin
     /// @brief An event the recorder has finished: its ends are snapped to the QUANTIZE grid (as a recorded note is) and it is added to its lane,
     /// merging with those it reaches. A take shorter than a point lasts one point. Main loop only; the lane is swapped in with the tick held off.
     if ((layer_ >= kAutoLayers) || (bank_ >= kAutoBanks) || (lane_ >= kAutoLanes) || (songInterval == 0)) return;
-    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
-    uint16_t start = quantizeSnap(start_, rhythm.quantize, rhythm.quantizeStrength, songInterval);
-    uint16_t end;
-    if (end_ >= songInterval) {
-        end = songInterval;
-    } else {
-        end = quantizeSnap(end_, rhythm.quantize, rhythm.quantizeStrength, songInterval);
-        if ((end == 0) && (end_ > 0)) end = songInterval;  // snapped past the song's end
-    }
-    if (end <= start) {
-        end = beatListStep(start, true, grid, songInterval);
-        if (end <= start) end = songInterval;
-    }
+    uint16_t start, end;
+    if (!autoSnapSpan(start_, end_, songInterval, rhythm.quantize, rhythm.quantizeStrength, start, end)) return;  // (never wraps: a take near the song end stays there)
     AutoLaneData tmp = autoSet.lane[layer_][bank_][lane_];
     if (!autoAdd(tmp, start, end, songInterval)) return;  // a ninth event: the lane keeps its eight
-    __disable_irq();
-    autoSet.lane[layer_][bank_][lane_] = tmp;
-    __enable_irq();
+    {
+        IrqGuard irq;
+        autoSet.lane[layer_][bank_][lane_] = tmp;
+    }
     if (menu == NOTE_MENU) viewDirty = true;
 }
 
+bool Controller::auto_recording() const {
+    /// @brief True while a take is being recorded onto the lanes: REC runs and the song plays (not the pre-count, where the position stands still).
+    return recordActive && playActive && !metronome.precountState;
+}
+
 uint8_t Controller::auto_throwsNow(uint8_t layerNum_) const {
-    /// @brief The throws open for a layer now: those held on the controller's S and R buttons and those the automation holds at this point of the song.
-    return static_cast<uint8_t>(dubThrow[layerNum_] | (playActive ? autoThrow[layerNum_] : 0));
+    /// @brief The throws open for a layer now: those held on the controller's S and R buttons and those the automation holds at this point of the song
+    /// (none during the pre-count, which has no song position).
+    return static_cast<uint8_t>(dubThrow[layerNum_] | ((playActive && !metronome.precountState) ? autoThrow[layerNum_] : 0));
+}
+
+void Controller::auto_releaseHeld() {
+    /// @brief The transport stops or resets: what the automation held (a dropped layer, an open throw) is let go at once, and what it will hold when
+    /// the song starts again is found by the first tick.
+#pragma GCC unroll 1
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        autoDrop[i] = false;
+        autoThrow[i] = 0;
+    }
+}
+
+uint16_t Controller::auto_recordSync() {
+    /// @brief The recorder looks at the song position ONCE: what a loop that happened since its last look cut (open events end at the song end and go
+    /// on at the start) is settled before the press or the release that follows is put at the same position. Returns that position.
+    const uint16_t at = playInterval;
+    autoRecTick(autoRec, at, songInterval, activeSongBank, auto_recording(),
+                [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+    return at;
 }
 
 void Controller::auto_recordThrows(const uint8_t* want_) {
     /// @brief The throws held on the controller's S and R buttons at this pass: while REC runs, one that went on opens an event of the ECHO or
     /// REVERB lane of its layer and one that went off closes it (Automation.h).
-    const bool recording = recordActive && playActive;
+    const bool recording = auto_recording();
 #pragma GCC unroll 1
     for (uint8_t i = 0; i < kDubStrips; i++) {
         const uint8_t changed = static_cast<uint8_t>(want_[i] ^ autoThrowPrev[i]);
         if (recording && changed) {
             const uint8_t bits[2] = {THROW_ECHO, THROW_VERB}, lanes[2] = {AUTO_ECHO, AUTO_VERB};
+            const uint16_t at = auto_recordSync();
             for (uint8_t k = 0; k < 2; k++) {
                 if (!(changed & bits[k])) continue;
-                if (want_[i] & bits[k]) autoRecPress(autoRec, i, lanes[k], playInterval, activeSongBank);
-                else autoRecRelease(autoRec, i, lanes[k], playInterval, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+                if (want_[i] & bits[k]) autoRecPress(autoRec, i, lanes[k], at, activeSongBank);
+                else autoRecRelease(autoRec, i, lanes[k], at, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
             }
         }
         autoThrowPrev[i] = want_[i];
@@ -26619,8 +26649,7 @@ void Controller::auto_recordThrows(const uint8_t* want_) {
 void Controller::auto_recordTick() {
     /// @brief Main loop: the recorder follows the song. A gesture held across the song end is cut there and goes on at the start; when REC or the
     /// song stops, what is held ends at the last point seen.
-    autoRecTick(autoRec, playInterval, songInterval, activeSongBank, recordActive && playActive,
-                [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+    auto_recordSync();
 }
 
 void Controller::layer_performMute(uint8_t layerNum_, bool mute_) {
@@ -26629,9 +26658,10 @@ void Controller::layer_performMute(uint8_t layerNum_, bool mute_) {
     if (layerNum_ >= kLayerLibrarySize) return;
     const bool was = layerLibrary[layerNum_].mute;
     layerInst_setMute(layerNum_, mute_);
-    if ((was != mute_) && recordActive && playActive) {
-        if (mute_) autoRecPress(autoRec, layerNum_, AUTO_DROP, playInterval, activeSongBank);
-        else autoRecRelease(autoRec, layerNum_, AUTO_DROP, playInterval, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+    if ((was != mute_) && auto_recording()) {
+        const uint16_t at = auto_recordSync();
+        if (mute_) autoRecPress(autoRec, layerNum_, AUTO_DROP, at, activeSongBank);
+        else autoRecRelease(autoRec, layerNum_, AUTO_DROP, at, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
     }
 }
 
@@ -26657,9 +26687,10 @@ void Controller::note_lengthStep(bool up_) {
     noteAutoPoints = points;
     if (at >= 0) {
         if (autoSetEnd(tmp, at, auto_endAfter(tmp.ev[at].start, points), songInterval)) {
-            __disable_irq();
-            autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
-            __enable_irq();
+            {
+                IrqGuard irq;
+                autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+            }
         }
     }
     lcd_drawNote_Data();
@@ -28466,6 +28497,7 @@ void Controller::stop() {
     resetFlag = false;
     playActive = false;
     recordActive = false;
+    auto_releaseHeld();  // (the automation's drops and throws end with the song)
     midi_clockRelease();
     io.midi.txStartPending = false;
     io.sync.txPulseCounter = 0;
@@ -28547,6 +28579,7 @@ void Controller::reset() {
         resetFlag = false;
         playActive = false;
         recordActive = false;
+        auto_releaseHeld();
         io.midi.txStartPending = false;
 
         // 6. ICON STATE UPDATE

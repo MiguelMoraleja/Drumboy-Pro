@@ -586,10 +586,8 @@ class Controller {
     int32_t noteMarkCursorX = -1, noteMarkPlayX = -1;  // where the cursor and the play line were drawn
     bool noteMarkOnBeat = false;                       // the cursor was drawn over a note
     uint32_t noteMarkMs = 0;                           // when the band was last drawn (the play line moves 25 times a second at most)
-    // Automation (Automation.h): DROP, ECHO and REVERB events per layer and song part, recorded live, edited on the NOTE page, played by the tick
-    AutoSet autoSet;                                   // the events of every lane of every layer in every bank
-    AutoLaneData autoClipboard[kLayerLibrarySize][kAutoLanes];  // the lanes of the bank COPY picked up (they follow the bank to PASTE)
-    AutoRecorder autoRec;                              // the gestures held while REC runs
+    // Automation (Automation.h): DROP, ECHO and REVERB events per layer and song part, recorded live, edited on the NOTE page, played by the tick.
+    // The events (autoSet), the bank clipboard and the recorder live in the DTCM RAM (static in Controller.cpp: no DMA touches them).
     volatile uint8_t autoThrow[kLayerLibrarySize];     // the throws the automation holds now (THROW_ECHO, THROW_VERB), set by the sequencer's tick
     volatile bool autoDrop[kLayerLibrarySize];         // the layers the automation holds back now: their notes are not played, what rings runs on
     volatile bool autoBusy = false;                    // autoSet is being replaced (a song loads): the tick leaves it alone
@@ -599,6 +597,9 @@ class Controller {
     uint32_t noteAutoKey = 0;                          // what the lanes on the screen were drawn from
     void auto_addEvent(uint8_t layer_, uint8_t bank_, uint8_t lane_, uint16_t start_, uint16_t end_);
     void auto_recordTick();
+    uint16_t auto_recordSync();                        // the recorder sees the song position once; returns it for the press or release that follows
+    bool auto_recording() const;                       // REC runs, the song plays and it is not the pre-count
+    void auto_releaseHeld();                           // stop or reset: the layers held back and the throws held open by the automation are let go
     void auto_recordThrows(const uint8_t* want_) __attribute__((noinline));
     void layer_performMute(uint8_t layerNum_, bool mute_) __attribute__((noinline));  // called in loops over the layers: one copy
     uint8_t auto_throwsNow(uint8_t layerNum_) const __attribute__((noinline));  // the throws open for a layer: held on the controller or by the automation

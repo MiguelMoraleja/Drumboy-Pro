@@ -308,6 +308,108 @@ static void testInsert() {
     }
 }
 
+// Placing and removing a note from the step edit screen: every bank invariant holds, the other beats keep their settings, a fill slot is freed.
+static void testPlaceRemove() {
+    bool added = false;
+    Bank bank;
+    CHECK(beatListPlace(bank, 800, 3200, added) == 0 && added && bank.lastActiveBeatNum == 0 && bank.beatLibrary[0].getStartInterval() == 800, "placed in an empty bank");
+    CHECK(bank.beatLibrary[0].getEndInterval() == 3200, "the only beat lasts to the song end");
+    CHECK(beatListPlace(bank, 800, 3200, added) == 0 && !added && bank.lastActiveBeatNum == 0, "a second place at the same point finds the beat");
+    CHECK(beatListPlace(bank, 0, 3200, added) == 0 && added && bank.beatLibrary[1].getStartInterval() == 800 && bank.beatLibrary[0].getEndInterval() == 800, "placed before it: sorted, the first now ends where the second starts");
+    CHECK(beatListPlace(bank, 2000, 3200, added) == 2 && added && bank.beatLibrary[1].getEndInterval() == 2000 && bank.beatLibrary[2].getEndInterval() == 3200, "placed after it");
+    CHECK(beatListPlace(bank, 3200, 3200, added) == -1 && !added && beatListPlace(bank, 9999, 3200, added) == -1, "outside the song: refused");
+    checkBank(bank, 3200, "place");
+    // Remove: the one before is selected, the neighbour lasts longer.
+    CHECK(beatListRemove(bank, 1, 3200) == 0 && bank.lastActiveBeatNum == 1 && bank.beatLibrary[0].getStartInterval() == 0 && bank.beatLibrary[0].getEndInterval() == 2000 && bank.beatLibrary[1].getStartInterval() == 2000, "removed from the middle");
+    CHECK(beatListRemove(bank, 0, 3200) == 0 && bank.lastActiveBeatNum == 0 && bank.beatLibrary[0].getStartInterval() == 2000, "removed the first: the next becomes the first");
+    CHECK(beatListRemove(bank, 0, 3200) == -1 && bank.lastActiveBeatNum == -1, "removed the last one: an empty bank");
+    CHECK(beatListRemove(bank, 0, 3200) == -1 && beatListRemove(bank, 7, 3200) == -1, "nothing to remove");
+    checkBank(bank, 3200, "remove");
+
+    // The fill slot of a removed beat is freed (it was not: the owner was looked up after the beat had been made inactive).
+    {
+        Bank b;
+        beatListAdd(b, 0, 3200);
+        beatListAdd(b, 800, 3200);
+        beatListAdd(b, 1600, 3200);
+        beatListRebuild(b, 3200);
+        for (uint8_t i = 0; i < 3; i++) b.setBeatFill(i, 3, 0, 1, 0);  // a complex fill on each
+        auto filled = [&b]() {
+            int n = 0;
+            for (uint8_t t = 0; t < kBeatFillLibrarySize; t++) n += b.beatFillLibrary[t].getActive() ? 1 : 0;
+            return n;
+        };
+        CHECK(isComplex(settingOf(b.beatLibrary[1])) && filled() == 3, "three complex fills use three slots: %d", filled());
+        b.resetBeat(1);
+        CHECK(filled() == 2, "resetBeat frees the slot of the beat: %d in use", filled());
+        beatListRebuild(b, 3200);
+        CHECK(filled() == 2 && b.lastActiveBeatNum == 1, "and a rebuild keeps the other two");
+        CHECK(beatListRemove(b, 0, 3200) == 0 && filled() == 1, "beatListRemove frees it too: %d", filled());
+        checkBank(b, 3200, "fill slots");
+        // A layer can go through many removals and still make a new fill.
+        for (int round = 0; round < 40; round++) {
+            Bank c;
+            bool added;
+            for (uint8_t i = 0; i < 6; i++) {
+                beatListPlace(c, static_cast<uint16_t>(i * 400), 3200, added);
+                c.setBeatFill(static_cast<uint8_t>(c.lastActiveBeatNum), 3, 0, 1, 0);
+            }
+            while (c.lastActiveBeatNum >= 0) beatListRemove(c, 0, 3200);
+            for (uint8_t t = 0; t < kBeatFillLibrarySize; t++) CHECK(!c.beatFillLibrary[t].getActive(), "no fill slot is left in use after removing every beat (slot %u)", t);
+        }
+    }
+
+    // A full bank refuses, and changes nothing.
+    Bank full;
+    for (uint16_t i = 0; i < kBeatLibrarySize; i++) beatListAdd(full, static_cast<uint16_t>(i * 50), 6400);
+    beatListRebuild(full, 6400);
+    const auto beforeFull = snapshot(full);
+    CHECK(beatListPlace(full, 6000, 6400, added) == -1 && !added && snapshot(full) == beforeFull, "a full bank refuses");
+
+    // Random banks with fills: place and remove at random grid points.
+    for (int n = 0; n < 10000; n++) {
+        const uint16_t song = randomSong();
+        Bank b;
+        randomBank(b, song, static_cast<uint8_t>(rnd(kBeatLibrarySize)));
+        const auto before = snapshot(b);
+        const uint16_t grid = kSteps[rnd(7)];
+        const uint16_t at = static_cast<uint16_t>(rnd(song / grid) * grid);
+        const int16_t idx = beatListPlace(b, at, song, added);
+        checkBank(b, song, "random place");
+        if (idx < 0) {
+            CHECK(snapshot(b) == before, "a refused place changed the bank");
+            continue;
+        }
+        CHECK(b.beatLibrary[idx].getStartInterval() == at, "the index is the beat at the point");
+        auto after = snapshot(b);
+        if (added) {
+            CHECK(!before.count(at) && !isComplex(after[at]), "a new beat is plain and new");
+            after.erase(at);
+        }
+        CHECK(after == before, "placing changed other beats' settings");
+        if (!added) continue;
+        // and removing it again gives the bank back
+        const int16_t sel = beatListRemove(b, static_cast<uint8_t>(idx), song);
+        checkBank(b, song, "random remove");
+        CHECK(snapshot(b) == before, "place then remove changed the settings of the beats");
+        CHECK(b.lastActiveBeatNum < 0 ? sel == -1 : (sel >= 0 && sel <= b.lastActiveBeatNum), "the index to select is a beat: %d", sel);
+    }
+    // Remove any beat of a random bank: the others keep their settings, the fill slot is freed.
+    for (int n = 0; n < 10000; n++) {
+        const uint16_t song = randomSong();
+        Bank b;
+        randomBank(b, song, static_cast<uint8_t>(1 + rnd(kBeatLibrarySize - 1)));
+        if (b.lastActiveBeatNum < 0) continue;
+        auto before = snapshot(b);
+        const uint8_t which = static_cast<uint8_t>(rnd(b.lastActiveBeatNum + 1));
+        const uint16_t start = b.beatLibrary[which].getStartInterval();
+        beatListRemove(b, which, song);
+        checkBank(b, song, "random remove of any");
+        before.erase(start);
+        CHECK(snapshot(b) == before, "removing changed other beats' settings");
+    }
+}
+
 static void testPosition() {
     char s[16];
     beatListPosition(0, 3200, kQuarter, s, sizeof s);
@@ -459,6 +561,7 @@ int main() {
     testMove();
     testRotate();
     testInsert();
+    testPlaceRemove();
     testPosition();
     testTripletGrids();
     std::printf("%d checks, %d failures\n", checks, failures);

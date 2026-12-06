@@ -5,6 +5,7 @@
 
 #include "Dac.h"
 #include "BeatList.h"
+#include "AutoPan.h"
 #include "Euclid.h"
 #include "Global.h"
 #include "FileSummary.h"
@@ -308,7 +309,7 @@ class Controller {
     uint32_t filterLiveTick = 0;
     volatile uint8_t dubThrow[kDubStrips];      // the throws held on the controller's S and R buttons (THROW_ECHO, THROW_VERB), per layer
     float dubThrowEnv[kDubStrips][2];           // their smoothed envelopes, stepped once per audio block
-    int16_t ccJogPending = 0;                   // jog clicks not yet applied to the echo time (the setter refuses while a transition runs)
+    uint32_t ccJogMs = 0;                       // when the jog wheel last turned (its speed makes a click worth more steps)
     uint16_t ccMonitorSeen[128];                // the last controller message shown on the desk (every CC, mapped or not)
     uint8_t ccLastCc = 0, ccLastValue = 0;
     uint32_t ccLastMs = 0;
@@ -326,9 +327,11 @@ class Controller {
     int8_t stageCorr[kLayerLibrarySize];        // each layer's correlation as shown (StageView.h), kStNoCorr = none
     int8_t stageCorrDrawn[kLayerLibrarySize];
     uint8_t stageSilent[kLayerLibrarySize];     // readings without signal in a row
+    uint8_t stagePanDrawn[kLayerLibrarySize];   // the pan the stage page drew for each layer (it follows an autopan)
     uint32_t stageTick = 0;
     uint8_t chBlockSel = 0;                     // the block the chain page edits
     uint8_t songPage = 0;                       // the SONG key's pages: 0 the chain, 1 PERFORM (PerformView.h)
+    uint8_t reverbPage = 0;                     // the REVERB key's pages: 0 as it always was, 1 the TYPE and the type's extra settings (ReverbTypes.h)
     bool perfFillLatch = false;                 // PERFORM's FILL field: the FILL condition holds as if the F key were held
     uint32_t perfViewKey = 0;                   // 0 = the PERFORM view is not drawn
     uint32_t perfViewStateDrawn = 0;
@@ -348,6 +351,15 @@ class Controller {
     uint32_t fileViewState() const;
     uint32_t quantizeViewState() const;
     void lfo_updateModules();                   // main loop: the LFOs on the filters (LfoMod.h), while the sequencer plays
+    // Autopan (AutoPan.h): an LFO on a layer's pan and on the master balance, followed continuously while the song plays
+    uint8_t apanLfo[kApanDests] = {0};          // the LFO number (0 = none) on each layer's pan and, last, on the master balance; saved in the song's APN block
+    volatile float apanLive[kLayerLibrarySize]; // the pan position the audio gave each layer in its last block (the stage page draws it)
+    float apanMasterPos = 20.0f;                // the master balance's position as the audio last used it (slewed toward the LFO's)
+    float apanMasterL = 1.0f, apanMasterR = 1.0f;  // the master balance gains the last block ended with: the next one ramps from them
+    bool apanMasterHold = false;                // the block after the autopan stops also ramps (back to the set balance)
+    bool lfo_valueOf(uint8_t slot_, float& d_, float& dep_) const;  // an LFO's value now (0..1) and its depth (0..1); false when it is off
+    void apan_setLfo(uint8_t dest_, uint8_t lfo_);                  // dest_: a layer 0..9 or kApanMaster
+    uint8_t stage_panOf(uint8_t layerNum_) const;                   // the pan the stage shows: the live position while an autopan moves it
     void filter_setLfo(uint8_t filterNum_, bool reson_, uint8_t lfo_);
     void lcd_drawFilter_LfoBox(uint8_t filterNum_, uint8_t tab_);
     uint32_t filter_liveKey(uint8_t filterNum_, bool reson_) const;
@@ -375,12 +387,14 @@ class Controller {
     bool layerModKeyUsed;    // a layer pad was pressed while L, I or S was held (so its release is not a tap)
 
     // EUCLID page (settings kept while powered; the layer's beats from before are in euclidSnapshot)
-    // The page works on this copy; every layer keeps its own set in euclidSet (loaded when the page opens, stored
-    // on every turn, saved in the song file).
-    EuclidSettings euclidSet[kLayerLibrarySize];
+    // The page works on this copy; every layer keeps its own set for each song part (bank) in euclidSet (loaded when the page
+    // opens and when the song part changes, stored on every turn, saved in the song file: Euclid.h, the EUB block).
+    EuclidSettings euclidSet[kLayerLibrarySize][kBankLibrarySize];
+    EuclidSettings euclidClipboard[kLayerLibrarySize];  // the sets of the bank COPY picked up (they follow the bank to PASTE)
     void euclid_loadSettings();
     void euclid_storeSettings();
-    void euclid_resetSettings();
+    void euclid_resetSettings() __attribute__((noinline));  // 50 sets: one copy of the loop, not one in every caller
+    void euclid_bankChanged() __attribute__((noinline));
     uint8_t euclidSteps = 16;
     uint8_t euclidHits = 4;
     uint8_t euclidRotate = 0;
@@ -450,6 +464,7 @@ class Controller {
     void lcd_drawSongViewPlay();
     void song_togglePage();
     void chInitSettings();
+    void chPublishSettings(const ChSettings* src_);
     void chain_select(uint8_t layerNum_);
     void chain_step(EncoderFunc function_, bool up_);
     void lcd_drawChainMenu();
@@ -575,6 +590,44 @@ class Controller {
     uint8_t note_effectiveVelocity(const Beat& beat_) const;
     void note_step(EncoderFunc function_, bool up_);
     void note_clear();
+    // The step edit screen as an editor (V1.22): an edit cursor on the QUANTIZE grid (CURSOR field), ADD places a note at it, a pad of the
+    // selected layer does the same while the song is stopped and moves the cursor on, ENC + the CURSOR encoder moves the selected note,
+    // ENC + CLEAR deletes it. The cursor and the play position are drawn in a band of their own (NoteView.h).
+    uint16_t noteCursor = 0;                           // the edit cursor, an interval on the grid
+    bool noteMarkDrawn = false;                        // the band holds a drawing
+    int32_t noteMarkCursorX = -1, noteMarkPlayX = -1;  // where the cursor and the play line were drawn
+    bool noteMarkOnBeat = false;                       // the cursor was drawn over a note
+    uint32_t noteMarkMs = 0;                           // when the band was last drawn (the play line moves 25 times a second at most)
+    // Automation (Automation.h): DROP, ECHO and REVERB events per layer and song part, recorded live, edited on the NOTE page, played by the tick.
+    // The events (autoSet), the bank clipboard and the recorder live in the DTCM RAM (static in Controller.cpp: no DMA touches them).
+    volatile uint8_t autoThrow[kLayerLibrarySize];     // the throws the automation holds now (THROW_ECHO, THROW_VERB), set by the sequencer's tick
+    volatile bool autoDrop[kLayerLibrarySize];         // the layers the automation holds back now: their notes are not played, what rings runs on
+    volatile bool autoBusy = false;                    // autoSet is being replaced (a song loads): the tick leaves it alone
+    uint8_t autoThrowPrev[kLayerLibrarySize];          // the throws held at the last look, to find the presses and the releases
+    uint8_t noteLane = 0;                              // the NOTE page edits: 0 the notes, 1 DROP, 2 ECHO, 3 REVERB
+    uint8_t noteAutoPoints = 4;                        // the length of the event ADD places, in points of the QUANTIZE grid
+    uint32_t noteAutoKey = 0;                          // what the lanes on the screen were drawn from
+    void auto_addEvent(uint8_t layer_, uint8_t bank_, uint8_t lane_, uint16_t start_, uint16_t end_);
+    void auto_recordTick();
+    uint16_t auto_recordSync();                        // the recorder sees the song position once; returns it for the press or release that follows
+    bool auto_recording() const;                       // REC runs, the song plays and it is not the pre-count
+    void auto_releaseHeld();                           // stop or reset: the layers held back and the throws held open by the automation are let go
+    void auto_recordThrows(const uint8_t* want_) __attribute__((noinline));
+    void layer_performMute(uint8_t layerNum_, bool mute_) __attribute__((noinline));  // called in loops over the layers: one copy
+    uint8_t auto_throwsNow(uint8_t layerNum_) const __attribute__((noinline));  // the throws open for a layer: held on the controller or by the automation
+    uint16_t auto_endAfter(uint16_t start_, uint8_t points_) const;
+    uint8_t auto_pointsOf(uint16_t start_, uint16_t end_) const;
+    uint32_t auto_laneKey() const __attribute__((noinline));
+    void auto_copyBank(bool toClipboard_) __attribute__((noinline));
+    void note_laneStep(bool up_);
+    void note_lengthStep(bool up_);
+    void lcd_drawNoteViewAuto(bool force_);
+    void note_cursorStep(bool up_);
+    void note_cursorToSelected();
+    void note_place();
+    void note_stepEntry();
+    void note_deleteBeat();
+    void lcd_drawNoteViewMarkers(bool force_);
     void lcd_drawNoteMenu();
     void lcd_drawNote_Data();
     void lcd_drawNoteOverview();
@@ -1003,6 +1056,8 @@ class Controller {
     void lcd_drawReverb_SurroundData();
     void lcd_drawReverb_DryData();
     void lcd_drawReverb_WetData();
+    void lcd_drawReverbPage2();
+    void lcd_drawReverb_P2Data(uint8_t field_);
     // Lfo menu functions
     void lcd_drawLfoMenu(uint8_t lfoNum_);
     void lcd_drawLfo_ActiveData(uint8_t lfoNum_);
@@ -1279,6 +1334,12 @@ class Controller {
 
     void reverb_select();
     void reverb_reset();
+    void reverb_togglePage();
+    void reverb_setType(uint8_t type_);
+    void reverb_setExtra(uint8_t extra_, uint8_t value_);
+    void reverb_pageStep(EncoderFunc function_, bool up_);
+    void reverb_beginLoad();
+    void reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount]);
 
     void reverb_menuRight();
     void reverb_menuLeft();
@@ -1302,7 +1363,7 @@ class Controller {
     /* Lfo Functions --------------------------------------------- */
 
     void lfo_select(uint8_t lfoNum_);
-    void lfo_reset(uint8_t lfoNum_);
+    void lfo_reset(uint8_t lfoNum_) __attribute__((noinline));
 
     void lfo_menuRight();
     void lfo_menuLeft();
@@ -1311,6 +1372,7 @@ class Controller {
 
     void lfo_setActive(uint8_t lfoNum_, uint8_t active_);
     void lfo_setType(uint8_t lfoNum_, uint8_t type_);
+    void lfo_setWidth(uint8_t lfoNum_, uint8_t width_) __attribute__((noinline));  // called in loops over ten LFOs: one copy, not ten
     void lfo_setRate(uint8_t lfoNum_, uint8_t rate_);
     void lfo_setPhase(uint8_t lfoNum_, uint8_t phase_);
     void lfo_setInvert(uint8_t lfoNum_, bool invert_);

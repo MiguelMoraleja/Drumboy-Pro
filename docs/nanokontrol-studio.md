@@ -45,10 +45,11 @@ All numbers below were read from the unit.
 |---|---|---|
 | S button 1 to 8 | 29 30 31 33 34 35 36 37 (32 is skipped) | **echo throw** on the strip: its echo send opens fully while the button is held |
 | R button 1 to 8 | 38 to 45 | **reverb throw** on the strip: its reverb send opens fully while held |
-| Jog wheel (the large disc) | 86 | echo TIME, one step per click (1/8, 1/6, 1/4, 1/3, 1/2, 1/1) |
+| Jog wheel (the large disc) | 86 | **the cutoff of Filter 1, the dub filter** (V1.22; in V1.21 it stepped the echo TIME) |
 | SELECT 1 to 8 | 46 to 53 | not used |
 
 - The throws open the send smoothly (about 8 ms to open, 54 ms to close), also on a short tap. They need the DUB mixer ON (the sends only exist in DUB mode). They follow the strips when TRACK slides them. They do not work on the ECHO, VERB and LINE IN columns.
+- **The jog wheel and the dub filter (V1.22).** The wheel sets the FREQ of the FILTER 1 page, the filter the DUB desk's FILT bus runs through. A click moves the cutoff one step of the filter's table (200 steps: 10 Hz apart up to 1 kHz, 100 Hz apart up to 10 kHz, then 1 kHz apart to 20 kHz); **the faster the wheel is turned, the more steps a click is worth** (1 step a click when slow, 2 below 60 ms between clicks, 4 below 30 ms, 8 below 15 ms, so a sweep from the bottom to the top takes about 25 fast clicks), and a pause of a quarter of a second starts again at one step. The wheel moves the number whether the filter is on or off; the sound follows when Filter 1 is ACTIVE (switch it on, and set its TYPE, SLOPE and RESONANCE, on the FILTER 1 page: a high-pass is the classic dub sweep). The cutoff then is the middle of an LFO on it, if one is set (V1.21). The echo TIME is set on the EFFECT 1 page, as it always could be (no longer on the wheel). The speed steps are a first guess: tell me how it feels on the unit (too slow, too fast, wrong way round) and I change the numbers in `MidiCc.h`.
 - The jog wheel is read as clicks: any value from 1 to 63 is one click one way, 65 to 127 one click the other way. If it behaves oddly (steps the wrong way, or does nothing), look at the monitor and tell me what the wheel sends.
 - There is no X-Y pad on this unit (the large disc is the jog wheel), so there is no controller for the echo's feedback past 100 % yet; the code for it (`ccFeedbackFromPad`, `Delay::boost`) is kept for a later mapping.
 - **The monitor:** the bottom-left corner of the DUB desk shows the last controller message of any number for 3 seconds, for example `CC 86 = 1`.

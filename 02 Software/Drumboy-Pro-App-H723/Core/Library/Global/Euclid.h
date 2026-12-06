@@ -11,6 +11,7 @@
 #define __EUCLID_H
 
 #include <stdint.h>
+#include <string.h>
 
 #include "BeatList.h"
 
@@ -196,6 +197,63 @@ inline bool euclidReadBlock(EuclidSettings* sets_, const uint8_t* in_, uint16_t 
     }
     for (uint8_t i = 0; i < kEuclidFileLayers; i++) sets_[i] = read[i];
     return true;
+}
+
+// --- The settings of the EUCLID page, one set per layer AND per song part (V1.22) ----------------
+// A song part is a bank, and the pattern the EUCLID page makes is the layer's beats in that bank, so its STEPS, HITS, ROTATE,
+// GRID, MODE and ACCENTS belong to the bank too: switching parts shows the settings the pattern of that part was made with
+// (before, the layer's one set stayed whatever the part). The sets are saved in an "EUB" block after the CHN block (older
+// firmware never reads that far, and keeps reading the "EUC" block, which carries part A).
+const uint8_t kEuclidBanks = 5;  // the song parts (kBankLibrarySize)
+// The block helpers loop over 50 sets; the firmware build (-Ofast) unrolled them into every caller and cost 4.7 KB of flash, so they stay one copy.
+#if defined(__GNUC__)
+#define EUCLID_NOINLINE __attribute__((noinline))
+#else
+#define EUCLID_NOINLINE
+#endif
+const uint16_t kEuclidBankFileSize = 3 + 1 + kEuclidFileLayers * kEuclidBanks * 6;  // 304
+
+// The file holds each set as the struct holds it (steps, hits, rotate, grid, merge, accents: six bytes, no padding), so the block is a copy
+// of the array and the loops below are not unrolled (a 50-set unrolled version cost 3.5 KB of flash in the -Ofast build).
+static_assert(sizeof(EuclidSettings) == 6, "an EUCLID set is six bytes in memory and in the file");
+const uint16_t kEuclidBankSets = kEuclidFileLayers * kEuclidBanks;  // 50
+
+// The block: "EUB", a version byte (1), then for each layer its five parts, 6 bytes each (as in the EUC block).
+EUCLID_NOINLINE inline void euclidBankWriteBlock(const EuclidSettings (*sets_)[kEuclidBanks], uint8_t* out_) {
+    out_[0] = 'E';
+    out_[1] = 'U';
+    out_[2] = 'B';
+    out_[3] = 1;
+    memcpy(out_ + 4, &sets_[0][0], kEuclidBankSets * sizeof(EuclidSettings));
+}
+
+// Reads the block into sets_ (every set clamped). False, with sets_ untouched, when the block is missing, short or of another version.
+EUCLID_NOINLINE inline bool euclidBankReadBlock(EuclidSettings (*sets_)[kEuclidBanks], const uint8_t* in_, uint16_t size_, uint8_t gridCount_, uint8_t defaultGrid_) {
+    if ((size_ < kEuclidBankFileSize) || (in_[0] != 'E') || (in_[1] != 'U') || (in_[2] != 'B') || (in_[3] != 1)) return false;
+    EuclidSettings read[kEuclidBankSets];
+    memcpy(read, in_ + 4, sizeof read);
+#if defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+    for (uint16_t i = 0; i < kEuclidBankSets; i++) read[i] = euclidSettingsClamp(read[i], gridCount_, defaultGrid_);
+    memcpy(&sets_[0][0], read, sizeof read);
+    return true;
+}
+
+// A song without an EUB block (made before V1.22) has one set per layer: every part of the layer starts with it, so such a song
+// shows exactly what it did before.
+EUCLID_NOINLINE inline void euclidSpreadLayerSets(const EuclidSettings* layerSets_, EuclidSettings (*sets_)[kEuclidBanks]) {
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) {
+#if defined(__GNUC__)
+#pragma GCC unroll 1
+#endif
+        for (uint8_t b = 0; b < kEuclidBanks; b++) sets_[l][b] = layerSets_[l];
+    }
+}
+
+// The sets of one part, one per layer (what the EUC block holds: part A, for firmware that reads only that).
+EUCLID_NOINLINE inline void euclidSetsOfBank(const EuclidSettings (*sets_)[kEuclidBanks], uint8_t bank_, EuclidSettings* out_) {
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) out_[l] = sets_[l][bank_ < kEuclidBanks ? bank_ : 0];
 }
 
 #endif

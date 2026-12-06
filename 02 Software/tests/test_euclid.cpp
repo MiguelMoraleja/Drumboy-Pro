@@ -350,7 +350,88 @@ static void testTripletGrid() {
     CHECK(euclidSettingsClamp(w, kEuclidGridCount, 2).grid == 2, "OFF is not: default");
 }
 
+// The settings per song part (V1.22): the accents (and every other field) of a layer differ from part to part and survive the file.
+static void testBanks() {
+    EuclidSettings sets[kEuclidFileLayers][kEuclidBanks];
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) {
+        for (uint8_t b = 0; b < kEuclidBanks; b++) {
+            EuclidSettings s;
+            s.steps = static_cast<uint8_t>(8 + l + b);
+            s.hits = static_cast<uint8_t>(3 + (l + b) % 4);
+            s.rotate = static_cast<uint8_t>((l + b) % 3);
+            s.accents = static_cast<uint8_t>(b % 3);  // part A none, part B one, part C two...
+            s.grid = static_cast<uint8_t>((l + 2 * b) % 7);
+            s.merge = static_cast<uint8_t>((l + b) & 1);
+            sets[l][b] = s;
+        }
+    }
+    uint8_t block[kEuclidBankFileSize];
+    euclidBankWriteBlock(sets, block);
+    CHECK(kEuclidBankFileSize == 304 && block[0] == 'E' && block[1] == 'U' && block[2] == 'B' && block[3] == 1, "EUB header and size");
+    EuclidSettings back[kEuclidFileLayers][kEuclidBanks];
+    CHECK(euclidBankReadBlock(back, block, kEuclidBankFileSize, 7, 2), "the block reads");
+    bool same = true;
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) {
+        for (uint8_t b = 0; b < kEuclidBanks; b++) {
+            same = same && back[l][b].steps == sets[l][b].steps && back[l][b].hits == sets[l][b].hits && back[l][b].rotate == sets[l][b].rotate && back[l][b].accents == sets[l][b].accents && back[l][b].grid == sets[l][b].grid && back[l][b].merge == sets[l][b].merge;
+        }
+    }
+    CHECK(same, "every layer keeps its own set in every part");
+    CHECK(back[4][0].accents == 0 && back[4][1].accents == 1 && back[4][2].accents == 2, "the accents differ by part, as saved");
+    CHECK(back[0][0].steps != back[0][1].steps, "so do the steps");
+
+    // Bad or missing blocks leave the sets alone.
+    EuclidSettings keep[kEuclidFileLayers][kEuclidBanks];
+    keep[3][2].steps = 12;
+    uint8_t bad[kEuclidBankFileSize];
+    memcpy(bad, block, sizeof bad);
+    bad[2] = 'C';  // the layer block's marker is not this block
+    CHECK(!euclidBankReadBlock(keep, bad, kEuclidBankFileSize, 7, 2) && keep[3][2].steps == 12, "wrong marker");
+    memcpy(bad, block, sizeof bad);
+    bad[3] = 2;
+    CHECK(!euclidBankReadBlock(keep, bad, kEuclidBankFileSize, 7, 2) && keep[3][2].steps == 12, "unknown version");
+    CHECK(!euclidBankReadBlock(keep, block, kEuclidBankFileSize - 1, 7, 2) && keep[3][2].steps == 12, "short block");
+    CHECK(!euclidBankReadBlock(keep, block, 0, 7, 2), "no block");
+    {   // the old block is no EUB block and the other way round
+        uint8_t old[kEuclidFileSize];
+        EuclidSettings layers[kEuclidFileLayers];
+        euclidWriteBlock(layers, old);
+        CHECK(!euclidBankReadBlock(keep, old, kEuclidFileSize, 7, 2), "an EUC block is not an EUB block");
+    }
+    // Out-of-range bytes are clamped.
+    memcpy(bad, block, sizeof bad);
+    for (uint8_t i = 4; i < 10; i++) bad[i] = 200;
+    CHECK(euclidBankReadBlock(keep, bad, kEuclidBankFileSize, 7, 2) && keep[0][0].steps == kEuclidMaxSteps && keep[0][0].hits == kEuclidMaxSteps && keep[0][0].rotate == 0 && keep[0][0].grid == 2 && keep[0][0].merge == 1, "values from a file are clamped");
+
+    // A song from before V1.22 (only the EUC block): every part of a layer starts with the layer's set, so it shows what it did before.
+    EuclidSettings layers[kEuclidFileLayers];
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) {
+        layers[l].steps = static_cast<uint8_t>(10 + l);
+        layers[l].accents = static_cast<uint8_t>(l % 3);
+        layers[l].hits = static_cast<uint8_t>(4 + l % 3);
+    }
+    EuclidSettings spread[kEuclidFileLayers][kEuclidBanks];
+    euclidSpreadLayerSets(layers, spread);
+    bool all = true;
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) {
+        for (uint8_t b = 0; b < kEuclidBanks; b++) all = all && spread[l][b].steps == layers[l].steps && spread[l][b].accents == layers[l].accents && spread[l][b].hits == layers[l].hits;
+    }
+    CHECK(all, "an old song: every part has the layer's set");
+
+    // The EUC block (for firmware that reads only that) carries part A.
+    EuclidSettings partA[kEuclidFileLayers];
+    euclidSetsOfBank(sets, 0, partA);
+    bool a = true;
+    for (uint8_t l = 0; l < kEuclidFileLayers; l++) a = a && partA[l].steps == sets[l][0].steps && partA[l].accents == sets[l][0].accents;
+    CHECK(a, "part A for the EUC block");
+    euclidSetsOfBank(sets, 3, partA);
+    CHECK(partA[2].steps == sets[2][3].steps, "any part");
+    euclidSetsOfBank(sets, 9, partA);
+    CHECK(partA[2].steps == sets[2][0].steps, "a part that does not exist gives part A");
+}
+
 int main() {
+    testBanks();
     testSettings();
     testKnown();
     testProperties();

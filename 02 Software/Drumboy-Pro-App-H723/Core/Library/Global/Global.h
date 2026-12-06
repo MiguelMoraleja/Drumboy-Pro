@@ -1,6 +1,7 @@
 #ifndef __GLOBAL_H
 #define __GLOBAL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <cmath>
@@ -33,6 +34,8 @@
 #include "ChannelStrip.h"
 #include "ChainScreens.h"
 #include "StageScreens.h"
+#include "Automation.h"
+#include "ReverbTypes.h"
 #include "NoteView.h"
 #include "Pan.h"
 #include "UndoLog.h"
@@ -250,13 +253,13 @@ const float atanTable[TRIG_TABLE_SIZE] = {0.000000f, 0.000977f, 0.001953f, 0.002
 
 // Fast sine
 static inline float sinFast(float phaseNorm) {
-    // Wrap phase to 0.0 - 1.0
-    while (phaseNorm >= 1.0f) phaseNorm -= 1.0f;
-    while (phaseNorm < 0.0f) phaseNorm += 1.0f;
+    // Wrap phase to 0.0 - 1.0 in constant time (wrapRange: the loops that did this never ended for an infinity, and a phase
+    // just below zero plus one gave 1.0, which indexed past the table)
+    phaseNorm = wrapRange(phaseNorm, 1.0f);
 
     // Calc exact index
     float pos = phaseNorm * (float)TRIG_TABLE_SIZE;
-    int indexA = (int)pos;
+    int indexA = (int)pos & TRIG_TABLE_MASK;
     int indexB = (indexA + 1) & TRIG_TABLE_MASK;
     float frac = pos - (float)indexA;
 
@@ -1368,6 +1371,16 @@ typedef enum {
     ENC_STAGE_WIDTH                                 = 0xA4,
     ENC_STAGE_BASS                                  = 0xA5,
     ENC_STAGE_SPREAD                                = 0xA6,
+    ENC_LFO_WIDTH                                   = 0xA7,  // LFO page: the pulse width of the SQR type (LfoMod.h); the third field of the top row, beside the wave
+    ENC_NOTE_CURSOR                                 = 0xA8,  // NOTE page (the step edit screen as an editor): the edit cursor along the QUANTIZE grid; with the ENC key held it moves the selected note
+    ENC_NOTE_LANE                                   = 0xA9,  // NOTE page: what the editor edits, the NOTES or one of the automation lanes DROP, ECHO, REVERB (Automation.h)
+    ENC_NOTE_LENGTH                                 = 0xAA,  // NOTE page: the length of an automation event (placed, or the one under the cursor), in points of the grid
+    ENC_STAGE_APAN                                  = 0xAB,  // STAGE page: the LFO on the layer's pan (AutoPan.h), OFF or 1 to 10
+    ENC_REVERB_TYPE                                 = 0xAC,  // REVERB page 2 (tap the REVERB key again, ReverbTypes.h): the type ROOM, SPRING or SPACE ...
+    ENC_REVERB_X1                                   = 0xAD,  // ... and the type's four extra settings (the page names them: TWANG, DRIP, CRACK, TONE or DIFFUSE, DRIFT, SPEED)
+    ENC_REVERB_X2                                   = 0xAE,
+    ENC_REVERB_X3                                   = 0xAF,
+    ENC_REVERB_X4                                   = 0xB0,
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1402,7 +1415,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // REVERB_MENU = 0x0D
     {ENC_REVERB_ACTIVE, ENC_REVERB_SIZE, ENC_REVERB_DECAY, ENC_REVERB_DAMPING, ENC_REVERB_PREDELAY, ENC_REVERB_SURROUND, ENC_REVERB_DRY, ENC_REVERB_WET},
     // LFO_MENU = 0x0E
-    {ENC_LFO_ACTIVE, ENC_LFO_TYPE, ENC_FNC_OFF, ENC_FNC_OFF, ENC_LFO_RATE, ENC_LFO_PHASE, ENC_LFO_INVERT, ENC_LFO_DEPTH},
+    {ENC_LFO_ACTIVE, ENC_LFO_TYPE, ENC_LFO_WIDTH, ENC_FNC_OFF, ENC_LFO_RATE, ENC_LFO_PHASE, ENC_LFO_INVERT, ENC_LFO_DEPTH},
     // LAYER_INST_0_MENU = 0x0F
     {ENC_INST_0_INST, ENC_INST_0_SAMPLE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_INST_0_LEVEL, ENC_INST_0_PITCH, ENC_INST_0_DIRECT, ENC_INST_0_RESOL},
     // LAYER_INST_1_MENU = 0x10
@@ -1425,7 +1438,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     {ENC_CHAIN_STEP, ENC_CHAIN_BANK, ENC_FNC_NONE, ENC_FNC_NONE, ENC_CHAIN_REPEATS, ENC_CHAIN_LENGTH, ENC_CHAIN_END, ENC_CHAIN_PLAY},
     // NOTE_MENU = 0x17
     // Tabs 2-3 show the selected note.
-    {ENC_NOTE_BEAT, ENC_NOTE_VEL, ENC_FNC_NONE, ENC_FNC_NONE, ENC_NOTE_PROB, ENC_NOTE_COND, ENC_NOTE_NUDGE, ENC_FNC_NONE},
+    {ENC_NOTE_BEAT, ENC_NOTE_VEL, ENC_NOTE_LANE, ENC_NOTE_LENGTH, ENC_NOTE_PROB, ENC_NOTE_COND, ENC_NOTE_NUDGE, ENC_NOTE_CURSOR},
     // DUB_MENU = 0x18
     // Top row: the selected strip. Bottom row: the desk.
     {ENC_DUB_LEVEL, ENC_DUB_BUS, ENC_DUB_ECHO, ENC_DUB_VERB, ENC_DUB_MODE, ENC_DUB_FEEDBACK, ENC_DUB_ECHORTN, ENC_DUB_VERBRTN},
@@ -1434,7 +1447,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     {ENC_CH_BLOCK, ENC_CH_ON, ENC_CH_P1, ENC_CH_P2, ENC_CH_P3, ENC_CH_P4, ENC_CH_P5, ENC_CH_P6},
     // STAGE_MENU = 0x1A
     // The selected layer's place on the stereo stage.
-    {ENC_STAGE_PAN, ENC_STAGE_WIDTH, ENC_STAGE_BASS, ENC_STAGE_SPREAD, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE}};
+    {ENC_STAGE_PAN, ENC_STAGE_WIDTH, ENC_STAGE_BASS, ENC_STAGE_SPREAD, ENC_STAGE_APAN, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE}};
 
 // DUB page 2 (the next step in the MIXER cycle): the selected strip's pan and FX send on the top row,
 // the echo's width on the bottom row.
@@ -1444,6 +1457,8 @@ const EncoderFunc kDubPage3Function[8] = {ENC_DUB_HISS, ENC_DUB_HISSLEVEL, ENC_D
 // PERFORM page (the second step of the SONG key): tempo and bank on the top row, the chain step and its repeats, the fill latch and undo on the bottom row.
 const EncoderFunc kPerfFunction[8] = {ENC_PERF_TEMPO, ENC_PERF_BANK, ENC_FNC_NONE, ENC_FNC_NONE, ENC_CHAIN_STEP, ENC_CHAIN_REPEATS, ENC_PERF_FILL, ENC_PERF_UNDO};
 const uint8_t kDubPageHiss = 2;  // dubPage of the HISS page (0 and 1 are the desk)
+// REVERB page 2 (the REVERB key tapped again): the type on the first field, then the type's extra settings.
+const EncoderFunc kReverbPage2Function[8] = {ENC_REVERB_TYPE, ENC_REVERB_X1, ENC_REVERB_X2, ENC_REVERB_X3, ENC_REVERB_X4, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE};
 
 struct EncoderFuncData {
     EncoderFunc function;
@@ -1650,7 +1665,17 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_STAGE_PAN,           ENC_RES_M, "PAN       ", "STAGE ", "   ", false},
     {ENC_STAGE_WIDTH,         ENC_RES_M, "WIDTH     ", "STAGE ", "  %", false},
     {ENC_STAGE_BASS,          ENC_RES_M, "BASS MONO ", "STAGE ", " HZ", false},
-    {ENC_STAGE_SPREAD,        ENC_RES_M, "SPREAD    ", "STAGE ", "  %", false}
+    {ENC_STAGE_SPREAD,        ENC_RES_M, "SPREAD    ", "STAGE ", "  %", false},
+    {ENC_LFO_WIDTH,           ENC_RES_F, "WIDTH     ", "LFO   ", "  %", false},
+    {ENC_NOTE_CURSOR,         ENC_RES_F, "CURSOR    ", "NOTE  ", "   ", false},
+    {ENC_NOTE_LANE,           ENC_RES_S, "LANE      ", "NOTE  ", "   ", false},
+    {ENC_NOTE_LENGTH,         ENC_RES_M, "LENGTH    ", "NOTE  ", "STP", false},
+    {ENC_STAGE_APAN,          ENC_RES_M, "AUTOPAN   ", "STAGE ", "LFO", false},
+    {ENC_REVERB_TYPE,         ENC_RES_S, "TYPE      ", "REVERB", "   ", false},
+    {ENC_REVERB_X1,           ENC_RES_F, "EXTRA 1   ", "REVERB", "  %", false},
+    {ENC_REVERB_X2,           ENC_RES_F, "EXTRA 2   ", "REVERB", "  %", false},
+    {ENC_REVERB_X3,           ENC_RES_F, "EXTRA 3   ", "REVERB", "  %", false},
+    {ENC_REVERB_X4,           ENC_RES_F, "EXTRA 4   ", "REVERB", "  %", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -2966,6 +2991,7 @@ struct FilterState {
     float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
     float u1 = 0.0f, u2 = 0.0f, v1 = 0.0f, v2 = 0.0f;
 };
+static_assert(sizeof(FilterState) == 8 * sizeof(float), "historySanitize walks the eight history values in a row");
 
 struct Filter {
     uint8_t num;
@@ -3260,6 +3286,8 @@ struct EqGenTransition {
 struct EqState {
     float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
 };
+static_assert(sizeof(EqState) == 4 * sizeof(float), "historySanitize walks the four history values in a row");
+static_assert(offsetof(EqFilter, y2) - offsetof(EqFilter, x1) == 3 * sizeof(float), "an EQ band keeps its history in a row (x1, x2, y1, y2)");
 
 struct Eq {
     bool active                                     = kInitialEqActive;
@@ -6031,6 +6059,14 @@ struct Reverb {
     uint8_t dry;                                    // 0-100: Dry signal level
     uint8_t wet;                                    // 0-100: Effect signal level
 
+    // The types (ReverbTypes.h). size, decay, damping, surround and x[] are the settings of the type shown (`type`); the other types'
+    // own settings are kept in `sets`. `engineType` is the type that runs: it differs from `type` only while a change of type fades.
+    uint8_t type                                    = REVERB_ROOM;
+    uint8_t engineType                              = REVERB_ROOM;
+    uint8_t x[kReverbExtras]                        = {0, 0, 0, 0};  // 0-100: the type's extra settings (page 2)
+    ReverbSet sets[kReverbTypeCount];
+    float typeFade                                  = 1.0f;  // the return's gain in a change of type: 1 -> 0 (10 ms), the engine is replaced, 0 -> 1 (the audio path)
+
     float dryFloat;
     float wetFloat;
 
@@ -6054,7 +6090,7 @@ struct Reverb {
     uint16_t surround_recordInterval;
 
     const static uint16_t kSurroundBufferSize       = 900;
-    float surroundBuffer[kSurroundBufferSize]       = {0.0f};
+    float* surroundBuffer                           = nullptr;  // in the pool (layoutRoom)
 
     // Comb filters
     const static uint16_t comb1Size                 = 1116;
@@ -6095,14 +6131,14 @@ struct Reverb {
     float comb7Out                                  = 0.0f; 
     float comb8Out                                  = 0.0f;
 
-    float comb1Buffer[comb1Size]; 
-    float comb2Buffer[comb2Size]; 
-    float comb3Buffer[comb3Size]; 
-    float comb4Buffer[comb4Size];
-    float comb5Buffer[comb5Size]; 
-    float comb6Buffer[comb6Size]; 
-    float comb7Buffer[comb7Size]; 
-    float comb8Buffer[comb8Size];
+    float* comb1Buffer                             = nullptr;
+    float* comb2Buffer                             = nullptr;
+    float* comb3Buffer                             = nullptr;
+    float* comb4Buffer                             = nullptr;
+    float* comb5Buffer                             = nullptr;
+    float* comb6Buffer                             = nullptr;
+    float* comb7Buffer                             = nullptr;
+    float* comb8Buffer                             = nullptr;
 
     // Internal coefficients
     float combFeedback;                             // Controlled by Size and Decay
@@ -6126,11 +6162,132 @@ struct Reverb {
     float apass3Out                                 = 0.0f; 
     float apass4Out                                 = 0.0f;
 
-    float apass1Buffer[apass1Size];
-    float apass2Buffer[apass2Size]; 
-    float apass3Buffer[apass3Size]; 
-    float apass4Buffer[apass4Size];
+    float* apass1Buffer                            = nullptr;
+    float* apass2Buffer                            = nullptr;
+    float* apass3Buffer                            = nullptr;
+    float* apass4Buffer                            = nullptr;
     float apassFeedback                             = 0.35f;
+
+    // ---- memory: one pool for the three types ---------------------------------------------------------------------------------
+    // The ROOM's combs, allpass filters and surround delay, or the SPRING's two loops, or the SPACE's lines and diffusers: the type that
+    // runs has the pool (startEngine clears it and lays it out). The pre-delay is the same for all and has its own buffer.
+    const static uint32_t kRoomPoolFloats           = comb1Size + comb2Size + comb3Size + comb4Size + comb5Size + comb6Size + comb7Size + comb8Size +
+                                                      apass1Size + apass2Size + apass3Size + apass4Size + kSurroundBufferSize;
+    const static uint32_t kPoolFloats               = 20350;
+    float pool[kPoolFloats];
+    SpringPair spring;
+    SpaceReverb space;
+
+    void layoutRoom() {
+        float* p = pool;
+        comb1Buffer = p; p += comb1Size;
+        comb2Buffer = p; p += comb2Size;
+        comb3Buffer = p; p += comb3Size;
+        comb4Buffer = p; p += comb4Size;
+        comb5Buffer = p; p += comb5Size;
+        comb6Buffer = p; p += comb6Size;
+        comb7Buffer = p; p += comb7Size;
+        comb8Buffer = p; p += comb8Size;
+        apass1Buffer = p; p += apass1Size;
+        apass2Buffer = p; p += apass2Size;
+        apass3Buffer = p; p += apass3Size;
+        apass4Buffer = p; p += apass4Size;
+        surroundBuffer = p;
+    }
+
+    // ---- the type's settings -------------------------------------------------------------------------------------------------
+    ReverbSet current() const { return ReverbSet{size, decay, damping, surround, {x[0], x[1], x[2], x[3]}}; }
+
+    void loadCurrent(const ReverbSet& s_) {
+        size = s_.size;
+        decay = s_.decay;
+        damping = s_.damping;
+        surround = s_.surround;
+        for (uint8_t i = 0; i < kReverbExtras; i++) x[i] = s_.x[i];
+    }
+
+    // The settings of a type: the shown one's are the current values, the others' are kept in `sets`.
+    ReverbSet setOf(uint8_t type_) const { return (type_ == type) ? current() : sets[type_]; }
+
+    // Shows another type: the shown type's settings are kept and the other's come in. The engine is not touched (startEngine does that).
+    DSPNOINLINE void selectType(uint8_t type_) {
+        if ((type_ >= kReverbTypeCount) || (type_ == type)) return;
+        IrqGuard guard;  // the audio interrupt reads `type` and the settings together
+        sets[type] = current();
+        type = type_;
+        loadCurrent(sets[type_]);
+    }
+
+    // Everything at once, as a song or a kit brings it: each type's settings and the type shown. The engine is started by the caller.
+    DSPNOINLINE void loadAll(uint8_t type_, const ReverbSet sets_[kReverbTypeCount]) {
+        IrqGuard guard;
+        for (uint8_t t = 0; t < kReverbTypeCount; t++) sets[t] = sets_[t];
+        type = (type_ < kReverbTypeCount) ? type_ : REVERB_ROOM;
+        loadCurrent(sets[type]);
+    }
+
+    // The three types' settings as the file block has them (the shown type's from the current values).
+    ReverbSet fileSets[kReverbTypeCount];
+    const ReverbSet* setsForFile() {
+        for (uint8_t t = 0; t < kReverbTypeCount; t++) fileSets[t] = setOf(t);
+        return fileSets;
+    }
+
+    DSPNOINLINE void resetTypes() {
+        IrqGuard guard;
+        for (uint8_t t = 0; t < kReverbTypeCount; t++) sets[t] = reverbDefaultSet(t);
+        type = REVERB_ROOM;
+        loadCurrent(sets[REVERB_ROOM]);
+    }
+
+    // ---- the engines ---------------------------------------------------------------------------------------------------------
+    // Starts the engine of the type shown from silence, with the current settings. The pool is cleared and laid out again: the audio
+    // path calls it (at the bottom of the fade of a change of type), or the caller holds the interrupts.
+    DSPNOINLINE void startEngine() {
+        memset(pool, 0, sizeof(pool));
+        engineType = type;
+        switch (type) {
+            case REVERB_SPRING:
+                spring.init(pool, springFromSet(current()), AUDIO_SAMPLE_RATE);
+                break;
+            case REVERB_SPACE:
+                space.init(pool, spaceFromSet(current()), AUDIO_SAMPLE_RATE);
+                break;
+            default:
+                layoutRoom();
+                comb1Index = comb2Index = comb3Index = comb4Index = comb5Index = comb6Index = comb7Index = comb8Index = 0;
+                comb1Filter = comb2Filter = comb3Filter = comb4Filter = 0.0f;
+                comb5Filter = comb6Filter = comb7Filter = comb8Filter = 0.0f;
+                apass1Index = apass2Index = apass3Index = apass4Index = 0;
+                updateFeedback();
+                updateDamping();
+                setSurround(kReverbSurroundDataLibrary[surround].data);
+                break;
+        }
+    }
+
+    // Gives the engine that runs the settings of the type shown (when it is the one that runs; else startEngine will).
+    DSPNOINLINE void applyEngine() {
+        if (type != engineType) return;
+        switch (engineType) {
+            case REVERB_SPRING: {
+                const SpringSettings s = springFromSet(current());
+                IrqGuard guard;
+                spring.set(s, AUDIO_SAMPLE_RATE);
+                break;
+            }
+            case REVERB_SPACE: {
+                const SpaceSettings s = spaceFromSet(current());
+                IrqGuard guard;
+                space.set(s);
+                break;
+            }
+            default:
+                updateFeedback();
+                updateDamping();
+                break;
+        }
+    }
 
     void initialize() {
         active = kInitialReverbActive;
@@ -6141,13 +6298,13 @@ struct Reverb {
         surround = kInitialReverbSurround;
         dry = kInitialReverbDry;
         wet = kInitialReverbWet;
+        resetTypes();
 
         dryFloat = kNumberDataLibrary[dry].stdMultiplier;
         wetFloat = kNumberDataLibrary[wet].stdMultiplier;
 
-        updateFeedback();
-        setDamping(damping);
-        cleanMemory();
+        cleanPreDelayBuffer();
+        startEngine();
 
         preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbPreDelayDataLibrary[preDelay].data);
         preDelay_playInterval = 0;
@@ -6164,21 +6321,31 @@ struct Reverb {
         combFeedback = 0.70f + (s * 0.15f) + (d * 0.13f);
     }
 
+    void updateDamping() {
+        float d = (float)damping / 100.0f;
+        combDecay1 = 0.05f + (d * 0.45f);
+        combDecay2 = 1.0f - combDecay1;
+    }
+
     void setSize(uint8_t size_) {
         size = size_;
-        updateFeedback();
+        applyEngine();
     }
 
     void setDecay(uint8_t decay_) {
         decay = decay_;
-        updateFeedback();
+        applyEngine();
     }
 
     void setDamping(uint8_t damping_) {
         damping = damping_;
-        float d = (float)damping / 100.0f;
-        combDecay1 = 0.05f + (d * 0.45f);
-        combDecay2 = 1.0f - combDecay1;
+        applyEngine();
+    }
+
+    void setExtra(uint8_t extra_, uint8_t value_) {
+        if (extra_ >= kReverbExtras) return;
+        x[extra_] = value_;
+        applyEngine();
     }
 
     void setPreDelay(float preDelay_) {
@@ -6197,34 +6364,15 @@ struct Reverb {
 
     void cleanPreDelayBuffer() { memset(preDelayBuffer, 0, sizeof(preDelayBuffer)); }
 
-    void cleanWidthDelayBuffer() { memset(surroundBuffer, 0, sizeof(surroundBuffer)); }
-
-    void cleanCombBuffer() {
-        memset(comb1Buffer, 0, sizeof(comb1Buffer));
-        memset(comb2Buffer, 0, sizeof(comb2Buffer));
-        memset(comb3Buffer, 0, sizeof(comb3Buffer));
-        memset(comb4Buffer, 0, sizeof(comb4Buffer));
-        memset(comb5Buffer, 0, sizeof(comb5Buffer));
-        memset(comb6Buffer, 0, sizeof(comb6Buffer));
-        memset(comb7Buffer, 0, sizeof(comb7Buffer));
-        memset(comb8Buffer, 0, sizeof(comb8Buffer));
-    }
-    void cleanApassBuffer() {
-        memset(apass1Buffer, 0, sizeof(apass1Buffer));
-        memset(apass2Buffer, 0, sizeof(apass2Buffer));
-        memset(apass3Buffer, 0, sizeof(apass3Buffer));
-        memset(apass4Buffer, 0, sizeof(apass4Buffer));
-    }
-
     void cleanMemory() {
         cleanPreDelayBuffer();
-        cleanWidthDelayBuffer();
-        cleanCombBuffer();
-        cleanApassBuffer();
-        comb1Filter = comb2Filter = comb3Filter = comb4Filter = 0.0f;
-        comb5Filter = comb6Filter = comb7Filter = comb8Filter = 0.0f;
+        startEngine();
     }
 };
+
+static_assert(Reverb::kPoolFloats >= Reverb::kRoomPoolFloats, "the pool holds the ROOM");
+static_assert(Reverb::kPoolFloats >= springMemoryFloats(), "the pool holds the SPRING");
+static_assert(Reverb::kPoolFloats >= spaceMemoryFloats(), "the pool holds the SPACE");
 
 static inline float processReverbComb(float* buffer, uint16_t& index, const uint16_t size, float& filterState, float input, float feedback, float decay1, float decay2) {
     float output = buffer[index];
@@ -6268,6 +6416,7 @@ const uint8_t kInitialLfoRate                       = 5;
 const uint8_t kInitialLfoPhase                      = 0;
 const bool kInitialLfoInvert                        = false;
 const uint8_t kInitialLfoDepth                      = 100;
+const uint8_t kInitialLfoWidth                      = 50;   // the pulse width of the SQR type, percent of the cycle (LfoMod.h)
 
 const float kLfoSampleSize                          = 3200;
 
@@ -6367,6 +6516,7 @@ struct Lfo {
     uint8_t phase                                   = kInitialLfoPhase;
     uint8_t invert                                  = kInitialLfoInvert;
     uint8_t depth                                   = kInitialLfoDepth;
+    uint8_t width                                   = kInitialLfoWidth;  // the SQR type's pulse width in percent (LfoMod.h); the other types ignore it
 
     float sampleStart                               = 0;
     float sampleCounter                             = 0;
@@ -6797,6 +6947,7 @@ struct LfoCopy {
     uint8_t rate                                    = kInitialLfoRate;
     uint8_t phase                                   = kInitialLfoPhase;
     uint8_t depth                                   = kInitialLfoDepth;
+    uint8_t width                                   = kInitialLfoWidth;
 };
 
 struct LayerInstCopy {

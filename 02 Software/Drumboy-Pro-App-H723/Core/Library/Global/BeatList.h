@@ -121,6 +121,30 @@ inline bool beatListAdd(Bank& bank_, uint16_t start_, uint16_t songInterval_) {
     return true;
 }
 
+// Places a plain beat at start_ and rebuilds the bank (the step edit screen's cursor places notes). Returns the index of the beat that is at
+// start_ afterwards: the new one (added_ is true) or the one that was already there (added_ false); -1 when start_ is outside the song or
+// the bank is full. The beat before it now ends where it starts, with its fill recomputed.
+inline int16_t beatListPlace(Bank& bank_, uint16_t start_, uint16_t songInterval_, bool& added_) {
+    added_ = false;
+    if (start_ >= songInterval_) return -1;
+    const int16_t existing = beatListFind(bank_, start_);
+    if (existing != -1) return existing;
+    if (!beatListAdd(bank_, start_, songInterval_)) return -1;
+    added_ = true;
+    beatListRebuild(bank_, songInterval_);
+    return beatListFind(bank_, start_);
+}
+
+// Removes beat beatNum_ (its fill slot is freed, the beat before it now lasts until the one after, with its fill recomputed). Returns the
+// index to select afterwards, the beat before the removed one or else the first; -1 for an empty bank or an index that is not a beat.
+inline int16_t beatListRemove(Bank& bank_, uint8_t beatNum_, uint16_t songInterval_) {
+    if (static_cast<int16_t>(beatNum_) > bank_.lastActiveBeatNum) return -1;
+    bank_.resetBeat(beatNum_);
+    beatListRebuild(bank_, songInterval_);
+    if (bank_.lastActiveBeatNum < 0) return -1;
+    return (beatNum_ > 0) ? static_cast<int16_t>(beatNum_ - 1) : static_cast<int16_t>(0);
+}
+
 // Next grid position after (forward_) or before an interval, wrapping around the song.
 // An interval off the grid moves to the nearest grid line in that direction.
 // The grid starts at 0; when the song length isn't a multiple of the step, the last cell is

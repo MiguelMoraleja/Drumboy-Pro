@@ -5,9 +5,37 @@
 
 // An LFO's value now, 0..1 with 0.5 in the middle, as every reader of the LFOs takes it. INVERT turns the wave upside down
 // (it only turned the picture on the LFO page before; the sound did not follow).
+// The wave at an index of its table: the SQR type is a pulse of the LFO's WIDTH (LfoMod.h; at 50 it is the old square entry for entry),
+// the others read their table.
+static __attribute__((noinline)) float lfoWaveValue(const Lfo& lfo_, uint16_t index_) {  // read at each hit, not per sample: one copy, not one in each of the ten callers
+    return (lfo_.type == kLfoTypePulse) ? lfoPulseValue(index_, kLfoTableSize, lfo_.width) : kLfoDataLibrary[lfo_.type][index_];
+}
+
 static inline float lfoTableValue(const Lfo& lfo_) {
-    const float v = kLfoDataLibrary[lfo_.type][(uint16_t)floor(lfo_.sampleCounter)];
+    const float v = lfoWaveValue(lfo_, lfoTableIndex(lfo_.sampleCounter));  // always inside the table, whatever moment the counter is read at
     return lfo_.invert ? 1.0f - v : v;
+}
+
+static_assert(kLayerLibrarySize == kApanLayers, "one autopan assignment per layer (AutoPan.h)");
+
+// The NUMBER table's power multiplier at an index that is not a whole number (0..100): the master balance's gain between two steps of the table.
+static float numberPowAt(float index_) {
+    if (!(index_ > 0.0f)) return kNumberDataLibrary[0].powMultiplier;
+    if (index_ >= 100.0f) return kNumberDataLibrary[100].powMultiplier;
+    const uint8_t i = static_cast<uint8_t>(index_);
+    const float f = index_ - static_cast<float>(i);
+    return kNumberDataLibrary[i].powMultiplier * (1.0f - f) + kNumberDataLibrary[i + 1].powMultiplier * f;
+}
+
+// The automation block (Automation.h) goes to the file, to the autosave's CRC and back through these three plain functions.
+static void autoSinkToWriter(void* ctx_, const uint8_t* data_, size_t size_) { static_cast<SaveWriter*>(ctx_)->write(data_, static_cast<uint32_t>(size_)); }
+static void autoSinkToCrc(void* ctx_, const uint8_t* data_, size_t size_) {
+    uint32_t& crc = *static_cast<uint32_t*>(ctx_);
+    crc = autosaveCrc32(crc, data_, static_cast<uint32_t>(size_));
+}
+static bool autoSourceFromFile(void* ctx_, uint8_t* data_, size_t size_) {
+    UINT got = 0;
+    return (f_read(static_cast<FIL*>(ctx_), data_, static_cast<UINT>(size_), &got) == FR_OK) && (got == static_cast<UINT>(size_));
 }
 
 // Edited copy of the selected layer's bank. Beat-list edits (BeatList.h) are made here and
@@ -17,6 +45,7 @@ static Bank layerSongScratch;
 
 // Layer's beats when the EUCLID page was opened: the base for MERGE and what CLEAR restores.
 static Bank euclidSnapshot;
+static_assert(kBankLibrarySize == kEuclidBanks, "one set of EUCLID settings per song part (Euclid.h)");
 
 // The reverb's 72 KB (its delay lines) live in the DTCM RAM, not in the Controller object: the main RAM (RAM_D1)
 // had 1.4 KB left, no DMA touches the reverb, and the DTCM is also faster than the cached main RAM. main() zeroes
@@ -31,9 +60,16 @@ struct ChDsp {
     uint16_t idle[kLayerLibrarySize];               // blocks of silence since the layer last sounded
     bool trig[kLayerLibrarySize];                   // a new note started in this layer: the envelope starts again
     volatile bool meterOn;                          // the stereo stage page is open: measure each stereo layer's correlation
+    volatile bool resetAll;                         // the main loop asks the audio interrupt to start every chain again (NEW, a song without a CHN block)
     float sumLL[kLayerLibrarySize], sumRR[kLayerLibrarySize], sumLR[kLayerLibrarySize];  // read and reset by the main loop
 };
 static ChDsp chDsp __attribute__((section(".dtcm")));
+
+// The automation (Automation.h) in the DTCM RAM as well: the sequencer's tick reads it at every step and no DMA touches it. All zero is its
+// empty state (no events, nothing held), so main()'s zeroing is the whole initialisation.
+static AutoSet autoSet __attribute__((section(".dtcm")));                                  // the events of every lane of every layer in every bank
+static AutoLaneData autoClipboard[kLayerLibrarySize][kAutoLanes] __attribute__((section(".dtcm")));  // the lanes of the bank COPY picked up (they follow the bank to PASTE)
+static AutoRecorder autoRec __attribute__((section(".dtcm")));                             // the gestures held while REC runs
 
 Controller::Controller()
 
@@ -671,6 +707,7 @@ void Controller::update() {
 
         watchdog_stage(WD_STAGE_CC);  // (so that a stall here names itself in the crash record)
         midi_serviceCc();  // the controller's faders, knobs and buttons
+        auto_recordTick();  // what is held while REC runs, cut at the song end and closed at a stop
         watchdog_stage(WD_STAGE_LFO);
         lfo_updateModules();  // the LFOs on the filters
 
@@ -1761,7 +1798,7 @@ void Controller::keyboard_action() {
                         layerSongAddUsed = true;
                         layerModKeyUsed = true;
                         if (keyboard.muteKeyPress) {
-                            layerInst_setMute(layerNum, !layerLibrary[layerNum].mute);
+                            layer_performMute(layerNum, !layerLibrary[layerNum].mute);
                         } else if (keyboard.fillKeyPress) {
                             layerInst_setFill(layerNum, !layerLibrary[layerNum].fill);
                         } else if (keyboard.styleKeyPress) {
@@ -1791,7 +1828,7 @@ void Controller::keyboard_action() {
                             // Browsing samples: the pad replays the preview, not the loaded sample.
                         } else if ((menu == SONG_MENU) && (songPage == 1)) {
                             // The PERFORM page: a pad toggles its layer's MUTE (the pad does not play the sound).
-                            layerInst_setMute(layerNum, !layerLibrary[layerNum].mute);
+                            layer_performMute(layerNum, !layerLibrary[layerNum].mute);
                         } else {
                             if ((menu == RHYTHM_MENU) && (menuTab >= 5) && (qnLayer != layerNum)) {
                                 qnLayer = layerNum;  // QUANTIZE NOW: THIS LAYER is the layer of the pad just pressed (the pad still plays)
@@ -1811,6 +1848,7 @@ void Controller::keyboard_action() {
                                 dubStripSel = layerNum;  // the DUB page edits the strip of the pad just pressed
                                 lcd_drawDub_Data();
                             }
+                            if ((menu == NOTE_MENU) && (static_cast<int8_t>(layerNum) == selectedLayerNum) && !playActive && !recordActive && (noteLane == 0)) note_stepEntry();  // step entry: the pad places a note at the cursor and moves it on
                             if (layerAudible(layerNum) && layer_canPlay(layerNum)) layer_playBeat(layerNum, 1.0f);
                             if (recordActive) {
                                 undo_captureRecord(layerNum, activeSongBank);
@@ -2274,7 +2312,7 @@ void Controller::keyboard_action() {
                                     }
                                 } else if (keyboard.muteKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-                                        if (!layerLibrary[i].mute) layerInst_setMute(i, true);
+                                        if (!layerLibrary[i].mute) layer_performMute(i, true);
                                     }
                                 } else if (keyboard.fillKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
@@ -2384,6 +2422,13 @@ void Controller::keyboard_action() {
                                             }
                                             break;
 
+                                        case NOTE_MENU:
+                                            // Released without using another key or encoder, ADD places a note at the edit cursor (see KEY_ADD release).
+                                            layerSongAddArmed = true;
+                                            layerSongAddUsed = false;
+                                            layerBeatKeyStage = 0;
+                                            break;
+
                                         case LAYER_SONG_MENU:
                                             // Released without using another key or encoder, and before the long-press
                                             // patterns start, ADD inserts a beat (see KEY_ADD release).
@@ -2413,7 +2458,7 @@ void Controller::keyboard_action() {
                                     if (wasCrash) autosave_offerRestore();  // the crash note is read: now the autosave
                                 } else if (keyboard.muteKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-                                        if (layerLibrary[i].mute) layerInst_setMute(i, false);
+                                        if (layerLibrary[i].mute) layer_performMute(i, false);
                                     }
                                 } else if (keyboard.fillKeyPress) {
                                     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
@@ -2421,6 +2466,8 @@ void Controller::keyboard_action() {
                                     }
                                 } else if (keyboard.styleKeyPress) {
                                     layerInst_clearSolo();  // SOLO + CLEAR: every layer back
+                                } else if (keyboard.encKeyPress && (menu == NOTE_MENU)) {
+                                    note_deleteBeat();  // ENC + CLEAR on the NOTE page: the selected note goes (CLEAR alone resets its settings)
                                 } else {
                                     switch (menu) {
                                         case RHYTHM_MENU:
@@ -2610,6 +2657,7 @@ void Controller::keyboard_action() {
                             case KEY_ADD:
                                 // Short ADD press on Layer Song: insert one beat after the selected one.
                                 if (layerSongAddArmed && !layerSongAddUsed && (layerBeatKeyStage == 0) && (menu == LAYER_SONG_MENU) && (!alertFlag)) layerSong_insertBeat();
+                                else if (layerSongAddArmed && !layerSongAddUsed && (layerBeatKeyStage == 0) && (menu == NOTE_MENU) && (!alertFlag)) note_place();
                                 layerSongAddArmed = false;
                                 stopLongKeyTimer();
                                 keyboard.shiftKeyPress = false;
@@ -2848,7 +2896,8 @@ void Controller::keyboard_action() {
                                 break;
 
                             case KEY_REVERB:
-                                if (!alertFlag) reverb_select();
+                                // REVERB, then its second page (the TYPE and the type's settings), then back
+                                if (!alertFlag) (menu == REVERB_MENU) ? reverb_togglePage() : reverb_select();
                                 break;
 
                             case KEY_LFO:
@@ -3546,6 +3595,7 @@ void Controller::encoder_update() {
             if ((menuSafe == DUB_MENU) && (dubPage == 1)) enc.function = kDubPage2Function[i];
             if ((menuSafe == DUB_MENU) && (dubPage == kDubPageHiss)) enc.function = kDubPage3Function[i];
             if ((menuSafe == SONG_MENU) && (songPage == 1)) enc.function = kPerfFunction[i];
+            if ((menuSafe == REVERB_MENU) && (reverbPage == 1)) enc.function = kReverbPage2Function[i];
         }
 
         // 2. COUNTER STATE RESET
@@ -3708,7 +3758,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
     SubEffect& subEffect_1 = effect[1].subEffect[type_1];
 
     // INPUT VALIDATION: reject LFO/Layer edits when no target is selected.
-    if ((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH) && (selectedLfoNum == -1)) return;
+    if ((((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH)) || (encoder[encoderNum_].function == ENC_LFO_WIDTH)) && (selectedLfoNum == -1)) return;
     if ((encoder[encoderNum_].function >= ENC_INST_0_INST) && (encoder[encoderNum_].function <= ENC_SONG_VELOCITY) && (selectedLayerNum == -1)) return;
 
     // 2. PARAMETER INCREMENT DISPATCH
@@ -3744,7 +3794,9 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             break;
 
         case ENC_MIXER_PAN:
-            if (mixer.pan < kMaxMixerPan)
+            if (keyboard.shiftKeyPress && (menu == MIXER_MENU))  // SHIFT + turn: the LFO on the balance (AutoPan.h)
+                apan_setLfo(kApanMaster, (apanLfo[kApanMaster] < kApanLfoMax) ? static_cast<uint8_t>(apanLfo[kApanMaster] + 1) : static_cast<uint8_t>(0));
+            else if (mixer.pan < kMaxMixerPan)
                 mixer_setPan(mixer.pan + 1);
             break;
 
@@ -4155,6 +4207,14 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             }
             break;
 
+        case ENC_REVERB_TYPE:
+        case ENC_REVERB_X1:
+        case ENC_REVERB_X2:
+        case ENC_REVERB_X3:
+        case ENC_REVERB_X4:
+            reverb_pageStep(encoder[encoderNum_].function, true);
+            break;
+
             // Lfo functions
 
         case ENC_LFO_ACTIVE:
@@ -4182,6 +4242,11 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_LFO_DEPTH:
             if (lfoLibrary[selectedLfoNum].depth < kMaxLfoDepth)
                 lfo_setDepth(selectedLfoNum, lfoLibrary[selectedLfoNum].depth + 1);
+            break;
+
+        case ENC_LFO_WIDTH:  // the pulse width counts for the SQR type only
+            if ((lfoLibrary[selectedLfoNum].type == kLfoTypePulse) && (lfoLibrary[selectedLfoNum].width < kLfoWidthMax))
+                lfo_setWidth(selectedLfoNum, static_cast<uint8_t>(lfoLibrary[selectedLfoNum].width + 1));
             break;
 
             // Layer inst functions
@@ -4274,8 +4339,9 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             break;
 
         case ENC_INST_2_STYLE: {
-            // ADD + turn: every layer gets the selected layer's new STYLE.
-            const bool style = !layerLibrary[selectedLayerNum].style;
+            // Turn right: STYLE ON; turn left: OFF (a turn of several clicks used to flip it once for every click and a half, so it often ended
+            // where it began). ADD + turn: every layer gets the same.
+            const bool style = true;
             if (keyboard.shiftKeyPress) {
                 for (uint8_t i = 0; i < kLayerLibrarySize; i++) layerInst_setStyle(i, style);
             } else {
@@ -4347,6 +4413,9 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_NOTE_PROB:
         case ENC_NOTE_COND:
         case ENC_NOTE_NUDGE:
+        case ENC_NOTE_CURSOR:
+        case ENC_NOTE_LANE:
+        case ENC_NOTE_LENGTH:
             if (menu == NOTE_MENU) note_step(encoder[encoderNum_].function, true);
             break;
 
@@ -4385,6 +4454,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_STAGE_WIDTH:
         case ENC_STAGE_BASS:
         case ENC_STAGE_SPREAD:
+        case ENC_STAGE_APAN:
             if (menu == STAGE_MENU) stage_step(encoder[encoderNum_].function, true);
             break;
 
@@ -4421,7 +4491,7 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
     SubEffect& subEffect_1 = effect[1].subEffect[type_1];
 
     // INPUT VALIDATION: reject LFO/Layer edits when no target is selected.
-    if ((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH) && (selectedLfoNum == -1)) return;
+    if ((((encoder[encoderNum_].function >= ENC_LFO_ACTIVE) && (encoder[encoderNum_].function <= ENC_LFO_DEPTH)) || (encoder[encoderNum_].function == ENC_LFO_WIDTH)) && (selectedLfoNum == -1)) return;
     if ((encoder[encoderNum_].function >= ENC_INST_0_INST) && (encoder[encoderNum_].function <= ENC_SONG_VELOCITY) && (selectedLayerNum == -1)) return;
 
     // 2. PARAMETER DECREMENT DISPATCH
@@ -4457,7 +4527,9 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
             break;
 
         case ENC_MIXER_PAN:
-            if (mixer.pan > kMinMixerPan)
+            if (keyboard.shiftKeyPress && (menu == MIXER_MENU))
+                apan_setLfo(kApanMaster, (apanLfo[kApanMaster] > 0) ? static_cast<uint8_t>(apanLfo[kApanMaster] - 1) : kApanLfoMax);
+            else if (mixer.pan > kMinMixerPan)
                 mixer_setPan(mixer.pan - 1);
             break;
 
@@ -4838,6 +4910,14 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
                 reverb_setWet(reverb.wet - 1);
             break;
 
+        case ENC_REVERB_TYPE:
+        case ENC_REVERB_X1:
+        case ENC_REVERB_X2:
+        case ENC_REVERB_X3:
+        case ENC_REVERB_X4:
+            reverb_pageStep(encoder[encoderNum_].function, false);
+            break;
+
             // Lfo functions
 
         case ENC_LFO_ACTIVE:
@@ -4865,6 +4945,11 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_LFO_DEPTH:
             if (lfoLibrary[selectedLfoNum].depth > kMinLfoDepth)
                 lfo_setDepth(selectedLfoNum, lfoLibrary[selectedLfoNum].depth - 1);
+            break;
+
+        case ENC_LFO_WIDTH:
+            if ((lfoLibrary[selectedLfoNum].type == kLfoTypePulse) && (lfoLibrary[selectedLfoNum].width > kLfoWidthMin))
+                lfo_setWidth(selectedLfoNum, static_cast<uint8_t>(lfoLibrary[selectedLfoNum].width - 1));
             break;
 
             // Layer inst functions
@@ -4957,8 +5042,9 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
             break;
 
         case ENC_INST_2_STYLE: {
-            // ADD + turn: every layer gets the selected layer's new STYLE.
-            const bool style = !layerLibrary[selectedLayerNum].style;
+            // Turn right: STYLE ON; turn left: OFF (a turn of several clicks used to flip it once for every click and a half, so it often ended
+            // where it began). ADD + turn: every layer gets the same.
+            const bool style = false;
             if (keyboard.shiftKeyPress) {
                 for (uint8_t i = 0; i < kLayerLibrarySize; i++) layerInst_setStyle(i, style);
             } else {
@@ -5030,6 +5116,9 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_NOTE_PROB:
         case ENC_NOTE_COND:
         case ENC_NOTE_NUDGE:
+        case ENC_NOTE_CURSOR:
+        case ENC_NOTE_LANE:
+        case ENC_NOTE_LENGTH:
             if (menu == NOTE_MENU) note_step(encoder[encoderNum_].function, false);
             break;
 
@@ -5068,6 +5157,7 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_STAGE_WIDTH:
         case ENC_STAGE_BASS:
         case ENC_STAGE_SPREAD:
+        case ENC_STAGE_APAN:
             if (menu == STAGE_MENU) stage_step(encoder[encoderNum_].function, false);
             break;
 
@@ -6326,7 +6416,8 @@ SdResult Controller::sd_loadFile(uint8_t fileNum_) {
                         }
                     }
 
-                    // Reverb processor parameters
+                    // Reverb processor parameters (the ROOM first: a song or a kit starts from it, the RVB block follows)
+                    reverb_beginLoad();
                     reverb_setActive(data[167]);
                     reverb_setSize(data[168]);
                     reverb_setDecay(data[169]);
@@ -6704,14 +6795,17 @@ void Controller::file_encodeKit(uint8_t* data) {
     }
 
     // 2.9 REVERB SETTINGS
-    data[167] = reverb.active;
-    data[168] = reverb.size;
-    data[169] = reverb.decay;
-    data[170] = reverb.damping;
-    data[171] = reverb.preDelay;
-    data[172] = reverb.surround;
-    data[173] = reverb.dry;
-    data[174] = reverb.wet;
+    {
+        const ReverbSet roomSet = reverb.setOf(REVERB_ROOM);  // the body keeps the ROOM's settings (older firmware reads them); the RVB block has the rest
+        data[167] = reverb.active;
+        data[168] = roomSet.size;
+        data[169] = roomSet.decay;
+        data[170] = roomSet.damping;
+        data[171] = reverb.preDelay;
+        data[172] = roomSet.surround;
+        data[173] = reverb.dry;
+        data[174] = reverb.wet;
+    }
 
     // 2.10 LFO SETTINGS
     for (uint8_t i = 0; i < kLfoLibrarySize; i++) {
@@ -7144,13 +7238,25 @@ void Controller::file_readNotes(const char* fileName_) {
     dubClear(dubMix);  // a song without a DUB block plays as CHAIN
     chInitSettings();  // and without a CHN block no layer has a channel strip
     euclid_resetSettings();  // and without an EUC block every layer has the default EUCLID settings
+    autoBusy = true;  // and without an AUT block nothing is automated
+    autoClearAll(autoSet);
+    autoRecReset(autoRec);
+    autoBusy = false;
+    for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfoLibrary[i].width = kInitialLfoWidth;  // and without an LPW block every pulse is a square (50)
     genClear(genMix);  // and without a GEN block it has no generators and no hiss
     rhythm.quantizeStrength = kQuantizeStrengthDefault;  // and without a QNT block recording snaps fully, as before
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // and without an LFD block no LFO is on a filter
+    memset(apanLfo, 0, sizeof apanLfo);  // and without an APN block no LFO is on a pan or on the balance
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;  // an echo pushed past 100 % with the X-Y pad is back to its song's feedback
-    if (f_open(&sd.file, fileName_, FA_READ) != FR_OK) return;
+    if (f_open(&sd.file, fileName_, FA_READ) != FR_OK) {
+        reverb_endLoad(false, REVERB_ROOM, nullptr);  // no block to read: the ROOM of the body
+        return;
+    }
     uint8_t buffer[kNoteHeaderSize + 64 * kNoteEntrySize];
     UINT got = 0;
+    bool rvbRead = false;  // the RVB block follows the APN block (ReverbTypes.h): the reverb type and each type's settings
+    uint8_t rvbType = REVERB_ROOM;
+    ReverbSet rvbSets[kReverbTypeCount];
     if ((f_lseek(&sd.file, strlen(kFileRef) + kFileByteSize + 3 + kChainFileSize) == FR_OK) &&
         (f_read(&sd.file, buffer, kNoteHeaderSize, &got) == FR_OK)) {
         int32_t remaining = noteReadHeader(buffer, static_cast<uint16_t>(got));
@@ -7179,7 +7285,10 @@ void Controller::file_readNotes(const char* fileName_) {
                 uint8_t eucData[kEuclidFileSize] = {0};
                 UINT eucGot = 0;
                 if (f_read(&sd.file, eucData, kEuclidFileSize, &eucGot) == FR_OK) {
-                    euclidReadBlock(euclidSet, eucData, static_cast<uint16_t>(eucGot), kEuclidGridCount, kInitialQuantize);
+                    {   // a song from before V1.22 has this one set per layer: every song part starts with it (the EUB block, further on, has them per part)
+                        EuclidSettings layerSets[kLayerLibrarySize];
+                        if (euclidReadBlock(layerSets, eucData, static_cast<uint16_t>(eucGot), kEuclidGridCount, kInitialQuantize)) euclidSpreadLayerSets(layerSets, euclidSet);
+                    }
                     // The GEN block follows the EUC block (Generator.h): each layer's generator and the hiss bed.
                     if (eucGot == kEuclidFileSize) {
                         uint8_t genData[kGenFileSize] = {0};
@@ -7215,7 +7324,43 @@ void Controller::file_readNotes(const char* fileName_) {
                                         if (linGot == kDubLineFileSize) {
                                             uint8_t chnData[kChFileSize];
                                             UINT chnGot = 0;
-                                            if ((f_read(&sd.file, chnData, kChFileSize, &chnGot) != FR_OK) || !chReadBlock(chSettings, chnData, static_cast<uint16_t>(chnGot))) chInitSettings();
+                                            ChSettings chnLoaded[kLayerLibrarySize];  // read aside, then published at once: the audio interrupt never sees half a song's strips
+                                            if ((f_read(&sd.file, chnData, kChFileSize, &chnGot) != FR_OK) || !chReadBlock(chnLoaded, chnData, static_cast<uint16_t>(chnGot))) chInitSettings();
+                                            else chPublishSettings(chnLoaded);
+                                            // The EUB block follows the CHN block (Euclid.h): each layer's EUCLID settings in each song part.
+                                            if (chnGot == kChFileSize) {
+                                                uint8_t eubData[kEuclidBankFileSize] = {0};
+                                                UINT eubGot = 0;
+                                                if (f_read(&sd.file, eubData, kEuclidBankFileSize, &eubGot) == FR_OK) euclidBankReadBlock(euclidSet, eubData, static_cast<uint16_t>(eubGot), kEuclidGridCount, kInitialQuantize);
+                                                // The LPW block follows the EUB block (LfoMod.h): the pulse width of each LFO.
+                                                if (eubGot == kEuclidBankFileSize) {
+                                                    uint8_t lpwData[kLfoWidthFileSize] = {0};
+                                                    UINT lpwGot = 0;
+                                                    uint8_t widths[kLfoWidthFileLfos];
+                                                    if ((f_read(&sd.file, lpwData, kLfoWidthFileSize, &lpwGot) == FR_OK) && lfoWidthReadBlock(widths, lpwData, static_cast<uint16_t>(lpwGot))) {
+                                                        for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfo_setWidth(i, widths[i]);
+                                                    }
+                                                    // The AUT block follows the LPW block (Automation.h): the DROP, ECHO and REVERB events. A damaged one leaves the set empty.
+                                                    if (lpwGot == kLfoWidthFileSize) {
+                                                        autoBusy = true;  // the sequencer's tick leaves the set alone while it is replaced
+                                                        const bool autRead = autoReadBlock(autoSet, autoSourceFromFile, &sd.file);
+                                                        autoBusy = false;
+                                                        // The APN block follows the AUT block (AutoPan.h): the LFOs on the pans and on the balance.
+                                                        if (autRead) {
+                                                            uint8_t apnData[kApanFileSize] = {0};
+                                                            UINT apnGot = 0;
+                                                            uint8_t apnAssign[kApanDests];
+                                                            if ((f_read(&sd.file, apnData, kApanFileSize, &apnGot) == FR_OK) && apanReadBlock(apnAssign, apnData, static_cast<uint16_t>(apnGot))) memcpy(apanLfo, apnAssign, sizeof apanLfo);
+                                                            // The RVB block follows the APN block (ReverbTypes.h): the reverb type and each type's settings.
+                                                            if (apnGot == kApanFileSize) {
+                                                                uint8_t rvbData[kReverbFileSize] = {0};
+                                                                UINT rvbGot = 0;
+                                                                if (f_read(&sd.file, rvbData, kReverbFileSize, &rvbGot) == FR_OK) rvbRead = reverbReadBlock(rvbType, rvbSets, rvbData, static_cast<uint16_t>(rvbGot));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -7227,15 +7372,26 @@ void Controller::file_readNotes(const char* fileName_) {
         }
     }
     f_close(&sd.file);
+    reverb_endLoad(rvbRead, rvbType, rvbSets);  // a song without the block has the ROOM of its body
 }
 
 uint32_t Controller::file_dubCrc(uint32_t crc_) {
     /// @brief Feeds the DUB block (as written) into a CRC, so autosave sees mixer edits.
     uint8_t dubData[kDubFileSize];
     dubWrite(dubMix, dubData);
+    EuclidSettings partA[kLayerLibrarySize];
+    euclidSetsOfBank(euclidSet, 0, partA);
     uint8_t eucData[kEuclidFileSize];
-    euclidWriteBlock(euclidSet, eucData);
-    return autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize);
+    euclidWriteBlock(partA, eucData);
+    uint8_t eubData[kEuclidBankFileSize];  // every part's settings count: an edit in part C must make autosave write
+    euclidBankWriteBlock(euclidSet, eubData);
+    uint8_t widths[kLfoWidthFileLfos];  // and the pulse widths
+    for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
+    uint8_t lpwData[kLfoWidthFileSize];
+    lfoWidthWriteBlock(widths, lpwData);
+    uint32_t crc = autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, dubData, kDubFileSize), eucData, kEuclidFileSize), eubData, kEuclidBankFileSize), lpwData, kLfoWidthFileSize);
+    autoWriteBlock(autoSet, autoSinkToCrc, &crc);  // and the automation
+    return crc;
 }
 
 SdResult Controller::sd_saveFile(uint8_t fileNum_) {
@@ -7298,8 +7454,11 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t dubData[kDubFileSize];
             dubWrite(dubMix, dubData);
             out.write(dubData, kDubFileSize);
+            // (the EUC block carries part A for firmware that does not know the EUB block below)
+            EuclidSettings partA[kLayerLibrarySize];
+            euclidSetsOfBank(euclidSet, 0, partA);
             uint8_t eucData[kEuclidFileSize];
-            euclidWriteBlock(euclidSet, eucData);
+            euclidWriteBlock(partA, eucData);
             out.write(eucData, kEuclidFileSize);
             // and the GEN block after the EUC block (Generator.h): each layer's generator and the hiss bed
             uint8_t genData[kGenFileSize];
@@ -7322,6 +7481,26 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t chnData[kChFileSize];
             chWriteBlock(chSettings, chnData);
             out.write(chnData, kChFileSize);
+            // and the EUB block after the CHN block (Euclid.h): each layer's EUCLID settings in each song part
+            uint8_t eubData[kEuclidBankFileSize];
+            euclidBankWriteBlock(euclidSet, eubData);
+            out.write(eubData, kEuclidBankFileSize);
+            // and the LPW block after the EUB block (LfoMod.h): the pulse width of each LFO
+            uint8_t widths[kLfoWidthFileLfos];
+            for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
+            uint8_t lpwData[kLfoWidthFileSize];
+            lfoWidthWriteBlock(widths, lpwData);
+            out.write(lpwData, kLfoWidthFileSize);
+            // and the AUT block after the LPW block (Automation.h): the DROP, ECHO and REVERB events of every layer and song part
+            autoWriteBlock(autoSet, autoSinkToWriter, &out);
+            // and the APN block after the AUT block (AutoPan.h): the LFOs on the pans and on the balance
+            uint8_t apnData[kApanFileSize];
+            apanWriteBlock(apanLfo, apnData);
+            out.write(apnData, kApanFileSize);
+            // and the RVB block after the APN block (ReverbTypes.h): the reverb type and each type's own settings
+            uint8_t rvbData[kReverbFileSize];
+            reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);
+            out.write(rvbData, kReverbFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -7490,6 +7669,34 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                         pointerOffset += 1;
                     }
                 }
+                // 5.2b CHN BLOCK
+                // After the EOF marker (ChannelStrip.h): the channel strip of each layer. A kit saved by older firmware has none,
+                // and then every strip starts with every block off, as a kit sets everything else of the layers it holds.
+                ChSettings kitStrips[kLayerLibrarySize];
+                bool kitStripsRead = false;
+                uint8_t kitLfoWidths[kLfoWidthFileLfos];  // the LPW block follows the CHN block (LfoMod.h): the pulse width of each LFO
+                bool kitLfoWidthsRead = false;
+                uint8_t kitReverbType = REVERB_ROOM;      // the RVB block follows the LPW block (ReverbTypes.h): the reverb type and each type's settings
+                ReverbSet kitReverbSets[kReverbTypeCount];
+                bool kitReverbRead = false;
+                {
+                    uint8_t chnData[kChFileSize];
+                    char eofRead[3] = {0, 0, 0};
+                    UINT eofGot = 0, chnGot = 0;
+                    if ((errorCount == 0) && (f_read(&sd.file, eofRead, 3, &eofGot) == FR_OK) && (eofGot == 3) && (f_read(&sd.file, chnData, kChFileSize, &chnGot) == FR_OK)) {
+                        kitStripsRead = chReadBlock(kitStrips, chnData, static_cast<uint16_t>(chnGot));
+                        if (chnGot == kChFileSize) {
+                            uint8_t lpwData[kLfoWidthFileSize] = {0};
+                            UINT lpwGot = 0;
+                            if (f_read(&sd.file, lpwData, kLfoWidthFileSize, &lpwGot) == FR_OK) kitLfoWidthsRead = lfoWidthReadBlock(kitLfoWidths, lpwData, static_cast<uint16_t>(lpwGot));
+                            if (lpwGot == kLfoWidthFileSize) {
+                                uint8_t rvbData[kReverbFileSize] = {0};
+                                UINT rvbGot = 0;
+                                if (f_read(&sd.file, rvbData, kReverbFileSize, &rvbGot) == FR_OK) kitReverbRead = reverbReadBlock(kitReverbType, kitReverbSets, rvbData, static_cast<uint16_t>(rvbGot));
+                            }
+                        }
+                    }
+                }
                 f_close(&sd.file);
                 if (errorCount == 0) {
                     // 5.3 PARAMETER DECODE
@@ -7555,7 +7762,8 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                         }
                     }
 
-                    // Reverb processor parameters
+                    // Reverb processor parameters (the ROOM first: a song or a kit starts from it, the RVB block follows)
+                    reverb_beginLoad();
                     reverb_setActive(data[167]);
                     reverb_setSize(data[168]);
                     reverb_setDecay(data[169]);
@@ -7564,6 +7772,7 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                     reverb_setSurround(data[172]);
                     reverb_setDry(data[173]);
                     reverb_setWet(data[174]);
+                    reverb_endLoad(kitReverbRead, kitReverbType, kitReverbSets);  // the RVB block after the LPW block, if the kit has one
 
                     // Module destinations (Routing.h); files without them get the default chain.
                     routing_setPatch(reinterpret_cast<const uint8_t*>(data));
@@ -7605,6 +7814,11 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                         layerInst_setFill(i, (bool)data[offset + 21]);
                         layerInst_setStyle(i, (bool)data[offset + 22]);
                     }
+
+                    // Channel strips: the kit's; a kit without them (made by older firmware) leaves the strips as they are
+                    if (kitStripsRead) chPublishSettings(kitStrips);
+                    // LFO pulse widths: the kit's, or 50 (a square) for a kit without them
+                    for (uint8_t i = 0; i < kLfoLibrarySize; i++) lfo_setWidth(i, kitLfoWidthsRead ? kitLfoWidths[i] : kLfoWidthDefault);
 
                     // 5.4 ASSET REFERENCE EXTRACTION
                     // Extract instrument/sample names and activation markers per layer.
@@ -7858,14 +8072,17 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
     }
 
     // 2.9 REVERB SETTINGS
-    data[167] = reverb.active;
-    data[168] = reverb.size;
-    data[169] = reverb.decay;
-    data[170] = reverb.damping;
-    data[171] = reverb.preDelay;
-    data[172] = reverb.surround;
-    data[173] = reverb.dry;
-    data[174] = reverb.wet;
+    {
+        const ReverbSet roomSet = reverb.setOf(REVERB_ROOM);  // the body keeps the ROOM's settings (older firmware reads them); the RVB block has the rest
+        data[167] = reverb.active;
+        data[168] = roomSet.size;
+        data[169] = roomSet.decay;
+        data[170] = roomSet.damping;
+        data[171] = reverb.preDelay;
+        data[172] = roomSet.surround;
+        data[173] = reverb.dry;
+        data[174] = reverb.wet;
+    }
 
     // 2.10 LFO SETTINGS
     for (uint8_t i = 0; i < kLfoLibrarySize; i++) {
@@ -7956,6 +8173,20 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
             out.write(kDrumkitRef, strlen(kDrumkitRef));
             out.writeBlocks(data, kDrumkitByteSize);
             out.write(eof, strlen(eof));
+            // After the EOF marker, where older firmware does not look: the CHN block (ChannelStrip.h), the channel strip of each layer
+            uint8_t chnData[kChFileSize];
+            chWriteBlock(chSettings, chnData);
+            out.write(chnData, kChFileSize);
+            // and the LPW block after the CHN block (LfoMod.h): the pulse width of each LFO
+            uint8_t widths[kLfoWidthFileLfos];
+            for (uint8_t i = 0; i < kLfoWidthFileLfos; i++) widths[i] = lfoLibrary[i].width;
+            uint8_t lpwData[kLfoWidthFileSize];
+            lfoWidthWriteBlock(widths, lpwData);
+            out.write(lpwData, kLfoWidthFileSize);
+            // and the RVB block after the LPW block (ReverbTypes.h): the reverb type and each type's own settings
+            uint8_t rvbData[kReverbFileSize];
+            reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);
+            out.write(rvbData, kReverbFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -11117,6 +11348,17 @@ void Controller::lcd_drawMixer_PanData() {
     // 2. VALUE DRAW
     // Draw current pan value.
     lcd.drawText(kMixerPanDataLibrary[mixer.pan].nameLongR, kMenuDataTextSize, kMenuDataX[5], kMenuDataY[5]);
+
+    // 3. THE LFO ON THE BALANCE (AutoPan.h): "LFO 03" in yellow under the field, blank when none
+    if (apanLfo[kApanMaster] != 0) {
+        char text[12];
+        snprintf(text, sizeof text, "  LFO %02u", static_cast<unsigned>(apanLfo[kApanMaster]));
+        lcd_setMenuTextState(YELLOW);
+        lcd.drawText(text, kMenuTextBoxTextSize, kMenuTextBoxX[5], kMenuTextBoxY[5]);
+    } else {
+        lcd_setMenuTextState(BLACK);
+        lcd.drawText("        ", kMenuTextBoxTextSize, kMenuTextBoxX[5], kMenuTextBoxY[5]);
+    }
 }
 
 void Controller::lcd_drawMixer_LimiterData() {
@@ -12321,6 +12563,10 @@ void Controller::lcd_drawEffect_FData(uint8_t effectNum_) {
 
 void Controller::lcd_drawReverbMenu() {
     /// @brief Draws Reverb menu layout and parameter values.
+    if (reverbPage == 1) {
+        lcd_drawReverbPage2();
+        return;
+    }
 
     // 1. MENU ICON DRAW
     // Draw reverb menu icon area.
@@ -12465,6 +12711,37 @@ void Controller::lcd_drawReverb_WetData() {
     lcd.drawText(kNumberDataLibrary[reverb.wet].nameLongR, kMenuDataTextSize, kMenuDataX[7], kMenuDataY[7]);
 }
 
+void Controller::lcd_drawReverbPage2() {
+    /// @brief Draws REVERB page 2: the TYPE and the type's own extra settings, named by the type (ReverbTypes.h).
+    lcd_drawMenuIcon(REVERB_MENU);
+    lcd_setMenuHeaderState(CYAN);
+    lcd.clearRect(kMenuNumX, kMenuNumY, 7, 9);
+    lcd.drawText("2", 1, kMenuNumX, kMenuNumY);  // the page, where a layer menu shows its layer
+    for (uint8_t f = 0; f < 8; f++) {
+        const char* header = (f == 0) ? "TYPE      " : ((f <= kReverbExtras) ? reverbExtraHeader(reverb.type, static_cast<uint8_t>(f - 1)) : "");
+        const bool used = (f == 0) || ((f <= kReverbExtras) && ((f - 1) < reverbExtraCount(reverb.type)));
+        lcd_setMenuHeaderState(CYAN);
+        lcd.drawText(used ? header : "          ", kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
+        lcd_setMenuSignState(CYAN);
+        lcd.drawText((used && (f > 0)) ? "  %" : "   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+        lcd_drawReverb_P2Data(f);
+    }
+}
+
+void Controller::lcd_drawReverb_P2Data(uint8_t field_) {
+    /// @brief Draws one value of REVERB page 2 (0 the type, 1 to 4 the extra settings; a setting the type does not have stays blank).
+    char text[kMenuDataTextSize + 1];
+    if (field_ == 0) {
+        snprintf(text, sizeof text, "%s", reverbTypeName(reverb.type));
+    } else if ((field_ <= kReverbExtras) && ((field_ - 1) < reverbExtraCount(reverb.type))) {
+        snprintf(text, sizeof text, "%10u", static_cast<unsigned>(reverb.x[field_ - 1]));
+    } else {
+        snprintf(text, sizeof text, "%10s", "");
+    }
+    lcd_setMenuDataState(WHITE);
+    lcd.drawText(text, kMenuDataTextSize, kMenuDataX[field_], kMenuDataY[field_]);
+}
+
 /* Lcd Lfo Menu Functions ----------------------------------------------------*/
 
 void Controller::lcd_drawLfoMenu(uint8_t lfoNum_) {
@@ -12555,6 +12832,7 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
 
     uint8_t phaseOffset = kLfoPhaseDataLibrary[lfo.phase].graphStart;
     uint16_t centerY = kGraphLfoY + 29;
+    const uint8_t highColumns = static_cast<uint8_t>((static_cast<uint16_t>(lfoWidthClamp(lfo.width)) * 60u + 50u) / 100u);  // columns of the 60 that the pulse is high
 
     // 1. Draw bipolar graph
     lcd.setBackColor(BLACK);
@@ -12562,6 +12840,7 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
     for (uint8_t i = 0; i < 60; i++) {
         uint8_t dataIdx = (i + phaseOffset) % 60;
         int8_t rawValue = kLfoGraphDataLibrary[lfoGraph][dataIdx];
+        if (lfo.active && (lfo.type == kLfoTypePulse)) rawValue = (dataIdx < highColumns) ? static_cast<int8_t>(-30) : static_cast<int8_t>(30);  // the pulse of its width: high first (up is negative)
 
         // vertical flip implementation
         int16_t scaledValue = lfo.invert ? -rawValue : rawValue;
@@ -12596,12 +12875,22 @@ void Controller::lcd_drawLfo_GraphData(uint8_t lfoNum_) {
         rateStr = "--- ";
     }
 
-    // 3. Render Rate metadata (left side)
+    // 3. Render Rate metadata (left side); for the SQR type the PULSE WIDTH instead (the third encoder of the top row sets it)
     lcd.setForeColor(WHITE);
     lcd.setAlignment(LEFT);
-    lcd.drawText(rateStr, 3, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
-    lcd.setForeColor(GRAY_75);
-    lcd.drawText("BAR", 3, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);
+    if (lfo.type == kLfoTypePulse) {
+        char widthBuf[8];
+        snprintf(widthBuf, sizeof widthBuf, "%3u%%", static_cast<unsigned>(lfoWidthClamp(lfo.width)));
+        lcd.drawText(widthBuf, 4, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
+        lcd.setForeColor(CYAN);
+        lcd.drawText("WIDTH", 5, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);
+    } else {
+        char rateBuf[5];
+        snprintf(rateBuf, sizeof rateBuf, "%-4.3s", rateStr);  // (four characters: it also clears the % of the WIDTH text, which is one wider)
+        lcd.drawText(rateBuf, 4, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 10);
+        lcd.setForeColor(GRAY_75);
+        lcd.drawText("BAR   ", 6, kMenuHeaderX[2] + 5, kMenuHeaderY[2] + 35);  // (six characters: it also clears the WIDTH label)
+    }
 
     // 4. Render Duration metadata (right side)
     lcd.setForeColor(WHITE);
@@ -14658,8 +14947,13 @@ void Controller::file_newAction() {
     chInitSettings();
     fileSlotCurrent = -1;  // a new song is in no slot
     euclid_resetSettings();
+    autoBusy = true;  // a new song: nothing is automated
+    autoClearAll(autoSet);
+    autoRecReset(autoRec);
+    autoBusy = false;
     genClear(genMix);
     filter[0].lfoFreq = filter[0].lfoReson = filter[1].lfoFreq = filter[1].lfoReson = 0;  // a new song has no LFO on a filter
+    memset(apanLfo, 0, sizeof apanLfo);  // nor on a pan or on the balance
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;
     chainRestart(songChain, chainPlay);
     songStepSel = 0;
@@ -19492,6 +19786,7 @@ void Controller::reverb_select() {
         menu = REVERB_MENU;
         preMenuTab = menuTab;
         menuTab = 0;
+        reverbPage = 0;  // the first page; the REVERB key tapped again is the second
 
         // 2. CONTEXT CLEANUP
         // Clear layer/LFO selection artifacts from previously active menu.
@@ -19513,7 +19808,9 @@ void Controller::reverb_reset() {
     /// @brief Restores reverb state parameters to default values.
 
     // 1. PARAMETER RESET
-    // Re-apply default active, time-domain, modulation, and mix values.
+    // The ROOM and the other types' defaults, then re-apply default active, time-domain, modulation, and mix values.
+    reverb.resetTypes();
+    if (menu == REVERB_MENU) lcd_drawReverbMenu();
     reverb_setActive(kInitialReverbActive);
     reverb_setSize(kInitialReverbSize);
     reverb_setDecay(kInitialReverbDecay);
@@ -19528,9 +19825,10 @@ void Controller::reverb_menuRight() {
     /// @brief Advances Reverb menu tab to the right with wrap-around.
 
     // 1. TAB STATE UPDATE
-    // Advance tab index and wrap to first tab at upper boundary.
+    // Advance tab index and wrap to first tab at upper boundary (page 2 has the type and four settings).
+    const uint8_t lastTab = (reverbPage == 1) ? kReverbExtras : kMaxMenu8Tab;
     preMenuTab = menuTab;
-    menuTab = (menuTab < kMaxMenu8Tab) ? (menuTab + 1) : kMinMenu8Tab;
+    menuTab = (menuTab < lastTab) ? (menuTab + 1) : kMinMenu8Tab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -19541,9 +19839,10 @@ void Controller::reverb_menuLeft() {
     /// @brief Moves Reverb menu tab to the left with wrap-around.
 
     // 1. TAB STATE UPDATE
-    // Decrement tab index and wrap to last tab at lower boundary.
+    // Decrement tab index and wrap to last tab at lower boundary (page 2 has the type and four settings).
+    const uint8_t lastTab = (reverbPage == 1) ? kReverbExtras : kMaxMenu8Tab;
     preMenuTab = menuTab;
-    menuTab = (menuTab > kMinMenu8Tab) ? (menuTab - 1) : kMaxMenu8Tab;
+    menuTab = (menuTab > kMinMenu8Tab) ? (menuTab - 1) : lastTab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -19552,6 +19851,10 @@ void Controller::reverb_menuLeft() {
 
 void Controller::reverb_menuUp() {
     /// @brief Increments or toggles parameter mapped to active Reverb tab.
+    if (reverbPage == 1) {
+        reverb_pageStep(kReverbPage2Function[(menuTab < 8) ? menuTab : 0], true);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     // Route encoder-up action to tab-specific reverb setting.
@@ -19604,6 +19907,10 @@ void Controller::reverb_menuUp() {
 
 void Controller::reverb_menuDown() {
     /// @brief Decrements or toggles parameter mapped to active Reverb tab.
+    if (reverbPage == 1) {
+        reverb_pageStep(kReverbPage2Function[(menuTab < 8) ? menuTab : 0], false);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     // Route encoder-down action to tab-specific reverb setting.
@@ -19758,6 +20065,13 @@ void Controller::reverb_setSurround(uint8_t surround_) {
     // 1. INPUT VALIDATION
     // Accept only values inside configured surround limits.
     if ((surround_ >= kMinReverbSurround) && (surround_ <= kMaxReverbSurround)) {
+        // 1b. SPRING AND SPACE: SURROUND is their width, read by the audio path at once (no delay to change, nothing to fade)
+        if (reverb.type != REVERB_ROOM) {
+            reverb.surround = surround_;
+            if (menu == REVERB_MENU) lcd_drawReverb_SurroundData();
+            lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
+            return;
+        }
         // 2. TRANSITION GUARD
         // Ignore requests while a previous reverb transition is still active.
         if ((!reverb.genTransition.active)) {
@@ -20001,6 +20315,68 @@ void Controller::reverb_calculateMixTransition() {
     }
 }
 
+void Controller::reverb_togglePage() {
+    /// @brief The REVERB key tapped again on the REVERB page: its second page (the TYPE and the type's settings), and back.
+    reverbPage = reverbPage ? 0 : 1;
+    preMenuTab = menuTab;
+    menuTab = 0;
+    lcd_drawReverbMenu();
+    lcd_transitionSelect();
+    encoder_update();
+}
+
+void Controller::reverb_setType(uint8_t type_) {
+    /// @brief Shows another reverb type: its own settings come in at once; the engine changes in the audio path, after a 10 ms fade of
+    /// the return (processAudioReverb), so nothing clicks and the other types' settings are kept as they were.
+    if ((type_ >= kReverbTypeCount) || (type_ == reverb.type)) return;
+    reverb.selectType(type_);
+    if (menu == REVERB_MENU) lcd_drawReverbMenu();
+    lcd_updateGlobalMenuData(ENC_REVERB_SIZE);
+    lcd_updateGlobalMenuData(ENC_REVERB_DECAY);
+    lcd_updateGlobalMenuData(ENC_REVERB_DAMPING);
+    lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
+}
+
+void Controller::reverb_setExtra(uint8_t extra_, uint8_t value_) {
+    /// @brief Sets one of the type's extra settings (page 2).
+    if ((extra_ >= kReverbExtras) || (value_ > kReverbSetMax)) return;
+    reverb.setExtra(extra_, value_);
+    if ((menu == REVERB_MENU) && (reverbPage == 1)) lcd_drawReverb_P2Data(static_cast<uint8_t>(extra_ + 1));
+}
+
+void Controller::reverb_pageStep(EncoderFunc function_, bool up_) {
+    /// @brief One step of a page 2 field: the type (wrapping round) or one of the type's extra settings.
+    if (function_ == ENC_REVERB_TYPE) {
+        const uint8_t t = reverb.type;
+        reverb_setType(up_ ? static_cast<uint8_t>((t + 1) % kReverbTypeCount) : static_cast<uint8_t>((t + kReverbTypeCount - 1) % kReverbTypeCount));
+        return;
+    }
+    if ((function_ < ENC_REVERB_X1) || (function_ > ENC_REVERB_X4)) return;
+    const uint8_t i = static_cast<uint8_t>(function_ - ENC_REVERB_X1);
+    if (i >= reverbExtraCount(reverb.type)) return;  // a setting this type does not have
+    const uint8_t v = reverb.x[i];
+    if (up_ && (v < kReverbSetMax)) reverb_setExtra(i, static_cast<uint8_t>(v + 1));
+    if (!up_ && (v > 0)) reverb_setExtra(i, static_cast<uint8_t>(v - 1));
+}
+
+void Controller::reverb_beginLoad() {
+    /// @brief A song or a kit starts from the ROOM and the other types' defaults; the bytes 167 to 174 of its body (the ROOM's settings,
+    /// as older firmware writes them) come next, and the RVB block, if it has one, after them (reverb_endLoad).
+    reverb.resetTypes();
+}
+
+void Controller::reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount]) {
+    /// @brief The RVB block of a song or a kit, if it had one: the type shown and each type's own settings. The engine follows in the audio
+    /// path when the type is another one, else it is given the settings now.
+    if (haveBlock_) reverb.loadAll(type_, sets_);
+    reverb.applyEngine();
+    if (menu == REVERB_MENU) lcd_drawReverbMenu();
+    lcd_updateGlobalMenuData(ENC_REVERB_SIZE);
+    lcd_updateGlobalMenuData(ENC_REVERB_DECAY);
+    lcd_updateGlobalMenuData(ENC_REVERB_DAMPING);
+    lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 /* Lfo Functions -------------------------------------------------------------*/
 ////////////////////////////////////////////////////////////////////////////////
@@ -20055,6 +20431,7 @@ void Controller::lfo_reset(uint8_t lfoNum_) {
     lfo_setPhase(lfoNum_, kInitialLfoPhase);
     lfo_setInvert(lfoNum_, kInitialLfoInvert);
     lfo_setDepth(lfoNum_, kInitialLfoDepth);
+    lfo_setWidth(lfoNum_, kInitialLfoWidth);
 }
 
 void Controller::lfo_menuRight() {
@@ -20230,6 +20607,13 @@ void Controller::lfo_setType(uint8_t lfoNum_, uint8_t type_) {
     }
 }
 
+void Controller::lfo_setWidth(uint8_t lfoNum_, uint8_t width_) {
+    /// @brief Sets the pulse width (percent of the cycle that is high) of an LFO; it counts for the SQR type only. A value out of range becomes 50.
+    if (lfoNum_ >= kLfoLibrarySize) return;
+    lfoLibrary[lfoNum_].width = lfoWidthClamp(width_);
+    if ((menu == LFO_MENU) && (lfoNum_ == selectedLfoNum)) lcd_drawLfo_GraphData(lfoNum_);
+}
+
 void Controller::lfo_setRate(uint8_t lfoNum_, uint8_t rate_) {
     /// @brief Sets LFO rate and recalculates sample increment.
     if ((lfoNum_ >= kLfoLibrarySize) || (rate_ > kMaxLfoRate)) return;  // a value from a file indexes the LFO tables
@@ -20262,12 +20646,11 @@ void Controller::lfo_setPhase(uint8_t lfoNum_, uint8_t phase_) {
     int32_t postPhaseStart = kLfoPhaseDataLibrary[phase_].sampleStart;
     int32_t phaseShift = postPhaseStart - prePhaseStart;
     lfoLibrary[lfoNum_].sampleStart = postPhaseStart;
-    lfoLibrary[lfoNum_].sampleCounter += phaseShift;
 
     // 2. COUNTER NORMALIZATION
-    // Keep sample counter inside valid wavetable bounds.
-    if (lfoLibrary[lfoNum_].sampleCounter < 0) lfoLibrary[lfoNum_].sampleCounter = kLfoSampleSize + lfoLibrary[lfoNum_].sampleCounter;  // wrap below zero: size minus the overshoot (it added it)
-    if (lfoLibrary[lfoNum_].sampleCounter > (kLfoSampleSize - 1)) lfoLibrary[lfoNum_].sampleCounter = lfoLibrary[lfoNum_].sampleCounter - kLfoSampleSize;
+    // Keep sample counter inside valid wavetable bounds, [0, 3200) (LfoMod.h: a counter between 3199 and 3200 used to become
+    // a small negative number here). One float store, which the sequencer interrupt cannot tear.
+    lfoLibrary[lfoNum_].sampleCounter = lfoShiftCounter(lfoLibrary[lfoNum_].sampleCounter, phaseShift);
 
     // 3. UI REFRESH
     // Refresh LFO tab data only when edited slot is currently selected.
@@ -20324,6 +20707,7 @@ void Controller::lfo_copy() {
         lfoCopy.rate = lfo.rate;
         lfoCopy.phase = lfo.phase;
         lfoCopy.depth = lfo.depth;
+        lfoCopy.width = lfo.width;
     }
 }
 
@@ -20340,6 +20724,7 @@ void Controller::lfo_paste() {
         lfo_setRate(selectedLfoNum, lfoCopy.rate);
         lfo_setPhase(selectedLfoNum, lfoCopy.phase);
         lfo_setDepth(selectedLfoNum, lfoCopy.depth);
+        lfo_setWidth(selectedLfoNum, lfoCopy.width);
     }
 }
 
@@ -20809,7 +21194,11 @@ uint32_t Controller::file_genCrc(uint32_t crc_) {
     dubLineWrite(dubMix, linData);  // and the LINE IN channel
     uint8_t chnData[kChFileSize];
     chWriteBlock(chSettings, chnData);  // and the channel strips
-    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize);
+    uint8_t apnData[kApanFileSize];
+    apanWriteBlock(apanLfo, apnData);  // and the LFOs on the pans and on the balance
+    uint8_t rvbData[kReverbFileSize];
+    reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);  // and the reverb type and each type's settings
+    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize), rvbData, kReverbFileSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -22912,6 +23301,8 @@ void Controller::song_copyBank() {
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         memcpy(static_cast<void*>(&bankClipboard[i]), static_cast<const void*>(&layerLibrary[i].bankLibrary[activeSongBank]), sizeof(Bank));
     }
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidClipboard[i] = euclidSet[i][activeSongBank];  // the EUCLID settings follow the part
+    auto_copyBank(true);  // and so do the automation lanes
     bankCopyActive = true;
     bankCopySource = activeSongBank;
     if (menu == SONG_MENU) lcd_drawSongOverview();
@@ -22924,6 +23315,8 @@ void Controller::song_pasteBank() {
     /// copy) are dropped.
     if (bankCopyActive) undo_captureAllLayers(UNDO_BANK, activeSongBank);
     if (!bankCopyActive) return;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidSet[i][activeSongBank] = euclidClipboard[i];
+    auto_copyBank(false);  // the automation lanes of the copy replace this part's
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         memcpy(static_cast<void*>(&layerSongScratch), static_cast<const void*>(&bankClipboard[i]), sizeof(Bank));
         for (uint8_t b = 0; b < kBeatLibrarySize; b++) {
@@ -23095,7 +23488,7 @@ void Controller::euclid_select() {
     /// page). Nothing changes until a field is turned.
 
     if ((menu == EUCLID_MENU) || (selectedLayerNum == -1)) return;
-    euclid_loadSettings();  // this layer's own STEPS, HITS, ROTATE, GRID, MODE and ACCENTS
+    euclid_loadSettings();  // this layer's own STEPS, HITS, ROTATE, GRID, MODE and ACCENTS in this song part
     euclidSnapshot = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
     euclidBank = activeSongBank;
     euclidApplied = false;
@@ -23116,7 +23509,8 @@ void Controller::euclid_select() {
 void Controller::euclid_loadSettings() {
     /// @brief Takes the selected layer's EUCLID settings as the ones the page shows and edits.
     if ((selectedLayerNum < 0) || (selectedLayerNum >= kLayerLibrarySize)) return;
-    const EuclidSettings s = euclidSettingsClamp(euclidSet[selectedLayerNum], kEuclidGridCount, kInitialQuantize);
+    const uint8_t part = (activeSongBank < kBankLibrarySize) ? activeSongBank : static_cast<uint8_t>(0);  // the song part now playing or edited
+    const EuclidSettings s = euclidSettingsClamp(euclidSet[selectedLayerNum][part], kEuclidGridCount, kInitialQuantize);
     euclidSteps = s.steps;
     euclidHits = s.hits;
     euclidRotate = s.rotate;
@@ -23126,9 +23520,9 @@ void Controller::euclid_loadSettings() {
 }
 
 void Controller::euclid_storeSettings() {
-    /// @brief Keeps the settings the page shows as the selected layer's own.
+    /// @brief Keeps the settings the page shows as the selected layer's own in the song part the page works on.
     if ((selectedLayerNum < 0) || (selectedLayerNum >= kLayerLibrarySize)) return;
-    EuclidSettings& s = euclidSet[selectedLayerNum];
+    EuclidSettings& s = euclidSet[selectedLayerNum][(euclidBank < kBankLibrarySize) ? euclidBank : 0];
     s.steps = euclidSteps;
     s.hits = euclidHits;
     s.rotate = euclidRotate;
@@ -23138,8 +23532,28 @@ void Controller::euclid_storeSettings() {
 }
 
 void Controller::euclid_resetSettings() {
-    /// @brief Every layer back to the default set (a new song, or a file without the EUC block).
-    for (uint8_t i = 0; i < kLayerLibrarySize; i++) euclidSet[i] = EuclidSettings();
+    /// @brief Every layer, in every song part, back to the default set (a new song, or a file without the EUC block).
+    const EuclidSettings fresh;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+#pragma GCC unroll 1
+        for (uint8_t b = 0; b < kBankLibrarySize; b++) euclidSet[i][b] = fresh;
+    }
+}
+
+void Controller::euclid_bankChanged() {
+    /// @brief The song part changed while the EUCLID page is open (a chain step, SONG + a pad, a jump): the page shows the settings
+    /// this layer's pattern in the new part was made with, and works on that part's beats. Main loop only.
+    if ((selectedLayerNum < 0) || (selectedLayerNum >= kLayerLibrarySize)) return;
+    const uint8_t part = activeSongBank;  // one read: the sequencer interrupt moves the chain
+    if (part >= kBankLibrarySize) return;
+    euclidBank = part;
+    euclid_loadSettings();
+    euclidSnapshot = layerLibrary[selectedLayerNum].bankLibrary[part];
+    euclidApplied = false;
+    euclidDropped = 0;
+    lcd_drawEuclid_Data();
+    lcd_drawEuclidOverview();
+    viewDirty = true;
 }
 
 void Controller::euclid_apply() {
@@ -23179,6 +23593,7 @@ void Controller::euclid_clear() {
 void Controller::euclid_step(EncoderFunc function_, bool up_) {
     /// @brief Steps one EUCLID field (wrapping) and applies the pattern.
 
+    if (euclidBank != activeSongBank) euclid_bankChanged();  // the song part moved since update() looked: the turn belongs to the new part's settings
     switch (function_) {
         case ENC_EUC_STEPS:
             euclidSteps = up_ ? ((euclidSteps < kEuclidMaxSteps) ? euclidSteps + 1 : 1) : ((euclidSteps > 1) ? euclidSteps - 1 : kEuclidMaxSteps);
@@ -23399,6 +23814,7 @@ void Controller::lcd_updateLaneView() {
     /// @brief Main loop: keeps the open page's full-area view current (redrawn at most every 80 ms
     /// while knobs turn), moves its playhead, and gives the lanes back when such a page was left.
     chDsp.meterOn = (menu == STAGE_MENU);  // the audio measures each layer's correlation only while the stage page is open
+    if ((menu == EUCLID_MENU) && (euclidBank != activeSongBank)) euclid_bankChanged();  // another song part: its own EUCLID settings
     if (perfFillLatch && !((menu == SONG_MENU) && (songPage == 1))) perfFillLatch = false;  // the PERFORM page's FILL lasts while the page is open
     if (qnApply != QN_READY) {  // QUANTIZE NOW: armed for five seconds and for one set of choices; DONE lasts while they stay
         const bool here = (menu == RHYTHM_MENU);
@@ -23439,6 +23855,8 @@ void Controller::lcd_updateLaneView() {
         lcd_drawLfoViewPlay();
     } else if (menu == STAGE_MENU) {
         lcd_drawStageViewPlay();
+    } else if ((menu == NOTE_MENU) && (noteViewKey != 0)) {
+        lcd_drawNoteViewMarkers(false);  // the cursor moved, or the play line
     }
 }
 
@@ -24998,7 +25416,7 @@ void Controller::stage_select(uint8_t layerNum_) {
 }
 
 void Controller::lcd_drawStage_Slot(uint8_t slot_) {
-    /// @brief One of the four fields of the stage page: PAN, WIDTH, BASS MONO, SPREAD of the selected layer.
+    /// @brief One of the five fields of the stage page: PAN, WIDTH, BASS MONO, SPREAD and AUTOPAN of the selected layer.
     if (selectedLayerNum < 0) return;
     const uint8_t layer = static_cast<uint8_t>(selectedLayerNum);
     char header[16], sign[8] = "   ", text[24];
@@ -25007,6 +25425,11 @@ void Controller::lcd_drawStage_Slot(uint8_t slot_) {
         panLabel(label, sizeof label, dubMix.pan[layer]);
         snprintf(header, sizeof header, "PAN       ");
         snprintf(text, sizeof text, "%10s", label);
+    } else if (slot_ == 4) {  // AUTOPAN: the LFO that moves the pan (AutoPan.h)
+        snprintf(header, sizeof header, "AUTOPAN   ");
+        char lfoText[12] = "OFF";
+        if (apanLfo[layer] != 0) snprintf(lfoText, sizeof lfoText, "LFO%.3s", kLfoNameDataLibrary[apanLfo[layer] <= kApanLfoMax ? apanLfo[layer] : 0].nameShortR);
+        snprintf(text, sizeof text, "%10s", lfoText);
     } else {
         const uint8_t i = static_cast<uint8_t>(slot_ - 1);  // WIDTH, BASS, SPREAD: the IMAGE block's parameters
         snprintf(header, sizeof header, "%s", chParam(CH_IMAGE, i).name);
@@ -25022,12 +25445,12 @@ void Controller::lcd_drawStage_Slot(uint8_t slot_) {
 }
 
 void Controller::lcd_drawStageMenu() {
-    /// @brief The stage page: the layer number next to the icon and the four fields.
+    /// @brief The stage page: the layer number next to the icon and the five fields.
     lcd_drawMenuIcon(STAGE_MENU);
     lcd_setMenuHeaderState(CYAN);
     if (selectedLayerNum >= 0) lcd.drawText(kDataMenuNum + selectedLayerNum, 1, kMenuNumX, kMenuNumY);
-    for (uint8_t f = 0; f < 4; f++) lcd_drawStage_Slot(f);
-    for (uint8_t f = 4; f < 8; f++) {  // the chain page's fields on the bottom row are gone: blank them
+    for (uint8_t f = 0; f < 5; f++) lcd_drawStage_Slot(f);
+    for (uint8_t f = 5; f < 8; f++) {  // the chain page's fields on the bottom row are gone: blank them
         lcd_setMenuHeaderState(CYAN);
         lcd.drawText("          ", kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
         lcd_setMenuSignState(CYAN);
@@ -25049,6 +25472,11 @@ void Controller::stage_step(EncoderFunc function_, bool up_) {
         lcd_drawStage_Slot(0);
         return;
     }
+    if (function_ == ENC_STAGE_APAN) {  // the LFO on the pan: OFF, 1 to 10 (wrapping)
+        const uint8_t cur = apanLfo[layer];
+        apan_setLfo(layer, up_ ? ((cur < kApanLfoMax) ? static_cast<uint8_t>(cur + 1) : static_cast<uint8_t>(0)) : ((cur > 0) ? static_cast<uint8_t>(cur - 1) : kApanLfoMax));
+        return;
+    }
     const uint8_t i = static_cast<uint8_t>(function_ - ENC_STAGE_WIDTH);  // 0 WIDTH, 1 BASS MONO, 2 SPREAD
     ChSettings& s = chSettings[layer];
     chParamStep(s, CH_IMAGE, i, up_);
@@ -25063,6 +25491,7 @@ uint32_t Controller::stageViewState() const {
     mix(static_cast<uint32_t>(selectedLayerNum + 2));
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         mix(dubMix.pan[i]);
+        mix(apanLfo[i]);
         mix((static_cast<uint32_t>(chSettings[i].imgWidth) << 24) | (static_cast<uint32_t>(chSettings[i].imgBass) << 16) | (static_cast<uint32_t>(chSettings[i].imgSpread) << 8) | (chOn(chSettings[i], CH_IMAGE) ? 1u : 0u));
         const int8_t sec = layerLibrary[i].playSampleSector;
         mix((sec >= 0 && sampleSectorLibrary[sec].stereo) ? 1u : 0u);
@@ -25075,9 +25504,10 @@ uint32_t Controller::stageViewState() const {
 
 StRow Controller::stageRowOfLayer(uint8_t layerNum_, int8_t corr_) const {
     /// @brief What the stage shows for a layer: its pan, its image (the settings of its channel strip), whether its sample is stereo, the correlation.
+    if (layerNum_ >= kLayerLibrarySize) layerNum_ = 0;
     const int8_t sec = layerLibrary[layerNum_].playSampleSector;
     const bool stereoSample = (sec >= 0) && sampleSectorLibrary[sec].stereo && (genMix.type[layerNum_] == GEN_OFF);
-    return stRowOf(dubMix.pan[layerNum_], chSettings[layerNum_], stereoSample, corr_);
+    return stRowOf(stage_panOf(layerNum_), chSettings[layerNum_], stereoSample, corr_);
 }
 
 void Controller::lcd_drawStageViewData() {
@@ -25091,6 +25521,7 @@ void Controller::lcd_drawStageViewData() {
         layerShortName(i, name, sizeof name);
         stDrawRow(g, i, name, row, static_cast<int8_t>(i) == selectedLayerNum, layerAudible(i));
         stageCorrDrawn[i] = stageCorr[i];
+        stagePanDrawn[i] = row.pan;
     }
 }
 
@@ -25116,9 +25547,11 @@ void Controller::lcd_drawStageViewPlay() {
             stageSilent[i] = 0;
             stageCorr[i] = stCorrSmooth(stageCorr[i], reading);
         }
-        if (stageCorr[i] == stageCorrDrawn[i]) continue;
+        const uint8_t panNow = stage_panOf(i);  // an autopan moves the bar
+        if ((stageCorr[i] == stageCorrDrawn[i]) && (panNow == stagePanDrawn[i])) continue;
         stageCorrDrawn[i] = stageCorr[i];
         const StRow row = stageRowOfLayer(i, stageCorr[i]);
+        stagePanDrawn[i] = row.pan;
         char name[16];
         layerShortName(i, name, sizeof name);
         stDrawRow(g, i, name, row, static_cast<int8_t>(i) == selectedLayerNum, layerAudible(i));
@@ -25169,6 +25602,7 @@ uint32_t Controller::lfoViewState() const {
         mix(l.phase);
         mix(l.depth);
         mix(l.invert ? 1u : 0u);
+        mix(l.width);
     }
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         const Layer& y = layerLibrary[i];
@@ -25204,21 +25638,22 @@ void Controller::lcd_drawLfoViewData() {
     for (uint8_t n = 0; n < kLfoLibrarySize; n++) {
         const Lfo& l = lfoLibrary[n];
         const uint16_t count = lvCollect(static_cast<uint8_t>(n + 1), layerLfo, kLayerLibrarySize, filterLfo, uses, kLvMaxUses);
-        lvDrawRow(g, n, n == sel, l.active, count, kLfoDataLibrary[l.type], kLfoTableSize, l.invert, l.depth);
+        lvDrawRow(g, n, n == sel, l.active, count, kLfoDataLibrary[l.type], kLfoTableSize, l.invert, l.depth, (l.type == kLfoTypePulse) ? l.width : static_cast<uint8_t>(0));
     }
     const Lfo& lfo = lfoLibrary[sel];
     LvInfo info;
     memset(&info, 0, sizeof info);
     info.number = static_cast<uint8_t>(sel + 1);
     info.active = lfo.active;
-    snprintf(info.type, sizeof info.type, "%s", lfoTrimmed(kLfoTypeDataLibrary[lfo.type].nameLongR));
+    if (lfo.type == kLfoTypePulse) snprintf(info.type, sizeof info.type, "%s W%u", lfoTrimmed(kLfoTypeDataLibrary[lfo.type].nameLongR), static_cast<unsigned>(lfo.width));  // SQUARE W25: a pulse of 25 percent
+    else snprintf(info.type, sizeof info.type, "%s", lfoTrimmed(kLfoTypeDataLibrary[lfo.type].nameLongR));
     snprintf(info.rate, sizeof info.rate, "%s", kLfoRateDataLibrary[lfo.rate].nameShortR);
     snprintf(info.phase, sizeof info.phase, "%s", kLfoPhaseDataLibrary[lfo.phase].nameShortR);
     info.depth = lfo.depth;
     info.invert = lfo.invert;
     lvDrawTitle(g, info);
     lvDrawPlotFrame(g);
-    lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, 0, kLvPlotW - 1);
+    lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, 0, kLvPlotW - 1, (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     const uint16_t total = lvCollect(static_cast<uint8_t>(sel + 1), layerLfo, kLayerLibrarySize, filterLfo, uses, kLvMaxUses);
     lvDrawUsed(g, uses, layerNames, total, lfo.active);
     lfoDotDrawn = -1;  // the plot is new: no dot on it
@@ -25239,9 +25674,9 @@ void Controller::lcd_drawLfoViewPlay() {
     if (column == lfoDotDrawn) return;
     if (lfoDotDrawn >= 0) {  // the wave back under the old dot and its line
         const int16_t from = (lfoDotDrawn > 4) ? static_cast<int16_t>(lfoDotDrawn - 4) : static_cast<int16_t>(0);
-        lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, static_cast<uint16_t>(from), static_cast<uint16_t>(lfoDotDrawn + 4));
+        lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, static_cast<uint16_t>(from), static_cast<uint16_t>(lfoDotDrawn + 4), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     }
-    if (column >= 0) lvDrawDot(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column));
+    if (column >= 0) lvDrawDot(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     lfoDotDrawn = column;
 }
 
@@ -25473,6 +25908,7 @@ uint32_t Controller::noteViewState() const {
     mix(activeSongBank);
     mix(songInterval);
     if (selectedLayerNum < 0) return h;
+    mix(auto_laneKey());  // the automation lanes and which one is chosen
     const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
     mix(static_cast<uint32_t>(bank.lastActiveBeatNum + 2));
     for (int16_t b = 0; b <= bank.lastActiveBeatNum; b++) {
@@ -25580,6 +26016,12 @@ void Controller::lcd_drawNoteViewData() {
         lcd.setForeColor(CYAN);
         lcd.drawText(title, static_cast<uint16_t>(strlen(title)), 30, kNoteViewTitleY);
         lcd.setFont(FONT_05x07);
+        lcd.setForeColor(GRAY_50);
+        {   // the keys of the editor, along the bottom
+            static const char kKeys[] = "ADD: PLACE   ENC+CURSOR: MOVE NOTE   ENC+CLEAR: DELETE   ADD+ENC+CLEAR: CLEAR LANE   CLEAR: RESET NOTE   LANE: NOTES DROP ECHO REVERB";
+            lcd.drawText(kKeys, static_cast<uint16_t>(sizeof kKeys - 1), 30, 430);
+        }
+        noteAutoKey = 0;  // the lanes are drawn new
         lcd.setForeColor(GRAY_75);
         lcd.drawText("BEAT", 4, 30, kNoteViewBlockY + 8);
         lcd.drawText("VEL", 3, 30, kNoteViewVelBase - 60);
@@ -25653,6 +26095,8 @@ void Controller::lcd_drawNoteViewData() {
     lcd.setForeColor(GRAY_50);
     lcd.drawHLine(kNoteViewX - 2, kNoteViewVelBase + 1, kNoteViewWidth + 4);
     lcd.drawHLine(kNoteViewX - 2, kNoteViewChanceBase + 1, kNoteViewWidth + 4);
+    lcd_drawNoteViewAuto(false);    // the automation lanes (drawn again only when they changed)
+    lcd_drawNoteViewMarkers(true);  // the edit cursor and the play position
 
     // 5. THE SELECTED BEAT IN WORDS (top right)
     char line[72];
@@ -25869,6 +26313,35 @@ void Controller::filter_setLfo(uint8_t filterNum_, bool reson_, uint8_t lfo_) {
     if (((menu == FILTER_0_MENU) && (filterNum_ == 0)) || ((menu == FILTER_1_MENU) && (filterNum_ == 1))) lcd_drawFilter_LfoBox(filterNum_, reson_ ? 4 : 3);
 }
 
+bool Controller::lfo_valueOf(uint8_t slot_, float& d_, float& dep_) const {
+    /// @brief An LFO's value now, 0..1 with 0.5 in the middle, and its depth 0..1, as every reader of the LFOs takes them (slot 1 to 10; 0 or an LFO that
+    /// is not active gives false). Safe in the audio interrupt: it reads the counter the sequencer advances and a table.
+    if ((slot_ == 0) || (slot_ > kLfoLibrarySize) || !lfoLibrary[slot_ - 1].active) return false;
+    const Lfo& lfo = lfoLibrary[slot_ - 1];
+    d_ = lfoTableValue(lfo);
+    dep_ = kNumberDataLibrary[lfo.depth].stdMultiplier;
+    return true;
+}
+
+void Controller::apan_setLfo(uint8_t dest_, uint8_t lfo_) {
+    /// @brief The LFO on a layer's pan (the STAGE page's AUTOPAN) or on the master balance (the MIXER page, SHIFT + PAN): 0 = none, 1 to 10. Shows it.
+    if ((dest_ >= kApanDests) || (lfo_ > kApanLfoMax)) return;
+    apanLfo[dest_] = lfo_;
+    if ((dest_ == kApanMaster) && (menu == MIXER_MENU)) lcd_drawMixer_PanData();
+    if ((dest_ < kApanLayers) && (menu == STAGE_MENU) && (selectedLayerNum == static_cast<int8_t>(dest_))) lcd_drawStage_Slot(4);
+    if (menu == STAGE_MENU) viewDirty = true;
+}
+
+uint8_t Controller::stage_panOf(uint8_t layerNum_) const {
+    /// @brief The pan the stage page shows for a layer: its set pan, or while an LFO moves it (the song plays) the position the audio last gave it.
+    if (layerNum_ >= kLayerLibrarySize) return kPanCentre;
+    if ((apanLfo[layerNum_] != 0) && playActive && !metronome.precountState) {
+        const float p = apanLive[layerNum_];
+        return static_cast<uint8_t>((p <= 0.0f) ? 0.0f : ((p >= static_cast<float>(kPanMax)) ? static_cast<float>(kPanMax) : p + 0.5f));
+    }
+    return dubMix.pan[layerNum_];
+}
+
 void Controller::lfo_updateModules() {
     /// @brief Main loop, every 5 ms: while the sequencer plays, a filter with an LFO on FREQ or RESONANCE is
     /// designed at the modulated values (a new design only when the frequency moved by 1/48 octave or the resonance
@@ -25879,9 +26352,9 @@ void Controller::lfo_updateModules() {
     auto lfoOf = [this](uint8_t slot_, float& d_, float& dep_) -> bool {
         if ((slot_ == 0) || !lfoLibrary[slot_ - 1].active) return false;
         const Lfo& lfo = lfoLibrary[slot_ - 1];
-        uint16_t at = static_cast<uint16_t>(floorf(lfo.sampleCounter));
-        if (at >= kLfoTableSize) at = kLfoTableSize - 1;  // the counter may be read between the interrupt's increment and its wrap
-        d_ = lfo.invert ? 1.0f - kLfoDataLibrary[lfo.type][at] : kLfoDataLibrary[lfo.type][at];
+        const uint16_t at = lfoTableIndex(lfo.sampleCounter);  // the counter may be read between the interrupt's increment and its wrap
+        const float wave = lfoWaveValue(lfo, at);
+        d_ = lfo.invert ? 1.0f - wave : wave;
         dep_ = kNumberDataLibrary[lfo.depth].stdMultiplier;
         return true;
     };
@@ -26009,7 +26482,7 @@ void Controller::midi_serviceCc() {
     for (uint8_t s = 0; s < kCcStrips; s++) {
         const uint8_t presses = t.takePresses(static_cast<uint8_t>(kCcMuteBase + s));
         const uint8_t column = ccColumn(ccWindow, s);
-        if ((presses & 1) && (column < kDubStrips)) layerInst_setMute(column, !layerLibrary[column].mute);
+        if ((presses & 1) && (column < kDubStrips)) layer_performMute(column, !layerLibrary[column].mute);
         if ((presses & 1) && (column == kDubLineColumn)) {
             dubMix.lineMute = !dubMix.lineMute;
             ccUiDirty = true;
@@ -26043,25 +26516,19 @@ void Controller::midi_serviceCc() {
             if (t.held(kCcSolo[s])) want[column] |= THROW_ECHO;
             if (t.held(static_cast<uint8_t>(kCcRecBase + s))) want[column] |= THROW_VERB;
         }
+        auto_recordThrows(want);  // while REC runs a held throw becomes an event of the ECHO or REVERB lane
         for (uint8_t i = 0; i < kDubStrips; i++) dubThrow[i] = want[i];
     }
 
-    // 4c. THE JOG WHEEL: the echo's TIME, a step per click (a step the setter refuses, while a transition runs, waits)
+    // 4c. THE JOG WHEEL: the cutoff of Filter 1, the dub filter (MidiCc.h: a step of the cutoff table per click, more when turned fast).
+    // It sets the FREQ of the FILTER 1 page whether the filter is on or not; the sound follows when the filter is on.
     {
         const int16_t clicks = t.takeRelative(kCcJog);
-        ccJogPending = (effect[0].type == EF_DELAY) ? static_cast<int16_t>(ccJogPending + clicks) : static_cast<int16_t>(0);  // clicks with another effect on are dropped, not saved up
-        if (ccJogPending > 6) ccJogPending = 6;
-        if (ccJogPending < -6) ccJogPending = -6;
-        if ((ccJogPending != 0) && (effect[0].type == EF_DELAY)) {
-            const uint8_t current = effect[0].subEffect[EF_DELAY].aData;
-            const int next = static_cast<int>(current) + ((ccJogPending > 0) ? 1 : -1);
-            if ((next >= kMinDelayTime) && (next <= kMaxDelayTime)) {
-                effect_setAData(0, EF_DELAY, static_cast<uint8_t>(next));
-                if (effect[0].subEffect[EF_DELAY].aData != current) ccJogPending = static_cast<int16_t>(ccJogPending + ((ccJogPending > 0) ? -1 : 1));
-                ccUiDirty = true;
-            } else {
-                ccJogPending = 0;  // at the end of the range
-            }
+        if (clicks != 0) {
+            const uint32_t now = HAL_GetTick();
+            const int next = ccJogTarget(filter[0].frequency, clicks, now - ccJogMs, kMinFilterFrequency, kMaxFilterFrequency);
+            ccJogMs = now;
+            if (next != filter[0].frequency) filter_setFrequency(0, static_cast<uint8_t>(next));
         }
     }
 
@@ -26100,6 +26567,7 @@ void Controller::note_select() {
         selectedBeatNum = 0;
     }
 
+    note_cursorToSelected();
     preMenu = menu;
     preMenuTab = menuTab;
     menuTab = -1;  // every field has its own encoder
@@ -26134,7 +26602,20 @@ uint8_t Controller::note_effectiveVelocity(const Beat& beat_) const {
 void Controller::note_step(EncoderFunc function_, bool up_) {
     /// @brief Steps one NOTE field for the selected beat; with ADD held, VELOCITY, CHANCE and
     /// NUDGE move every beat of the bank by the same amount and CONDITION sets them all alike.
+    /// The CURSOR field works with or without notes (it is how the first one is placed).
 
+    if (function_ == ENC_NOTE_CURSOR) {
+        note_cursorStep(up_);
+        return;
+    }
+    if (function_ == ENC_NOTE_LANE) {
+        note_laneStep(up_);
+        return;
+    }
+    if (function_ == ENC_NOTE_LENGTH) {
+        note_lengthStep(up_);
+        return;
+    }
     if (!note_validSelection()) {
         lcd_drawNote_Data();
         lcd_drawNoteOverview();
@@ -26150,6 +26631,7 @@ void Controller::note_step(EncoderFunc function_, bool up_) {
         lcd_drawBeat(selectedLayerNum, activeSongBank, static_cast<uint8_t>(selectedBeatNum), false);
         selectedBeatNum = up_ ? ((selectedBeatNum < last) ? selectedBeatNum + 1 : 0) : ((selectedBeatNum > 0) ? selectedBeatNum - 1 : last);
         lcd_drawBeat(selectedLayerNum, activeSongBank, static_cast<uint8_t>(selectedBeatNum), true);
+        noteCursor = bank.beatLibrary[selectedBeatNum].getStartInterval();  // the cursor goes with the selected note
     } else {
         const Beat& selected = bank.beatLibrary[selectedBeatNum];
         const uint8_t cond = noteCondStep(noteCondCode(selected.getNote()), up_);
@@ -26180,6 +26662,337 @@ void Controller::note_step(EncoderFunc function_, bool up_) {
     if (function_ != ENC_NOTE_BEAT) lcd_drawSong(selectedLayerNum, activeSongBank);  // the marks follow the edit
     lcd_drawNote_Data();
     lcd_drawNoteOverview();
+}
+
+void Controller::note_cursorToSelected() {
+    /// @brief The edit cursor goes to the selected note; in a bank without one it stays where it is (kept inside the song).
+    if (note_validSelection()) noteCursor = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank].beatLibrary[selectedBeatNum].getStartInterval();
+    if (noteCursor >= songInterval) noteCursor = 0;
+}
+
+void Controller::note_cursorStep(bool up_) {
+    /// @brief The CURSOR field: the edit cursor one point of the QUANTIZE grid on (wrapping at the ends of the song); a note at the new point
+    /// is selected. With the ENC key held it moves the selected note instead, one point and over other notes, and the cursor goes with it.
+    if (selectedLayerNum < 0) return;
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    if (keyboard.encKeyPress) {
+        if ((noteLane != 0) || !note_validSelection()) return;  // (moving is for notes; an automation event is deleted and placed again)
+        layerSongScratch = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+        const int16_t moved = beatListMove(layerSongScratch, static_cast<uint8_t>(selectedBeatNum), up_, grid, songInterval);
+        if (moved < 0) return;  // nowhere to go
+        undo_capture(UNDO_MOVE, selectedLayerNum, activeSongBank);
+        layerSong_commitBank(moved);
+        note_cursorToSelected();
+    } else {
+        if (noteCursor >= songInterval) noteCursor = 0;
+        noteCursor = beatListStep(noteCursor, up_, grid, songInterval);
+        const int16_t at = beatListFind(layerLibrary[selectedLayerNum].bankLibrary[activeSongBank], noteCursor);
+        if (at != -1) selectedBeatNum = static_cast<int8_t>(at);
+    }
+    lcd_drawNote_Data();
+    lcd_drawNoteOverview();
+    viewDirty = true;
+}
+
+void Controller::note_place() {
+    /// @brief ADD tapped on the NOTE page: a plain note at the edit cursor, selected afterwards. A note already there is just selected; a full
+    /// bank says so.
+    if (selectedLayerNum < 0) return;
+    if (noteCursor >= songInterval) noteCursor = 0;
+    if (noteLane != 0) {  // an automation lane: an event of the chosen length from the cursor (one that it reaches or touches becomes one with it)
+        const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
+        AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
+        if (!autoAdd(tmp, noteCursor, auto_endAfter(noteCursor, noteAutoPoints), songInterval)) {
+            textFullFlag = true;  // the lane holds eight events
+            return;
+        }
+        {
+            IrqGuard irq;
+            autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+        }
+        lcd_drawNote_Data();
+        viewDirty = true;
+        return;
+    }
+    const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+    layerSongScratch = bank;
+    bool added = false;
+    const int16_t idx = beatListPlace(layerSongScratch, noteCursor, songInterval, added);
+    if (idx < 0) {
+        if (bank.lastActiveBeatNum >= static_cast<int16_t>(kBeatLibrarySize) - 1) textFullFlag = true;
+        return;
+    }
+    if (added) {
+        undo_capture(UNDO_MOVE, selectedLayerNum, activeSongBank);
+        layerSong_commitBank(idx);
+    } else {
+        selectedBeatNum = static_cast<int8_t>(idx);
+    }
+    lcd_drawNote_Data();
+    lcd_drawNoteOverview();
+    viewDirty = true;
+}
+
+void Controller::note_stepEntry() {
+    /// @brief Step entry: a pad of the selected layer pressed on the NOTE page with the song stopped places a note at the edit cursor (the
+    /// pad plays its sound as always) and moves the cursor one point on. The note just placed stays selected.
+    if (selectedLayerNum < 0) return;
+    note_place();
+    noteCursor = beatListStep(noteCursor, true, quantizeSpec(rhythm.quantize), songInterval);
+    lcd_drawNote_Data();
+    viewDirty = true;
+}
+
+void Controller::note_deleteBeat() {
+    /// @brief ENC + CLEAR on the NOTE page: removes the note under the edit cursor (the one before it is selected afterwards); with the cursor on
+    /// no note nothing is removed. The cursor stays where the note was, ready to place another. On an automation lane it removes the event under the cursor, or with ADD held every event of the lane.
+    if ((noteLane != 0) && (selectedLayerNum >= 0)) {
+        const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
+        AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
+        if (keyboard.shiftKeyPress) autoClearLane(tmp);
+        else if (!autoRemoveAt(tmp, noteCursor)) return;
+        {
+            IrqGuard irq;
+            autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+        }
+        lcd_drawNote_Data();
+        viewDirty = true;
+        return;
+    }
+    if (selectedLayerNum < 0) return;
+    const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
+    const int16_t under = beatListFind(bank, noteCursor);  // the note under the cursor: the one the screen's cursor marks (not a selected note elsewhere)
+    if (under < 0) return;
+    selectedBeatNum = static_cast<int8_t>(under);
+    const uint16_t start = bank.beatLibrary[selectedBeatNum].getStartInterval();
+    layerSongScratch = bank;
+    const int16_t next = beatListRemove(layerSongScratch, static_cast<uint8_t>(selectedBeatNum), songInterval);
+    undo_capture(UNDO_DELETE, selectedLayerNum, activeSongBank);
+    layerSong_commitBank(next);
+    noteCursor = start;
+    lcd_drawNote_Data();
+    lcd_drawNoteOverview();
+    viewDirty = true;
+}
+
+void Controller::auto_copyBank(bool toClipboard_) {
+    /// @brief Whole-bank COPY (to the clipboard) and PASTE (from it) of the automation lanes of the active song part. The paste swaps each layer's
+    /// three lanes (about 100 bytes) in with the sequencer's tick held off.
+    if (activeSongBank >= kAutoBanks) return;
+#pragma GCC unroll 1
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        if (toClipboard_) {
+            memcpy(autoClipboard[i], autoSet.lane[i][activeSongBank], sizeof autoClipboard[i]);
+        } else {
+            {
+                IrqGuard irq;
+                memcpy(autoSet.lane[i][activeSongBank], autoClipboard[i], sizeof autoClipboard[i]);
+            }
+        }
+    }
+}
+
+uint16_t Controller::auto_endAfter(uint16_t start_, uint8_t points_) const {
+    /// @brief The end of an event that begins at start_ and lasts points_ points of the QUANTIZE grid; at most the song's end.
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    uint16_t end = start_;
+    for (uint8_t n = 0; n < points_; n++) {
+        const uint16_t next = beatListStep(end, true, grid, songInterval);
+        if (next <= end) return songInterval;  // stepped past the song's end
+        end = next;
+    }
+    return end;
+}
+
+uint8_t Controller::auto_pointsOf(uint16_t start_, uint16_t end_) const {
+    /// @brief How many points of the QUANTIZE grid an event from start_ to end_ lasts (at least 1).
+    const QuantizeSpec grid = quantizeSpec(rhythm.quantize);
+    uint16_t at = start_;
+    uint8_t points = 0;
+    while ((at < end_) && (points < 255)) {
+        const uint16_t next = beatListStep(at, true, grid, songInterval);
+        points++;
+        if (next <= at) break;  // the song's end
+        at = next;
+    }
+    return (points == 0) ? static_cast<uint8_t>(1) : points;
+}
+
+uint32_t Controller::auto_laneKey() const {
+    /// @brief A fingerprint of the automation lanes the NOTE page shows: the events of the selected layer and bank, and the chosen lane.
+    uint32_t h = 2166136261u;
+    h = (h ^ noteLane) * 16777619u;
+    h = (h ^ noteAutoPoints) * 16777619u;
+    if ((selectedLayerNum < 0) || (activeSongBank >= kAutoBanks)) return h;
+#pragma GCC unroll 1
+    for (uint8_t k = 0; k < kAutoLanes; k++) {
+        const AutoLaneData& lane = autoSet.lane[selectedLayerNum][activeSongBank][k];
+        h = (h ^ lane.count) * 16777619u;
+        for (uint8_t i = 0; i < lane.count; i++) {
+            h = (h ^ lane.ev[i].start) * 16777619u;
+            h = (h ^ lane.ev[i].end) * 16777619u;
+        }
+    }
+    return h;
+}
+
+void Controller::auto_addEvent(uint8_t layer_, uint8_t bank_, uint8_t lane_, uint16_t start_, uint16_t end_) {
+    /// @brief An event the recorder has finished: its ends are snapped to the QUANTIZE grid (as a recorded note is) and it is added to its lane,
+    /// merging with those it reaches. A take shorter than a point lasts one point. Main loop only; the lane is swapped in with the tick held off.
+    if ((layer_ >= kAutoLayers) || (bank_ >= kAutoBanks) || (lane_ >= kAutoLanes) || (songInterval == 0)) return;
+    uint16_t start, end;
+    if (!autoSnapSpan(start_, end_, songInterval, rhythm.quantize, rhythm.quantizeStrength, start, end)) return;  // (never wraps: a take near the song end stays there)
+    AutoLaneData tmp = autoSet.lane[layer_][bank_][lane_];
+    if (!autoAdd(tmp, start, end, songInterval)) return;  // a ninth event: the lane keeps its eight
+    {
+        IrqGuard irq;
+        autoSet.lane[layer_][bank_][lane_] = tmp;
+    }
+    if (menu == NOTE_MENU) viewDirty = true;
+}
+
+bool Controller::auto_recording() const {
+    /// @brief True while a take is being recorded onto the lanes: REC runs and the song plays (not the pre-count, where the position stands still).
+    return recordActive && playActive && !metronome.precountState;
+}
+
+uint8_t Controller::auto_throwsNow(uint8_t layerNum_) const {
+    /// @brief The throws open for a layer now: those held on the controller's S and R buttons and those the automation holds at this point of the song
+    /// (none during the pre-count, which has no song position).
+    return static_cast<uint8_t>(dubThrow[layerNum_] | ((playActive && !metronome.precountState) ? autoThrow[layerNum_] : 0));
+}
+
+void Controller::auto_releaseHeld() {
+    /// @brief The transport stops or resets: what the automation held (a dropped layer, an open throw) is let go at once, and what it will hold when
+    /// the song starts again is found by the first tick.
+#pragma GCC unroll 1
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        autoDrop[i] = false;
+        autoThrow[i] = 0;
+    }
+}
+
+uint16_t Controller::auto_recordSync() {
+    /// @brief The recorder looks at the song position ONCE: what a loop that happened since its last look cut (open events end at the song end and go
+    /// on at the start) is settled before the press or the release that follows is put at the same position. Returns that position.
+    const uint16_t at = playInterval;
+    autoRecTick(autoRec, at, songInterval, activeSongBank, auto_recording(),
+                [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+    return at;
+}
+
+void Controller::auto_recordThrows(const uint8_t* want_) {
+    /// @brief The throws held on the controller's S and R buttons at this pass: while REC runs, one that went on opens an event of the ECHO or
+    /// REVERB lane of its layer and one that went off closes it (Automation.h).
+    const bool recording = auto_recording();
+#pragma GCC unroll 1
+    for (uint8_t i = 0; i < kDubStrips; i++) {
+        const uint8_t changed = static_cast<uint8_t>(want_[i] ^ autoThrowPrev[i]);
+        if (recording && changed) {
+            const uint8_t bits[2] = {THROW_ECHO, THROW_VERB}, lanes[2] = {AUTO_ECHO, AUTO_VERB};
+            const uint16_t at = auto_recordSync();
+            for (uint8_t k = 0; k < 2; k++) {
+                if (!(changed & bits[k])) continue;
+                if (want_[i] & bits[k]) autoRecPress(autoRec, i, lanes[k], at, activeSongBank);
+                else autoRecRelease(autoRec, i, lanes[k], at, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+            }
+        }
+        autoThrowPrev[i] = want_[i];
+    }
+}
+
+void Controller::auto_recordTick() {
+    /// @brief Main loop: the recorder follows the song. A gesture held across the song end is cut there and goes on at the start; when REC or the
+    /// song stops, what is held ends at the last point seen.
+    auto_recordSync();
+}
+
+void Controller::layer_performMute(uint8_t layerNum_, bool mute_) {
+    /// @brief A mute made by a performance gesture (MUTE + pad, the PERFORM page's pad, the M buttons, MUTE + ADD and MUTE + CLEAR). While REC runs
+    /// it is also the DROP lane: the mute going on opens an event, going off closes it.
+    if (layerNum_ >= kLayerLibrarySize) return;
+    const bool was = layerLibrary[layerNum_].mute;
+    layerInst_setMute(layerNum_, mute_);
+    if ((was != mute_) && auto_recording()) {
+        const uint16_t at = auto_recordSync();
+        if (mute_) autoRecPress(autoRec, layerNum_, AUTO_DROP, at, activeSongBank);
+        else autoRecRelease(autoRec, layerNum_, AUTO_DROP, at, [this](uint8_t l, uint8_t b, uint8_t n, uint16_t st, uint16_t en) { auto_addEvent(l, b, n, st, en); });
+    }
+}
+
+void Controller::note_laneStep(bool up_) {
+    /// @brief The LANE field: what the NOTE page edits, the notes or the DROP, ECHO or REVERB lane (wrapping). The screen shows all three lanes;
+    /// the chosen one has the bright frame.
+    noteLane = up_ ? ((noteLane < 3) ? static_cast<uint8_t>(noteLane + 1) : static_cast<uint8_t>(0)) : ((noteLane > 0) ? static_cast<uint8_t>(noteLane - 1) : static_cast<uint8_t>(3));
+    lcd_drawNote_Data();
+    viewDirty = true;
+    noteMarkDrawn = false;  // the cursor's colour depends on the lane
+}
+
+void Controller::note_lengthStep(bool up_) {
+    /// @brief The LENGTH field, on an automation lane: the length of the event under the cursor (it is stretched or shortened, one point of the
+    /// grid a step) or, where there is none, of the one ADD will place. 1 to 64 points.
+    if ((noteLane == 0) || (selectedLayerNum < 0) || (activeSongBank >= kAutoBanks)) return;
+    const uint8_t lane = static_cast<uint8_t>(noteLane - 1);
+    AutoLaneData tmp = autoSet.lane[selectedLayerNum][activeSongBank][lane];
+    const int8_t at = autoFind(tmp, noteCursor);
+    uint8_t points = (at >= 0) ? auto_pointsOf(tmp.ev[at].start, tmp.ev[at].end) : noteAutoPoints;
+    if (up_ && (points < 64)) points++;
+    if (!up_ && (points > 1)) points--;
+    noteAutoPoints = points;
+    if (at >= 0) {
+        if (autoSetEnd(tmp, at, auto_endAfter(tmp.ev[at].start, points), songInterval)) {
+            {
+                IrqGuard irq;
+                autoSet.lane[selectedLayerNum][activeSongBank][lane] = tmp;
+            }
+        }
+    }
+    lcd_drawNote_Data();
+    viewDirty = true;
+}
+
+void Controller::lcd_drawNoteViewAuto(bool force_) {
+    /// @brief The three automation lanes of the step edit screen (NoteView.h): the events of the selected layer and bank, the chosen lane in the
+    /// bright frame, a label for each. Drawn again only when an event, the lane or the layer changed.
+    if ((selectedLayerNum < 0) || (songInterval == 0) || (activeSongBank >= kAutoBanks)) return;
+    const uint32_t key = auto_laneKey() ^ (static_cast<uint32_t>(selectedLayerNum + 1) << 24) ^ songInterval;
+    if (!force_ && (key == noteAutoKey) && (noteAutoKey != 0)) return;
+    noteAutoKey = key ? key : 1;
+    AutoLaneData lanes[kAutoLanes];
+    for (uint8_t k = 0; k < kAutoLanes; k++) lanes[k] = autoSet.lane[selectedLayerNum][activeSongBank][k];
+    static const uint16_t kColors[kAutoLanes] = {0xF800, kGsYellow, kGsGreen};  // DROP red, ECHO yellow, REVERB green
+    GsLcd g{lcd};
+    noteViewDrawAuto(g, kGsBlack, lanes, songInterval, static_cast<int8_t>(noteLane) - 1, kGsGray25, kGsCyan, kColors);
+    lcd.setFont(FONT_05x07);
+    lcd.setAlignment(LEFT);
+    lcd.setBackColor(BLACK);
+    static const char* const kLabels[kAutoLanes] = {"DROP  ", "ECHO  ", "REVERB"};
+    for (uint8_t k = 0; k < kAutoLanes; k++) {
+        lcd.setForeColor((static_cast<int8_t>(noteLane) - 1 == static_cast<int8_t>(k)) ? CYAN : GRAY_75);
+        lcd.drawText(kLabels[k], 6, 30, static_cast<uint16_t>(noteViewAutoRowY(k) + 1));
+    }
+}
+
+void Controller::lcd_drawNoteViewMarkers(bool force_) {
+    /// @brief The band of the step edit screen (NoteView.h): the edit cursor, a triangle (magenta over a note, white over an empty point), and
+    /// while the song plays the play position, a yellow line. Drawn again only when one of them moved, the line 25 times a second at most.
+    if ((selectedLayerNum < 0) || (songInterval == 0)) return;
+    if (noteCursor >= songInterval) noteCursor = 0;
+    const bool playing = playActive;
+    if (!force_ && playing && ((HAL_GetTick() - noteMarkMs) < 40)) return;
+    const bool onBeat = (noteLane == 0) ? (beatListFind(layerLibrary[selectedLayerNum].bankLibrary[activeSongBank], noteCursor) != -1)
+                                        : autoActive(autoSet.lane[selectedLayerNum][activeSongBank][noteLane - 1], noteCursor);  // over a note, or over an event of the lane
+    const int32_t cx = noteViewX(noteCursor, songInterval);
+    const int32_t px = playing ? static_cast<int32_t>(noteViewX(playInterval % songInterval, songInterval)) : -1;
+    if (!force_ && noteMarkDrawn && (cx == noteMarkCursorX) && (px == noteMarkPlayX) && (onBeat == noteMarkOnBeat)) return;
+    GsLcd g{lcd};
+    noteViewDrawBand(g, kGsBlack, cx, onBeat ? kGsMagenta : kGsWhite, px, kGsYellow);
+    noteMarkDrawn = true;
+    noteMarkCursorX = cx;
+    noteMarkPlayX = px;
+    noteMarkOnBeat = onBeat;
+    noteMarkMs = HAL_GetTick();
 }
 
 void Controller::note_clear() {
@@ -26213,7 +27026,13 @@ void Controller::lcd_drawNoteMenu() {
         lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_BEAT + f].sign, kMenuSignTextSize, kMenuSignBoxX[tab], kMenuSignBoxY[tab]);
     }
     lcd_setMenuHeaderState(CYAN);
-    lcd.drawText("          ", kMenuHeaderTextSize, kMenuHeaderX[7], kMenuHeaderY[7]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_CURSOR].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[7], kMenuHeaderY[7]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_LANE].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[2], kMenuHeaderY[2]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_LENGTH].funcHeader, kMenuHeaderTextSize, kMenuHeaderX[3], kMenuHeaderY[3]);
+    lcd_setMenuSignState(CYAN);
+    lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[7], kMenuSignBoxY[7]);
+    lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[2], kMenuSignBoxY[2]);
+    lcd.drawText(kEncoderFuncDataLibrary[ENC_NOTE_LENGTH].sign, kMenuSignTextSize, kMenuSignBoxX[3], kMenuSignBoxY[3]);
     lcd_drawNote_Data();
     lcd_drawNoteOverview();
 }
@@ -26247,49 +27066,29 @@ void Controller::lcd_drawNote_Data() {
         const uint8_t tab = kNoteTab[f];
         lcd.drawText(text[f], kMenuDataTextSize, kMenuDataX[tab], kMenuDataY[tab]);
     }
+    // The CURSOR field: where the edit cursor is, bar.beat.16th, and whether a note is there
+    char cursorText[kMenuDataTextSize + 8], cursorPos[24];
+    if (noteCursor >= songInterval) noteCursor = 0;
+    beatListPosition(noteCursor, barInterval, measureInterval, cursorPos, sizeof cursorPos);
+    snprintf(cursorText, sizeof cursorText, "%10.10s", cursorPos);
+    lcd.drawText(cursorText, kMenuDataTextSize, kMenuDataX[7], kMenuDataY[7]);
+    // The LANE field: what the editor edits; the LENGTH field: the event under the cursor on an automation lane, else the length ADD places
+    static const char* const kLaneNames[4] = {"     NOTES", "      DROP", "      ECHO", "    REVERB"};
+    lcd.drawText(kLaneNames[noteLane < 4 ? noteLane : 0], kMenuDataTextSize, kMenuDataX[2], kMenuDataY[2]);
+    char lengthText[kMenuDataTextSize + 8];
+    if (noteLane == 0) {
+        snprintf(lengthText, sizeof lengthText, "%10s", "-");
+    } else {
+        const AutoLaneData& lane = autoSet.lane[selectedLayerNum >= 0 ? selectedLayerNum : 0][activeSongBank < kAutoBanks ? activeSongBank : 0][noteLane - 1];
+        const int8_t at = autoFind(lane, noteCursor);
+        snprintf(lengthText, sizeof lengthText, "%10u", static_cast<unsigned>((at >= 0) ? auto_pointsOf(lane.ev[at].start, lane.ev[at].end) : noteAutoPoints));
+    }
+    lcd.drawText(lengthText, kMenuDataTextSize, kMenuDataX[3], kMenuDataY[3]);
 }
 
 void Controller::lcd_drawNoteOverview() {
-    /// @brief The selected note in words, in the top-right area (tabs 2-3), and the keys.
-    const uint16_t kX = 494, kY = 32, kLineStep = 11, kAreaX = 493, kAreaY = 30, kAreaW = 325, kAreaH = 60;
-    lcd.setBackColor(BLACK);
-    lcd.clearRect(kAreaX, kAreaY, kAreaW, kAreaH);
-    lcd.setFont(FONT_07x09);
-    lcd.setAlignment(LEFT);
-    char line[44];
-    int len;
-    if (!note_validSelection()) {
-        len = snprintf(line, sizeof(line), "NO BEATS IN THIS BANK");
-        lcd.setForeColor(GRAY_75);
-        if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY);
-        return;
-    }
-    const Bank& bank = layerLibrary[selectedLayerNum].bankLibrary[activeSongBank];
-    const Beat& beat = bank.beatLibrary[selectedBeatNum];
-    char position[32];
-    beatListPosition(beat.getStartInterval(), barInterval, measureInterval, position, sizeof(position));
-    uint8_t set = 0;
-    for (int8_t k = 0; k <= bank.lastActiveBeatNum; k++) {
-        if (!noteIsDefault(bank.beatLibrary[k].getVelocity(), bank.beatLibrary[k].getNote())) set++;
-    }
-    len = snprintf(line, sizeof(line), "NOTE %d AT %s", selectedBeatNum + 1, position);
-    lcd.setForeColor(CYAN);
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY);
-
-    char cond[12];
-    noteCondName(noteCondCode(beat.getNote()), cond, sizeof(cond));
-    const char* c = cond;
-    while (*c == ' ') c++;
-    len = snprintf(line, sizeof(line), "VEL %u  %u%%  %s", static_cast<unsigned>(note_effectiveVelocity(beat)), static_cast<unsigned>(noteChancePercent(beat.getNote())), c);
-    lcd.setForeColor(WHITE);
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + kLineStep);
-    len = snprintf(line, sizeof(line), "%u OF %d BEATS HAVE SETTINGS", static_cast<unsigned>(set), bank.lastActiveBeatNum + 1);
-    lcd.setForeColor(GRAY_75);
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 2 * kLineStep);
-    len = snprintf(line, sizeof(line), "ADD+TURN: ALL BEATS");
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 3 * kLineStep);
-    len = snprintf(line, sizeof(line), "CLEAR: RESET  HOLD F: FKEY BEATS");
-    if (len > 0) lcd.drawText(line, static_cast<uint16_t>(len), kX, kY + 4 * kLineStep);
+    /// @brief (The top-right area of the NOTE page held the selected note in words and the keys; since V1.22 the fields LANE and LENGTH are
+    /// there, the screen's own top right line says what the note is, and its bottom line has the keys. The function stays for its callers.)
 }
 
 // EUCLID page fields (index -> tab): STEPS, HITS | pattern | ROTATE, GRID, MODE, ACCENTS.
@@ -27953,6 +28752,7 @@ void Controller::stop() {
     resetFlag = false;
     playActive = false;
     recordActive = false;
+    auto_releaseHeld();  // (the automation's drops and throws end with the song)
     midi_clockRelease();
     io.midi.txStartPending = false;
     io.sync.txPulseCounter = 0;
@@ -28034,6 +28834,7 @@ void Controller::reset() {
         resetFlag = false;
         playActive = false;
         recordActive = false;
+        auto_releaseHeld();
         io.midi.txStartPending = false;
 
         // 6. ICON STATE UPDATE
@@ -28797,14 +29598,20 @@ StereoDsp stereoDsp __attribute__((section(".dtcm")));
 // Generator voices and the hiss bed: DTCM RAM, zeroed in main().
 GenDsp genDsp __attribute__((section(".dtcm")));
 
+void Controller::chPublishSettings(const ChSettings* src_) {
+    /// @brief Makes ten layers' channel strip settings the live ones. The audio interrupt takes a layer's settings in one copy, so
+    /// the stores are made with it held off (plain stores, nothing else inside).
+    IrqGuard guard;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) chSettings[i] = src_[i];
+}
+
 void Controller::chInitSettings() {
-    /// @brief Every layer's channel strip at its defaults, every block off (a song without a CHN block, NEW).
-    for (uint8_t i = 0; i < kLayerLibrarySize; i++) chSettings[i] = chDefaults();
-    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {  // the states start again too
-        chDsp.trig[i] = false;
-        chDsp.idle[i] = 0;
-        chReset(chDsp.state[i]);
-    }
+    /// @brief Every layer's channel strip at its defaults, every block off (a song without a CHN block, NEW). The states start again
+    /// too, but in the audio interrupt (resetAll): a state is about 400 bytes the interrupt may be in the middle of using.
+    ChSettings fresh[kLayerLibrarySize];
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) fresh[i] = chDefaults();
+    chPublishSettings(fresh);
+    chDsp.resetAll = true;
 }
 
 void Controller::processAudioChannelStrips() {
@@ -28813,6 +29620,14 @@ void Controller::processAudioChannelStrips() {
     /// nothing. A layer that is silent (its block is all zeros) keeps its chain running for 3000 blocks (2 s) so that a
     /// tail (a filter ringing, a compressor releasing) is not cut, then the chain sleeps until the next sound.
     const uint16_t kIdleBlocks = 3000;
+    if (chDsp.resetAll) {  // NEW or a song without a CHN block: every chain starts again, here, where nothing else touches its state
+        chDsp.resetAll = false;
+        for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+            chDsp.trig[i] = false;
+            chDsp.idle[i] = 0;
+            chReset(chDsp.state[i]);
+        }
+    }
     // The sidechains read the layers as they came out of the sample: copy the ones a COMP listens to first.
     uint16_t wanted = 0;
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
@@ -28904,15 +29719,27 @@ void Controller::processAudioRouting() {
     // one destination latched at the note.
     float dubGains[kDubStrips][kRouteNodeCount];
     float panGain[kDubStrips][2];
+    const bool apanRun = playActive && !metronome.precountState;  // the LFOs of the autopan move while the song plays
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-        if (panCachePos[i] != dubMix.pan[i]) {  // cosf and sinf only when the pan changed
-            panCachePos[i] = dubMix.pan[i];
-            panGains(panCachePos[i], panCacheGain[i][0], panCacheGain[i][1]);
+        float apanD, apanDep;
+        if ((apanLfo[i] != 0) && apanRun && lfo_valueOf(apanLfo[i], apanD, apanDep)) {
+            // An LFO on the pan (AutoPan.h): the position it gives in this block, at constant power (cosf and sinf for this layer only); the
+            // gains are ramped through the block with the others, so the sweep has no steps.
+            const float pos = apanPosition(static_cast<float>(dubMix.pan[i]), apanD, apanDep);
+            apanGains(pos, panGain[i][0], panGain[i][1]);
+            apanLive[i] = pos;
+            panCachePos[i] = 0xFF;  // the whole-step gains are found again when the autopan stops
+        } else {
+            if (panCachePos[i] != dubMix.pan[i]) {  // cosf and sinf only when the pan changed
+                panCachePos[i] = dubMix.pan[i];
+                panGains(panCachePos[i], panCacheGain[i][0], panCacheGain[i][1]);
+            }
+            panGain[i][0] = panCacheGain[i][0];
+            panGain[i][1] = panCacheGain[i][1];
+            apanLive[i] = static_cast<float>(dubMix.pan[i]);
         }
-        panGain[i][0] = panCacheGain[i][0];
-        panGain[i][1] = panCacheGain[i][1];
         // A throw (S and R buttons of the controller) opens the strip's echo or reverb send fully while held, smoothed.
-        const uint8_t heldThrows = dubThrow[i];
+        const uint8_t heldThrows = auto_throwsNow(i);  // held on the controller, or by the automation
         dubThrowStep(dubThrowEnv[i][0], (heldThrows & THROW_ECHO) != 0);
         dubThrowStep(dubThrowEnv[i][1], (heldThrows & THROW_VERB) != 0);
         if (dubMix.on) {
@@ -29038,6 +29865,13 @@ void Controller::processAudioEq() {
         processedR = processEqBiquadRight(eq.filterPeak[3], eq.right[5], processedR, activeP3);
         stereoDsp.nodeR[0][i] = eq.genTransition.active ? ((processedR * eq.genTransition.activeWet) + (inputR * eq.genTransition.activeDry)) : processedR;
     }
+
+    // 4. HISTORY CHECK
+    // One NaN or infinity in a band's history is fed back for good and the route stays silent: clear what is bad (once per block).
+    historySanitize(&eq.filterLowShelf.x1, 4);
+    historySanitize(&eq.filterHighShelf.x1, 4);
+    for (uint8_t k = 0; k < 4; k++) historySanitize(&eq.filterPeak[k].x1, 4);
+    for (uint8_t k = 0; k < 6; k++) historySanitize(&eq.right[k].x1, 4);
 }
 
 void Controller::processAudioFilter(uint8_t filterNum_) {
@@ -29051,6 +29885,9 @@ void Controller::processAudioFilter(uint8_t filterNum_) {
             buffer[i] = processAudioFilterHelper(filterNum_, 0, buffer[i]);
             bufferR[i] = processAudioFilterHelper(filterNum_, 1, bufferR[i]);
         }
+        // One NaN or infinity in the history is fed back for good and the route stays silent: clear what is bad (once per block).
+        historySanitize(&filter_.state[0].x1, 8);
+        historySanitize(&filter_.state[1].x1, 8);
     }
 }
 
@@ -29104,6 +29941,23 @@ void Controller::processAudioReverb() {
     // 1. REVERB ENGINE PROCESSING
     // Run pre-delay, comb/all-pass, and surround output generation.
     if ((reverb.active) || (reverb.genTransition.active)) {
+        // A change of the type (REVERB page 2): the return fades out over 10 ms, the engine of the new type starts from silence, the return
+        // fades back. Here, in the audio path, so nothing else can be reading the memory the engines share.
+        if ((reverb.engineType != reverb.type) && !(reverb.typeFade > 0.0f)) reverb.startEngine();
+        float fade = reverb.typeFade;
+        const float fadeTarget = (reverb.engineType != reverb.type) ? 0.0f : 1.0f;
+        const float kFadeStep = 1.0f / 441.0f;
+        auto nextFade = [&fade, fadeTarget, kFadeStep]() -> float {
+            if (fade < fadeTarget) {
+                fade += kFadeStep;
+                if (fade > fadeTarget) fade = fadeTarget;
+            } else if (fade > fadeTarget) {
+                fade -= kFadeStep;
+                if (fade < fadeTarget) fade = fadeTarget;
+            }
+            return fade;
+        };
+
         // Cache parameters locally for faster access during the sample loop
         float cFB = reverb.combFeedback;
         float cD1 = reverb.combDecay1;
@@ -29116,6 +29970,50 @@ void Controller::processAudioReverb() {
         // The reverb runs once on the mid signal (L+R)/2; the difference between the channels (the pan
         // of the dry signal) goes around it with the reverb's dry level (centred: no difference).
         const float revDry = (reverb.genTransition.active ? ((reverb.dryFloat * reverb.genTransition.activeWet) + reverb.genTransition.activeDry) : reverb.dryFloat) * fxDryScale;
+        if (reverb.engineType != REVERB_ROOM) {
+            // SPRING or SPACE (ReverbTypes.h): the engine gives a stereo pair of its own; SURROUND is its width (the side signal's share).
+            float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE], dryIn[I2S_BLOCK_SIZE];
+            const bool spring = (reverb.engineType == REVERB_SPRING);
+            const float outScale = reverbOutScale(reverb.engineType);
+            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+                const float inputSample = 0.5f * (audioReverb_L[i] + audioReverb_R[i]) + REVERB_ANTI_DENORMAL;
+                dryIn[i] = inputSample;
+                reverb.preDelayBuffer[reverb.preDelay_recordInterval] = inputSample;
+                const float reverbInput = finiteOrZero(reverb.preDelayBuffer[reverb.preDelay_playInterval]);
+                if (++reverb.preDelay_playInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_playInterval = 0;
+                if (++reverb.preDelay_recordInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_recordInterval = 0;
+                float l, r;
+                if (spring) {
+                    reverb.spring.process(reverbInput, l, r);
+                } else {
+                    reverb.space.process(reverbInput, l, r);
+                }
+                wetL[i] = l * outScale;
+                wetR[i] = r * outScale;
+            }
+            if (!spring) reverb.space.renorm();
+            const float width = reverbWidth(reverb.surround);
+            const float wetGain = reverb.wetFloat * dubReverbGain(dubMix.on);
+            const float dryGain = reverb.dryFloat * fxDryScale;
+            const bool gt = reverb.genTransition.active;
+            const float aW = reverb.genTransition.activeWet, aD = reverb.genTransition.activeDry;
+            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+                const float side = 0.5f * (audioReverb_L[i] - audioReverb_R[i]) * revDry;
+                const float mid = 0.5f * (wetL[i] + wetR[i]);
+                const float sd = 0.5f * (wetL[i] - wetR[i]) * width;
+                const float wg = wetGain * nextFade();
+                float outL = (mid + sd) * wg + dryIn[i] * dryGain;
+                float outR = (mid - sd) * wg + dryIn[i] * dryGain;
+                if (gt) {  // the fade of ACTIVE or PREDELAY: the same crossfade as the ROOM's (the dry of a transition is off in DUB too)
+                    outL = (outL * aW) + (dryIn[i] * aD * fxDryScale);
+                    outR = (outR * aW) + (dryIn[i] * aD * fxDryScale);
+                }
+                audioReverb_L[i] = outL + side;
+                audioReverb_R[i] = outR - side;
+            }
+            reverb.typeFade = fade;
+            return;
+        }
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
             const float inL = audioReverb_L[i], inR = audioReverb_R[i];
             float inputSample = 0.5f * (inL + inR);
@@ -29158,7 +30056,7 @@ void Controller::processAudioReverb() {
             float outL, outR;
 
             // Apply manual wet/dry mix
-            float mixedSignal = (processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on)) + (inputSample * reverb.dryFloat * fxDryScale);
+            float mixedSignal = (processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on) * nextFade()) + (inputSample * reverb.dryFloat * fxDryScale);
 
             // Handle Parameter Transitions
             if (reverb.genTransition.active) {
@@ -29187,6 +30085,7 @@ void Controller::processAudioReverb() {
             audioReverb_L[i] = outL + side;
             audioReverb_R[i] = outR - side;
         }
+        reverb.typeFade = fade;
     } else {
         // Bypass mode: the reverb is off and leaves the pair it got unchanged (the router fills both
         // channels; copying the left into the right would undo every pan).
@@ -29228,14 +30127,44 @@ void Controller::processAudioSend(uint32_t* outputBuffer) {
         hissRender(genDsp.hiss, genMix.hissType, genMix.hissLevel, genMix.hissTone, genMix.hissDuck, key, genDsp.hissL, genDsp.hissR, I2S_BLOCK_SIZE);
     }
 
+    // The master balance: the mixer's own left and right gains, or, with an LFO on it (AutoPan.h, set on the MIXER page), the position the
+    // LFO gives, slewed (a jump takes 15 ms) and ramped through the block from where the last one ended. The block after the autopan stops
+    // ramps back to the set balance.
+    float balL = mixer.volumeLeftFloat, balR = mixer.volumeRightFloat, balStepL = 0.0f, balStepR = 0.0f;
+    {
+        float d, dep;
+        const bool apanOn = (apanLfo[kApanMaster] != 0) && playActive && !metronome.precountState && lfo_valueOf(apanLfo[kApanMaster], d, dep);
+        float tL = mixer.volumeLeftFloat, tR = mixer.volumeRightFloat;
+        if (apanOn) {
+            apanMasterPos = apanSlew(apanMasterPos, apanPosition(static_cast<float>(mixer.pan), d, dep), kApanMasterSlew);
+            float li, ri;
+            apanBalanceIndex(apanMasterPos, li, ri);
+            tL = numberPowAt(li);
+            tR = numberPowAt(ri);
+        } else {
+            apanMasterPos = static_cast<float>(mixer.pan);
+        }
+        if (apanOn || apanMasterHold) {
+            balL = apanMasterL;
+            balR = apanMasterR;
+            balStepL = (tL - balL) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+            balStepR = (tR - balR) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+        }
+        apanMasterHold = apanOn;
+        apanMasterL = tL;
+        apanMasterR = tR;
+    }
+
     for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
         // One NaN or infinity here would sit in the master low-pass for good and silence the output.
         float outL = finiteOrZero(audioSend_L[i] + previewBlock[i] + (hissOn ? genDsp.hissL[i] : 0.0f));
         float outR = finiteOrZero(audioSend_R[i] + previewBlock[i] + (hissOn ? genDsp.hissR[i] : 0.0f));
 
-        // Apply master volume gains
-        outL *= mixer.volumeLeftFloat;
-        outR *= mixer.volumeRightFloat;
+        // Apply master volume gains (the balance)
+        balL += balStepL;
+        balR += balStepR;
+        outL *= balL;
+        outR *= balR;
 
         // Apply low-pass filters if active
         if (lpf[0].active) outL = processAudioLpfHelper(0, outL);
@@ -29443,9 +30372,8 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                     // --- Fractional Delay Calculation ---
                     float readPos = (float)cD.playInterval + cD.shiftInterval;
 
-                    // Circular Wrap
-                    while (readPos < 0.0f) readPos += bufSizeFloat;
-                    while (readPos >= bufSizeFloat) readPos -= bufSizeFloat;
+                    // Circular Wrap (constant time: a loop here never ended for an infinity)
+                    readPos = wrapRange(readPos, bufSizeFloat);
 
                     // Linear Interpolation
                     int32_t indexA = (int32_t)readPos;
@@ -29516,9 +30444,8 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                 // Compute the modulated read head position based on triangle LFO.
                 float readPos = (float)pIdx - shiftInt;  // Subtracting moves the read head "further" back
 
-                // Circular Wrap for the fractional read position
-                while (readPos < 0.0f) readPos += bufSizeF;
-                while (readPos >= bufSizeF) readPos -= bufSizeF;
+                // Circular Wrap for the fractional read position (constant time: a loop here never ended for an infinity)
+                readPos = wrapRange(readPos, bufSizeF);
 
                 // Calculate Interpolation Indices
                 int32_t indexA = (int32_t)readPos;
@@ -30157,6 +31084,19 @@ void Controller::interruptPlay() {
             for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
                 Layer& layer = layerLibrary[i];
                 Bank& bank = layer.bankLibrary[activeSongBank];
+                // The automation (Automation.h): at this point of the song, is the layer dropped, is a throw open?
+                {
+                    uint8_t throws = 0;
+                    bool dropped = false;
+                    if (!autoBusy && (activeSongBank < kAutoBanks)) {
+                        const AutoLaneData* lanes = autoSet.lane[i][activeSongBank];
+                        dropped = autoActive(lanes[AUTO_DROP], playInterval);
+                        if (autoActive(lanes[AUTO_ECHO], playInterval)) throws = static_cast<uint8_t>(throws | THROW_ECHO);
+                        if (autoActive(lanes[AUTO_VERB], playInterval)) throws = static_cast<uint8_t>(throws | THROW_VERB);
+                    }
+                    autoDrop[i] = dropped;
+                    autoThrow[i] = throws;
+                }
                 int8_t playBeatNum = bank.playBeatNum;
                 int8_t playBeatMicroNum = bank.playBeatMicroNum;
                 float fillVolMultiplier = 0.0f;
@@ -30171,7 +31111,7 @@ void Controller::interruptPlay() {
                         if (noteDueInterval(beat.getStartInterval(), beat.getNote(), songInterval) == playInterval) {
                             // Condition and chance first (they also feed PRE), then the level:
                             // FLAT 100 / GHOST 50 unless the beat has its own velocity; MUTED stays silent.
-                            if (note_plays(i, beat.getNote()) && layerAudible(i) && layer_canPlay(i) && (beat.getFillPattern() != 2)) {
+                            if (note_plays(i, beat.getNote()) && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && (beat.getFillPattern() != 2)) {
                                 const uint8_t level = noteLevel(beat.getVelocity(), (beat.getFillPattern() == 0) ? 100 : 50);
                                 fillVolMultiplier = kNumberDataLibrary[level].powMultiplier;
                             }
@@ -30192,7 +31132,7 @@ void Controller::interruptPlay() {
                             // The whole fill plays or not (condition and chance at its first hit);
                             // its own velocity scales every hit.
                             if (playBeatMicroNum == 0) noteFillSkip[i] = !note_plays(i, beat.getNote());
-                            if (!noteFillSkip[i] && layerAudible(i) && layer_canPlay(i) && ((playBeatMicroNum == 0) || ((playBeatMicroNum != 0) && (layer.fill)))) {
+                            if (!noteFillSkip[i] && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && ((playBeatMicroNum == 0) || ((playBeatMicroNum != 0) && (layer.fill)))) {
                                 fillVolMultiplier = kNumberDataLibrary[beatMicro.getLevel()].powMultiplier;
                                 if (beat.getVelocity() != 0) fillVolMultiplier *= kNumberDataLibrary[noteLevel(beat.getVelocity(), 100)].powMultiplier;
                                 if (fillVolMultiplier > 0.0f) layer_playBeat(layer.number, fillVolMultiplier);

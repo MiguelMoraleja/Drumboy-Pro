@@ -243,6 +243,34 @@ static void testParserFeed() {
     CHECK(!table.poll(36, v), "notes are not controllers");
 }
 
+static void testJog() {
+    // speed: a slow click is one step, a fast one is worth more
+    CHECK(ccJogMultiplier(1000) == 1 && ccJogMultiplier(60) == 1 && ccJogMultiplier(59) == 2 && ccJogMultiplier(30) == 2, "slow: 1, 2 below 60 ms");
+    CHECK(ccJogMultiplier(29) == 4 && ccJogMultiplier(15) == 4 && ccJogMultiplier(14) == 8 && ccJogMultiplier(0) == 8, "fast: 4 below 30 ms, 8 below 15 ms");
+    // the first click of a turn (a long pause before it) is one step either way
+    CHECK(ccJogTarget(99, 1, 100000, 0, 199) == 100 && ccJogTarget(99, -1, 100000, 0, 199) == 98, "one step per slow click");
+    CHECK(ccJogTarget(99, 1, 250, 0, 199) == 100 && ccJogTarget(99, 3, 300, 0, 199) == 102, "a gap of 250 ms or more is a new turn: one step per click, also for clicks that came together");
+    // a fast turn: the gap shared among the clicks of the pass
+    CHECK(ccJogTarget(99, 1, 20, 0, 199) == 103, "one click after 20 ms: 4 steps");
+    CHECK(ccJogTarget(99, 1, 8, 0, 199) == 107, "one click after 8 ms: 8 steps");
+    CHECK(ccJogTarget(99, -1, 8, 0, 199) == 91, "and down");
+    CHECK(ccJogTarget(99, 4, 40, 0, 199) == 99 + 4 * 8, "four clicks in one pass after 40 ms: 10 ms each, 8 steps each");
+    CHECK(ccJogTarget(99, 2, 40, 0, 199) == 99 + 2 * 4, "20 ms each is 4 steps a click");
+    // the ends hold, and no click is no change
+    CHECK(ccJogTarget(198, 1, 8, 0, 199) == 199 && ccJogTarget(199, 3, 8, 0, 199) == 199, "the top holds at 199");
+    CHECK(ccJogTarget(3, -1, 8, 0, 199) == 0 && ccJogTarget(0, -5, 8, 0, 199) == 0, "the bottom holds at 0");
+    CHECK(ccJogTarget(50, 0, 8, 0, 199) == 50, "no clicks, no change");
+    CHECK(ccJogTarget(50, 32000, 1, 0, 199) == 199 && ccJogTarget(50, -32000, 1, 0, 199) == 0, "the largest counts do not overflow");
+    // a sweep at the fastest speed takes 25 clicks from the bottom to the top
+    int pos = 0, clicks = 0;
+    while (pos < 199) {
+        pos = ccJogTarget(pos, 1, 5, 0, 199);
+        clicks++;
+    }
+    CHECK(clicks == 25, "bottom to top in %d fast clicks", clicks);
+    CHECK(kCcJog == 86 && ccDecode(86).kind == CC_JOG, "the wheel is still CC 86");
+}
+
 int main() {
     testMap();
     testScaling();
@@ -252,6 +280,7 @@ int main() {
     testFeedbackPad();
     testWindow();
     testParserFeed();
+    testJog();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

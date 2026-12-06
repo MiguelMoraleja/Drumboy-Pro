@@ -27,7 +27,7 @@ struct LvInfo {
 
 // One row of the left list: the number, the small wave, and how many things the LFO moves.
 template <class G>
-inline void lvDrawRow(G& g, uint8_t lfo_, bool selected_, bool active_, uint16_t uses_, const float* table_, uint16_t tableSize_, bool invert_, uint8_t depth_) {
+inline void lvDrawRow(G& g, uint8_t lfo_, bool selected_, bool active_, uint16_t uses_, const float* table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint8_t pulseWidth_ = 0) {
     const uint16_t y = lvRowY(lfo_);
     const uint16_t c = active_ ? (selected_ ? kGsCyan : kGsGray75) : kGsGray25;
     g.setBackColor(kGsBlack);
@@ -44,7 +44,7 @@ inline void lvDrawRow(G& g, uint8_t lfo_, bool selected_, bool active_, uint16_t
     g.setForeColor(c);
     const int16_t amp = 8;
     for (uint16_t x = 0; x < kLvWaveW; x++) {
-        const int16_t h = active_ ? lvWaveHeight(lvTableAt(table_, tableSize_, static_cast<float>(x) / static_cast<float>(kLvWaveW)), invert_, depth_ / 100.0f, amp) : 0;
+        const int16_t h = active_ ? lvWaveHeight(lvTableAt(table_, tableSize_, static_cast<float>(x) / static_cast<float>(kLvWaveW), pulseWidth_), invert_, depth_ / 100.0f, amp) : 0;
         g.drawPixel(static_cast<uint16_t>(kLvWaveX + x), static_cast<uint16_t>(y + 14 - h));
     }
     char text[8];
@@ -74,7 +74,7 @@ inline void lvDrawTitle(G& g, const LvInfo& in_) {
 
 // Columns x0_..x1_ (inclusive, 0..kLvPlotW-1) of the plot: the background, the grid, the middle line and the wave.
 template <class G>
-inline void lvDrawPlotColumns(G& g, const float* table_, uint16_t tableSize_, bool active_, bool invert_, uint8_t depth_, uint16_t x0_, uint16_t x1_) {
+inline void lvDrawPlotColumns(G& g, const float* table_, uint16_t tableSize_, bool active_, bool invert_, uint8_t depth_, uint16_t x0_, uint16_t x1_, uint8_t pulseWidth_ = 0) {
     const uint16_t mid = static_cast<uint16_t>(kLvPlotY + kLvPlotH / 2);
     const int16_t amp = static_cast<int16_t>(kLvPlotH / 2 - 6);
     if (x1_ >= kLvPlotW) x1_ = static_cast<uint16_t>(kLvPlotW - 1);
@@ -89,7 +89,7 @@ inline void lvDrawPlotColumns(G& g, const float* table_, uint16_t tableSize_, bo
         g.setForeColor(kGsGray50);
         if ((x % 4) < 2) g.drawPixel(sx, mid);
         const float frac = static_cast<float>((static_cast<uint32_t>(x) * kLvPlotCycles) % kLvPlotW) / static_cast<float>(kLvPlotW);
-        const int16_t h = active_ ? lvWaveHeight(lvTableAt(table_, tableSize_, frac), invert_, depth_ / 100.0f, amp) : 0;
+        const int16_t h = active_ ? lvWaveHeight(lvTableAt(table_, tableSize_, frac, pulseWidth_), invert_, depth_ / 100.0f, amp) : 0;
         g.setForeColor(active_ ? kGsCyan : kGsGray25);
         g.fillRect(sx, static_cast<uint16_t>(mid - h), 1, 2);
     }
@@ -111,11 +111,11 @@ inline void lvDrawPlotFrame(G& g) {
 
 // The phase dot with its cursor line at a plot column, over the wave (the columns around it are redrawn first).
 template <class G>
-inline void lvDrawDot(G& g, const float* table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint16_t column_) {
+inline void lvDrawDot(G& g, const float* table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint16_t column_, uint8_t pulseWidth_ = 0) {
     const uint16_t mid = static_cast<uint16_t>(kLvPlotY + kLvPlotH / 2);
     const int16_t amp = static_cast<int16_t>(kLvPlotH / 2 - 6);
     const float frac = static_cast<float>((static_cast<uint32_t>(column_) * kLvPlotCycles) % kLvPlotW) / static_cast<float>(kLvPlotW);
-    const int16_t h = lvWaveHeight(lvTableAt(table_, tableSize_, frac), invert_, depth_ / 100.0f, amp);
+    const int16_t h = lvWaveHeight(lvTableAt(table_, tableSize_, frac, pulseWidth_), invert_, depth_ / 100.0f, amp);
     const uint16_t sx = static_cast<uint16_t>(kLvPlotX + column_);
     g.setForeColor(kGsGray50);
     g.fillRect(sx, kLvPlotY, 1, kLvPlotH);

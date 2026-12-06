@@ -721,18 +721,21 @@ struct Bank {
     void resetBeat(uint8_t beatNum_) {
         Beat& beat = beatLibrary[beatNum_];
         uint8_t oldTarget = beat.getFillTarget();
-        beat.resetNote();
 
-        beat.setActive(false);
-        beat.setStartInterval(0);
-        beat.setEndInterval(0);
-        beat.setFillType(0);
-
+        // The fill slot is freed first, while the beat is still active: the owner of a slot is looked up among the active beats, so
+        // after setActive(false) it was never found and the slot of a removed beat stayed in use for good (until its bank was
+        // cleared), and a layer that had lost enough of them could not make a new fill.
         if (oldTarget != NULL_FILL_TARGET) {
             if (ownerOfFillTarget(oldTarget) == beatNum_) {
                 beatFillLibrary[oldTarget].reset();
             }
         }
+
+        beat.resetNote();
+        beat.setActive(false);
+        beat.setStartInterval(0);
+        beat.setEndInterval(0);
+        beat.setFillType(0);
 
         beat.setFillTarget(NULL_FILL_TARGET);
         beat.setFillTime(0);

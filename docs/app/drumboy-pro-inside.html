@@ -296,7 +296,7 @@ table.rel td.new { min-width: 280px; }
 
 <div class="wrap">
   <header class="top">
-    <h1><small>Drumboy Pro · firmware V1.22 (testing)</small>How it sounds inside</h1>
+    <h1><small>Drumboy Pro · firmware V1.22</small>How it sounds inside</h1>
     <nav class="tabs" role="tablist" aria-label="Views">
       <a href="#signal" id="tab-signal" role="tab" aria-selected="true" aria-controls="view-signal">Signal path</a>
       <a href="#fills" id="tab-fills" role="tab" aria-selected="false" aria-controls="view-fills">Fills &amp; volume</a>
@@ -2645,7 +2645,7 @@ function sgSetup() {
 
 /* ---------- Releases (kept in step with the firmware, newest first) ---------- */
 const RELEASES = [
-  { v: "V1.22", date: "2026-11-24", status: "Testing, not published", pub: false,
+  { v: "V1.22", date: "2026-12-06", status: "GitHub release v1.22 · partly tested", pub: true,
     nw: ["A review of the whole code (backlog 72) and the fixes it led to, none of which should change how anything sounds. The LFO PHASE field could leave an LFO's counter a hair below zero and read far outside its wave table; it is wrapped properly now and every table read is held inside the table. The phaser, the chorus and the flanger wrapped their positions with loops that never ended for an infinity, which would freeze the audio and make the watchdog restart the unit; they wrap in constant time now (the result is the same for every ordinary value). The two filters and the EQ clear their memory when one value in it is not a number, instead of staying silent until the filter was switched off and on. Loading a song or NEW while playing starts the channel strips cleanly. The ENV block with ATTACK 0 no longer mutes the first sample of a note. The tools check_drumkit.py and package_firmware.py report a broken file instead of crashing.",
          "Drumkits keep the channel strips (backlog 71): saving a kit writes each layer's strip (a CHN block after the end marker, so older firmware still reads the kit) and loading one brings them back; a kit made by older firmware leaves the strips as they are. The kit file layout is in docs/drumkit-specs.md.",
          "EUCLID settings per song part (backlog 73): STEPS, HITS, ROTATE, GRID, MODE and ACCENTS are kept for each layer in each of the five song parts, and saved with the song (an EUB block after the CHN block). Switch parts, by hand or by the chain, while the EUCLID page is open and the fields change to what that part's pattern was made with; before, one set per layer was used for every part. Copying and pasting a whole part carries the settings too. A song made before this version shows its layer's settings in every part, as it did.",

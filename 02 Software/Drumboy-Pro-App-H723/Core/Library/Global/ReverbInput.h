@@ -22,6 +22,7 @@
 
 #include "DspMath.h"
 #include "FilterGlide.h"
+#include "GlidePass.h"
 
 const uint8_t kReverbLowCutMax = 99;              // the setting: 0 OFF, 1 to 99 the cutoff table's 20 Hz to 1 kHz
 const float kReverbLowCutQ = 0.70710678f;
@@ -31,67 +32,15 @@ const float kReverbTapFadeMs = 20.0f;
 const float kReverbRoomGlideMs = 30.0f;
 
 // ---- LOW CUT ---------------------------------------------------------------------------------------------------------------
-struct ReverbLowCut {
-    float cGlide, fadeStep, rate;  // constants (reverbLowCutInit)
-    float logHz;                   // the cutoff, log2 Hz
-    float mix;                     // the high-passed signal's share at the end of the last block: 0 (OFF) to 1
-    GlideSvf c;                    // the coefficients at the end of the last block
-    GlideSvfState s;
-};
-
-inline void reverbLowCutDesign(GlideSvf& c_, float logHz_, float rate_) {
-    float hz = exp2f(logHz_);
-    if (hz > 0.45f * rate_) hz = 0.45f * rate_;
-    glideSvfDesign(c_, tanf(3.14159265f * hz / rate_), kReverbLowCutQ);
-}
+// The glided 12 dB high-pass of GlidePass.h on one channel.
+typedef GlidePass ReverbLowCut;
 
 inline void reverbLowCutInit(ReverbLowCut& l_, float rate_, uint16_t block_) {
-    l_ = ReverbLowCut();
-    l_.rate = rate_;
-    l_.cGlide = glideBlockCoef(kReverbLowCutGlideMs, rate_, block_);
-    l_.fadeStep = static_cast<float>(block_) / (kReverbLowCutFadeMs * 0.001f * rate_);
-    l_.logHz = log2f(20.0f);
-    reverbLowCutDesign(l_.c, l_.logHz, rate_);
+    glidePassInit(l_, rate_, block_, 2, kReverbLowCutQ, kReverbLowCutGlideMs, kReverbLowCutFadeMs, 20.0f);
 }
 
 // One block in place (n_ the same every call): hz_ the cutoff, 0 for OFF. OFF and faded out: the samples pass untouched.
-inline void reverbLowCutRun(ReverbLowCut& l_, float hz_, float* x_, uint16_t n_) {
-    const bool on = (hz_ > 0.0f);
-    const float mix0 = l_.mix;
-    if (on && !(mix0 > 0.0f)) {  // from OFF: the cutoff starts where it is set, the states from rest
-        l_.logHz = log2f(hz_);
-        reverbLowCutDesign(l_.c, l_.logHz, l_.rate);
-        l_.s = GlideSvfState();
-    }
-    const float mix1 = on ? fminf(mix0 + l_.fadeStep, 1.0f) : fmaxf(mix0 - l_.fadeStep, 0.0f);
-    l_.mix = mix1;
-    if (!(mix0 > 0.0f) && !(mix1 > 0.0f)) return;
-    const GlideSvf c0 = l_.c;
-    if (on) {
-        const float target = log2f(hz_);
-        if (l_.logHz != target) {
-            const float d = target - l_.logHz;
-            l_.logHz = (fabsf(d) < 1.0e-4f) ? target : (l_.logHz + l_.cGlide * d);
-            reverbLowCutDesign(l_.c, l_.logHz, l_.rate);
-        }
-    }
-    const float invN = 1.0f / static_cast<float>(n_);
-    const float da1 = (l_.c.a1 - c0.a1) * invN, da2 = (l_.c.a2 - c0.a2) * invN, da3 = (l_.c.a3 - c0.a3) * invN;
-    const float dMix = (mix1 - mix0) * invN;
-    GlideSvf c = c0;
-    float m = mix0;
-    for (uint16_t i = 0; i < n_; i++) {
-        c.a1 += da1;
-        c.a2 += da2;
-        c.a3 += da3;
-        m += dMix;
-        const float g = m * m * (3.0f - 2.0f * m);  // the fade on an S-curve: no corner where it starts or ends
-        const float x = x_[i];
-        x_[i] = x + g * (glideSvfRun(c, l_.s, x, 2) - x);
-    }
-    l_.s.ic1 = finiteOrZero(l_.s.ic1);
-    l_.s.ic2 = finiteOrZero(l_.s.ic2);
-}
+inline void reverbLowCutRun(ReverbLowCut& l_, float hz_, float* x_, uint16_t n_) { glidePassRun(l_, hz_, x_, nullptr, n_); }
 
 // ---- PREDELAY and SURROUND: a delay line whose read position crossfades --------------------------------------------------
 struct ReverbTap {

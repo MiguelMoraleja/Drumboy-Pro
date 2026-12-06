@@ -39,6 +39,7 @@
 #include "Automation.h"
 #include "ReverbTypes.h"
 #include "ReverbInput.h"
+#include "OutputTone.h"
 #include "NoteView.h"
 #include "Pan.h"
 #include "UndoLog.h"
@@ -896,6 +897,7 @@ const uint16_t kMenuIconRightY                      = 52;
 
 const uint8_t kMinMenu4Tab                          = 0;
 const uint8_t kMaxMenu4Tab                          = 3;
+const uint8_t kIoLastTab                            = 5;    // the I/O page: SYNC-IN, SYNC-OUT, MIDI-IN, MIDI-OUT, OUT TONE, IN TONE
 
 const uint8_t kMinMenu8Tab                          = 0;
 const uint8_t kMaxMenu8Tab                          = 7;
@@ -1385,6 +1387,8 @@ typedef enum {
     ENC_REVERB_X3                                   = 0xAF,
     ENC_REVERB_X4                                   = 0xB0,
     ENC_REVERB_LOWCUT                               = 0xB1,  // REVERB page 2: LOW CUT, the high-pass on the reverb's input (ReverbInput.h, V1.23)
+    ENC_IO_OUTTONE                                  = 0xB2,  // I/O page: OUT TONE, the master low-pass (OutputTone.h, V1.23) ...
+    ENC_IO_INTONE                                   = 0xB3,  // ... and IN TONE, the line-in's low-pass
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1405,7 +1409,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // METRO_MENU = 0x06
     {ENC_METRO_ACTIVE, ENC_METRO_PRECOUNT, ENC_METRO_SAMPLE, ENC_METRO_VOLUME, ENC_METRO_PREVIEW, ENC_METRO_PREVIEW_LEVEL, ENC_METRO_AUTOSAVE, ENC_FNC_NONE},
     // IO_MENU = 0x07
-    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_IO_OUTTONE, ENC_IO_INTONE, ENC_FNC_NONE, ENC_FNC_NONE},
     // FILTER_0_MENU = 0x08
     {ENC_FILTER_0_ACTIVE, ENC_FILTER_0_TYPE, ENC_FILTER_0_SLOPE, ENC_FILTER_0_FREQ, ENC_FILTER_0_RESON, ENC_FILTER_0_DRIVE, ENC_FILTER_0_DRY, ENC_FILTER_0_WET},
     // FILTER_1_MENU = 0x09
@@ -1682,7 +1686,9 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_REVERB_X2,           ENC_RES_F, "EXTRA 2   ", "REVERB", "  %", false},
     {ENC_REVERB_X3,           ENC_RES_F, "EXTRA 3   ", "REVERB", "  %", false},
     {ENC_REVERB_X4,           ENC_RES_F, "EXTRA 4   ", "REVERB", "  %", false},
-    {ENC_REVERB_LOWCUT,       ENC_RES_F, "LOW CUT   ", "REVERB", " HZ", false}
+    {ENC_REVERB_LOWCUT,       ENC_RES_F, "LOW CUT   ", "REVERB", " HZ", false},
+    {ENC_IO_OUTTONE,          ENC_RES_S, "OUT TONE  ", "I/O   ", "KHZ", false},
+    {ENC_IO_INTONE,           ENC_RES_S, "IN TONE   ", "I/O   ", "KHZ", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -2094,7 +2100,8 @@ const char kSystemPresetFilename[]                  = "System/Preset/System.rwp"
 
 // 21 bytes up to V1.10; 21-22 (sample preview on/off and level) added in V1.11. Older 21-byte
 // files still load: the missing bytes keep their defaults.
-const uint8_t kSystemPresetDataSize                 = 24;   // V1.13: + byte 23 autosave interval
+const uint8_t kSystemPresetDataSize                 = 26;   // V1.23: + byte 24 OUT TONE, byte 25 IN TONE (OutputTone.h)
+const uint8_t kSystemPresetDataSizeV113             = 24;   // V1.13-V1.22: + byte 23 autosave interval
 const uint8_t kSystemPresetDataSizeV111             = 23;   // V1.11-V1.12: + bytes 21-22 sample preview
 const uint8_t kSystemPresetDataSizeV110             = 21;
 
@@ -2708,61 +2715,6 @@ static inline void clearMidiArmedState(bool& playArmed_, bool& recordArmed_, Ico
     recordIcon_.mode = false;
     textClearFlag_ = true;
 }
-
-////////////////////////////////////////////////////////////////////////////////
-/* Lpf Constants -------------------------------------------------------------*/
-////////////////////////////////////////////////////////////////////////////////
-
-const uint8_t kLpfLibrarySize                       = 2;
-
-struct Lpf {
-    bool active;
-    uint16_t freq;
-
-    float dry;
-    float wet;
-
-    float a0;
-    float a1;
-    float a2;
-    float b1;
-    float b2;
-
-    float dataIn[3]                                 = {0.0f, 0.0f, 0.0f};
-    float dataOut[3]                                = {0.0f, 0.0f, 0.0f};
-
-    void initialize(bool active_, uint16_t freq_, float dry_, float wet_) {
-        active = active_;
-        freq = freq_;
-        dry = dry_;
-        wet = wet_;
-
-        memset(dataIn, 0, sizeof(dataIn));
-        memset(dataOut, 0, sizeof(dataOut));
-
-        calculateFilterCoef();
-    }
-
-    void calculateFilterCoef() {
-        float Q = 0.707f;
-        float normFreq = (float)freq * kInvSampleRate;
-        float sinOmega = sinFast(normFreq);
-        float cosOmega = cosFast(normFreq);
-        float alpha = sinOmega / (2.0f * Q);
-        float norm = 1.0f / (1.0f + alpha);
-
-        const float n0 = ((1.0f - cosOmega) * 0.5f) * norm;
-        const float n1 = (1.0f - cosOmega) * norm;
-        const float nb1 = (-2.0f * cosOmega) * norm;
-        const float nb2 = (1.0f - alpha) * norm;
-        IrqGuard guard;  // the audio interrupt reads the five together
-        a0 = n0;
-        a1 = n1;
-        a2 = n0;
-        b1 = nb1;
-        b2 = nb2;
-    }
-};
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Filter Constants ----------------------------------------------------------*/

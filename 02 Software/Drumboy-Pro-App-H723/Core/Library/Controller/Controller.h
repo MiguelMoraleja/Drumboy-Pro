@@ -71,7 +71,10 @@ class Controller {
     Mixer mixer;                                                        // Master mixer for volume and routing
     Rhythm rhythm;                                                      // Rhythm configuration (BPM, Time Signature)
     Metronome metronome;                                                // Metronome timing and sound generator
-    Lpf lpf[kLpfLibrarySize];                                           // Master Low-Pass Filters for anti-aliasing/tone
+    GlidePass outTone;                                                  // OUT TONE: the master low-pass (OutputTone.h, V1.23; 8.5 kHz fixed before)
+    OnePoleTone inTone;                                                 // IN TONE: the line-in's low-pass (8 kHz fixed before)
+    uint8_t outToneSetting = kOutToneDefault;                           // the I/O page's values (System.rwp bytes 24 and 25)
+    uint8_t inToneSetting = kInToneDefault;
     MasterOut masterOut;                                                // LIMITER and MUTE, the last stage (MasterOut.h, V1.23)
     Eq eq;                                                              // Global Equalizer
     Filter filter[kFilterLibrarySize];                                  // Multimode filters for instrument layers
@@ -1020,6 +1023,7 @@ class Controller {
     void lcd_drawIo_SyncOutPpqnData();
     void lcd_drawIo_MidiInData();
     void lcd_drawIo_MidiOutData();
+    void lcd_drawIo_ToneData(uint8_t field_);
     // Eq menu functions
     void lcd_drawEqMenu();
     void lcd_drawEq_ActiveData();
@@ -1257,6 +1261,8 @@ class Controller {
     void io_setMidiOut(uint8_t mode_);
     void io_setMidiInChannel(uint8_t channel_);
     void io_setMidiOutChannel(uint8_t channel_);
+    void io_setOutTone(uint8_t value_);
+    void io_setInTone(uint8_t value_);
 
     /* Eq Functions ---------------------------------------------- */
 
@@ -1541,7 +1547,6 @@ class Controller {
 
     float effectDryGain(uint8_t effectNum_) const;
     float processAudioEffectHelper(uint8_t effectNum_, float audio_);
-    float processAudioLpfHelper(uint8_t lpfNum_, float audio_);
 
     /* Interrupt Functions --------------------------------------- */
 

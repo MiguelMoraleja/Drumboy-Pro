@@ -284,8 +284,8 @@ void Controller::initialize() {
     // Reset specific filter parameters and set master Low-Pass Filters (LPF)
     filter_reset(0);
     filter_reset(1);
-    lpf[0].initialize(true, 8500, 0.00, 1.00);  // Primary anti-aliasing/tone LPF
-    lpf[1].initialize(true, 8500, 0.00, 1.00);
+    outToneInit(outTone, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);    // OUT TONE, the master low-pass (OutputTone.h): 8.5 kHz until set
+    onePoleToneInit(inTone, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);  // IN TONE, the line-in's low-pass: 8 kHz until set
     masterOutInit(masterOut, AUDIO_SAMPLE_RATE);  // LIMITER and MUTE (MasterOut.h)
 
     // Set initial Delay settings (Dry/Wet) for clean signal startup
@@ -1008,7 +1008,12 @@ void Controller::loadSystemPreset() {
                             preview_setLevel((uint8_t)dataSystemPreset[22]);
                         }
                         // Autosave interval: V1.13 or later (24 bytes); older files keep the default.
-                        if (sd.byteswritten >= kSystemPresetDataSize) autosave_setInterval((uint8_t)dataSystemPreset[23]);
+                        if (sd.byteswritten >= kSystemPresetDataSizeV113) autosave_setInterval((uint8_t)dataSystemPreset[23]);
+                        // OUT TONE and IN TONE: V1.23 or later (26 bytes); older files keep the filters as they always were.
+                        if (sd.byteswritten >= kSystemPresetDataSize) {
+                            io_setOutTone(toneSetting((uint8_t)dataSystemPreset[24]));
+                            io_setInTone(toneSetting((uint8_t)dataSystemPreset[25]));
+                        }
 
                         // 6. I/O & SYNC PARAMETER APPLY
                         // Apply persisted sync and MIDI routing parameters.
@@ -1081,6 +1086,10 @@ void Controller::saveSystemPreset() {
 
             // Autosave (V1.13)
             dataSystemPreset[23] = autosaveTiming.interval;
+
+            // OUT TONE and IN TONE (V1.23)
+            dataSystemPreset[24] = outToneSetting;
+            dataSystemPreset[25] = inToneSetting;
 
             // 4. SD CARD WRITE
             // Seek payload offset and write serialized preset data.
@@ -3880,6 +3889,14 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             }
             break;
 
+        case ENC_IO_OUTTONE:
+            if (outToneSetting < kToneOff) io_setOutTone(outToneSetting + 1);
+            break;
+
+        case ENC_IO_INTONE:
+            if (inToneSetting < kToneOff) io_setInTone(inToneSetting + 1);
+            break;
+
             // Metronome functions
 
         case ENC_METRO_ACTIVE:
@@ -4603,6 +4620,14 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
             } else {
                 (io.midiOut > kMinIoMidiOut) ? io_setMidiOut(io.midiOut - 1) : io_setMidiOut(kMaxIoMidiOut);
             }
+            break;
+
+        case ENC_IO_OUTTONE:
+            if (outToneSetting > 0) io_setOutTone(outToneSetting - 1);
+            break;
+
+        case ENC_IO_INTONE:
+            if (inToneSetting > 0) io_setInTone(inToneSetting - 1);
             break;
 
         case ENC_IO_MIDIIN:
@@ -11722,6 +11747,8 @@ void Controller::lcd_drawIoMenu() {
     lcd.drawText(kHeaderSyncOut, kMenuHeaderTextSize, kMenuHeaderX[1], kMenuHeaderY[1]);
     lcd.drawText(kHeaderMidiIn, kMenuHeaderTextSize, kMenuHeaderX[2], kMenuHeaderY[2]);
     lcd.drawText(kHeaderMidiOut, kMenuHeaderTextSize, kMenuHeaderX[3], kMenuHeaderY[3]);
+    lcd.drawText("OUT TONE  ", kMenuHeaderTextSize, kMenuHeaderX[4], kMenuHeaderY[4]);
+    lcd.drawText("IN TONE   ", kMenuHeaderTextSize, kMenuHeaderX[5], kMenuHeaderY[5]);
 
     // 4. DATA DRAW
     // Draw current sync/MIDI values. Sign boxes 0 and 1 are managed by SyncInPpqnData/SyncOutPpqnData.
@@ -11729,6 +11756,18 @@ void Controller::lcd_drawIoMenu() {
     lcd_drawIo_SyncOutData();
     lcd_drawIo_MidiInData();
     lcd_drawIo_MidiOutData();
+    lcd_drawIo_ToneData(4);
+    lcd_drawIo_ToneData(5);
+}
+
+void Controller::lcd_drawIo_ToneData(uint8_t field_) {
+    /// @brief Draws OUT TONE (field 4) or IN TONE (field 5): the cutoff in kHz, or OFF (OutputTone.h).
+    const bool out = (field_ == 4);
+    const uint8_t v = toneSetting(out ? outToneSetting : inToneSetting);
+    lcd_setMenuDataState(WHITE);
+    lcd.drawText(out ? kOutToneName[v] : kInToneName[v], kMenuDataTextSize, kMenuDataX[field_], kMenuDataY[field_]);
+    lcd_setMenuSignState(CYAN);
+    lcd.drawText((v == kToneOff) ? "   " : "KHZ", kMenuSignTextSize, kMenuSignBoxX[field_], kMenuSignBoxY[field_]);
 }
 
 void Controller::lcd_drawIo_SyncInData() {
@@ -16919,6 +16958,8 @@ void Controller::io_reset() {
     io_setMidiInChannel(kInitialIoMidiInChannel);
     io_setMidiOut(kInitialIoMidiOut);
     io_setMidiOutChannel(kInitialIoMidiOutChannel);
+    io_setOutTone(kOutToneDefault);
+    io_setInTone(kInToneDefault);
 }
 
 void Controller::io_menuRight() {
@@ -16927,7 +16968,7 @@ void Controller::io_menuRight() {
     // 1. TAB STATE UPDATE
     // Advance tab index and wrap to first tab at upper boundary.
     preMenuTab = menuTab;
-    menuTab = (menuTab < kMaxMenu4Tab) ? (menuTab + 1) : kMinMenu4Tab;
+    menuTab = (menuTab < kIoLastTab) ? (menuTab + 1) : kMinMenu4Tab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -16940,7 +16981,7 @@ void Controller::io_menuLeft() {
     // 1. TAB STATE UPDATE
     // Decrement tab index and wrap to last tab at lower boundary.
     preMenuTab = menuTab;
-    menuTab = (menuTab > kMinMenu4Tab) ? (menuTab - 1) : kMaxMenu4Tab;
+    menuTab = (menuTab > kMinMenu4Tab) ? (menuTab - 1) : kIoLastTab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -17010,6 +17051,14 @@ void Controller::io_menuUp() {
                     io_setMidiOut(kMinIoMidiOut);
             }
             break;
+
+        case 4:
+            if (outToneSetting < kToneOff) io_setOutTone(outToneSetting + 1);
+            break;
+
+        case 5:
+            if (inToneSetting < kToneOff) io_setInTone(inToneSetting + 1);
+            break;
     }
 }
 
@@ -17074,6 +17123,14 @@ void Controller::io_menuDown() {
                 else
                     io_setMidiOut(kMaxIoMidiOut);
             }
+            break;
+
+        case 4:
+            if (outToneSetting > 0) io_setOutTone(outToneSetting - 1);
+            break;
+
+        case 5:
+            if (inToneSetting > 0) io_setInTone(inToneSetting - 1);
             break;
     }
 }
@@ -17425,6 +17482,30 @@ void Controller::io_setMidiOutChannel(uint8_t channel_) {
             stopSystemPresetTimer();
             startSystemPresetTimer();
         }
+    }
+}
+
+void Controller::io_setOutTone(uint8_t value_) {
+    /// @brief Sets OUT TONE, the master low-pass (OutputTone.h, V1.23): 8.5 (as always), 10, 12, 14, 16, 18 kHz or OFF. A setting of
+    /// the unit (System.rwp), not of the song. The audio path glides to it.
+    if (value_ >= kToneSettings) return;
+    outToneSetting = value_;
+    if (menu == IO_MENU) lcd_drawIo_ToneData(4);
+    if (systemPresetSaveActive) {
+        stopSystemPresetTimer();
+        startSystemPresetTimer();
+    }
+}
+
+void Controller::io_setInTone(uint8_t value_) {
+    /// @brief Sets IN TONE, the line-in's low-pass (OutputTone.h, V1.23): 8 (as always), 10, 12, 14, 16, 18 kHz or OFF. A setting of
+    /// the unit (System.rwp). The audio path glides to it.
+    if (value_ >= kToneSettings) return;
+    inToneSetting = value_;
+    if (menu == IO_MENU) lcd_drawIo_ToneData(5);
+    if (systemPresetSaveActive) {
+        stopSystemPresetTimer();
+        startSystemPresetTimer();
     }
 }
 
@@ -29223,14 +29304,10 @@ void Controller::lcd_drawMonitorBar(uint16_t textY_, uint16_t barY_, uint32_t pe
 //   1.16415322e-10f = 2^-33, the original >> 2 behaviour
 #define LINE_IN_INPUT_SCALE 2.32830644e-10f
 
-#define LINE_IN_LPF_COEF 0.643923f
-#define LINE_IN_LPF_ENABLE 1   // 0: bypass stage 1 (lpf), 1: one-pole (light), 2: two-pole cascade (original, steeper)
 #define LINE_IN_GATE_ENABLE 1  // 0: bypass stage 2 (noise gate), 1: normal operation
 
 void Controller::processAudioReceive(uint32_t* inputBuffer_) {
     static float dcX1 = 0, dcY1 = 0;              // dc blocker state
-    static float lpfState1 = 0, lpfState2 = 0;    // low-pass state (stage 2 used only at LINE_IN_LPF_ENABLE == 2)
-    (void)lpfState2;                              // unused in the one-pole configuration
     static float env = 0.0f, gateGain = 0.0f;     // expander state
     static uint32_t holdCounter = 0;
     static float muteGain = 0.0f;                 // MUTE fades over 7 blocks (5 ms) both ways (V1.23; it cut at once)
@@ -29244,8 +29321,7 @@ void Controller::processAudioReceive(uint32_t* inputBuffer_) {
         memset(audioReceive, 0, I2S_BLOCK_SIZE * sizeof(float));
         dcX1 = 0.0f;
         dcY1 = 0.0f;
-        lpfState1 = 0.0f;
-        lpfState2 = 0.0f;
+        inTone.s = 0.0f;
         env = 0.0f;
         gateGain = 0.0f;
         holdCounter = 0;
@@ -29259,27 +29335,26 @@ void Controller::processAudioReceive(uint32_t* inputBuffer_) {
     const float volStep = (targetVol - lastVol) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
     float currentVol = lastVol;
     lastVol = targetVol;
+    float lineIn[I2S_BLOCK_SIZE];
     for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
         int32_t rawL = static_cast<int32_t>(inputBuffer_[i * 2]);
         int32_t rawR = static_cast<int32_t>(inputBuffer_[i * 2 + 1]);
         float rawSignal = (static_cast<float>(rawL) + static_cast<float>(rawR)) * LINE_IN_INPUT_SCALE;
-        currentVol += volStep;
-        mute += muteStep;
 
         // stage 0: dc blocker, a high-pass at about 5 Hz (the pole was 0.995 until V1.22: 35 Hz, the input lost its bass)
         float signal = rawSignal - dcX1 + (0.99929f * dcY1);
         dcX1 = rawSignal;
         dcY1 = signal;
+        lineIn[i] = signal;
+    }
 
-        // stage 1: low-pass (0: bypass, 1: one-pole light, 2: two-pole cascade)
-#if LINE_IN_LPF_ENABLE == 1
-        lpfState1 += LINE_IN_LPF_COEF * (signal - lpfState1);
-        signal = lpfState1;
-#elif LINE_IN_LPF_ENABLE == 2
-        lpfState1 += LINE_IN_LPF_COEF * (signal - lpfState1);
-        lpfState2 += LINE_IN_LPF_COEF * (lpfState1 - lpfState2);
-        signal = lpfState2;
-#endif
+    // stage 1: IN TONE (I/O page, OutputTone.h): the one-pole low-pass, 8 kHz as it always was, brighter, or OFF; changes glide
+    onePoleToneRun(inTone, inToneSetting, lineIn, I2S_BLOCK_SIZE);
+
+    for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+        const float signal = lineIn[i];
+        currentVol += volStep;
+        mute += muteStep;
 
         // stage 2: downward expander
 #if LINE_IN_GATE_ENABLE
@@ -30097,7 +30172,7 @@ void Controller::processAudioReverb() {
     } else {
         // Bypass mode: the reverb is off and leaves the pair it got unchanged (the router fills both
         // channels; copying the left into the right would undo every pan). LOW CUT starts again from rest.
-        reverb.lowCutDsp.s = GlideSvfState();
+        reverb.lowCutDsp.s[0] = GlideSvfState();
     }
 }
 
@@ -30164,22 +30239,21 @@ void Controller::processAudioSend(uint32_t* outputBuffer) {
         // Apply master volume gains (the balance)
         balL += balStepL;
         balR += balStepR;
-        outL *= balL;
-        outR *= balR;
+        masterL[i] = outL * balL;
+        masterR[i] = outR * balR;
+    }
 
-        // Apply low-pass filters if active
-        if (lpf[0].active) outL = processAudioLpfHelper(0, outL);
-        if (lpf[1].active) outR = processAudioLpfHelper(1, outR);
+    // OUT TONE (I/O page, OutputTone.h): the master low-pass, 8.5 kHz as it always was, brighter, or OFF; changes glide
+    outToneRun(outTone, outToneSetting, masterL, masterR, I2S_BLOCK_SIZE);
 
-        // Peak levels before the limiter (the meters and the over alert show what the limiter has to catch); none while muted
-        if (!muted) {
-            const float absAudioMax_L = fabsf(outL);
-            const float absAudioMax_R = fabsf(outR);
+    // Peak levels before the limiter (the meters and the over alert show what the limiter has to catch); none while muted
+    if (!muted) {
+        for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+            const float absAudioMax_L = fabsf(masterL[i]);
+            const float absAudioMax_R = fabsf(masterR[i]);
             if (absAudioMax_L > audioPeak_L) audioPeak_L = absAudioMax_L;
             if (absAudioMax_R > audioPeak_R) audioPeak_R = absAudioMax_R;
         }
-        masterL[i] = outL;
-        masterR[i] = outR;
     }
 
     // LIMITER and MUTE: the block played now is the previous one, never above the ceiling; MUTE fades over 5 ms
@@ -30861,35 +30935,6 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
         output = input;
     }
     return output;
-}
-
-float Controller::processAudioLpfHelper(uint8_t lpfNum_, float audio_) {
-    /// @brief Processes a single audio sample through a biquad low-pass filter (LPF) using Direct Form I calculation with history management and wet/dry mixing.
-
-    // 1. LPF STATE RESOLUTION
-    // Resolve LPF reference and bypass inactive path.
-    Lpf& lpf_ = lpf[lpfNum_];
-    if (!lpf_.active) return audio_;
-
-    // 2. INPUT PREPARATION
-    // Add anti-denormal noise for stable low-level processing.
-    float input = audio_ + FILTER_ANTI_DENORMAL;
-
-    // 3. BIQUAD CALCULATION
-    // Compute LPF sample using Direct Form I coefficients.
-    float filteredSignal = (lpf_.a0 * input) + (lpf_.a1 * lpf_.dataIn[1]) + (lpf_.a2 * lpf_.dataIn[2]) - (lpf_.b1 * lpf_.dataOut[1]) - (lpf_.b2 * lpf_.dataOut[2]);
-
-    // 4. FILTER HISTORY UPDATE
-    // Shift input and output delay-line history buffers.
-    lpf_.dataIn[2] = lpf_.dataIn[1];
-    lpf_.dataIn[1] = input;
-
-    lpf_.dataOut[2] = lpf_.dataOut[1];
-    lpf_.dataOut[1] = filteredSignal;
-
-    // 5. WET/DRY MIX OUTPUT
-    // Blend filtered and dry sample, then return final output.
-    return (filteredSignal * lpf_.wet) + (audio_ * lpf_.dry);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

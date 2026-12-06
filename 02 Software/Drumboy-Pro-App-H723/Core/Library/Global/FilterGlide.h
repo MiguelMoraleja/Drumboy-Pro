@@ -258,15 +258,15 @@ inline void glideRun(FilterGlide& g_, uint8_t channel_, const float* in_, float*
     GlideChannel& os = g_.oldCh[channel_ & 1];
     const GlideShape& cur = g_.cur;
     const float invN = 1.0f / static_cast<float>(n_);
-    const bool ramp = (cur.kind >= 2);
+    // a ramp between equal coefficients gives those coefficients: skip it when nothing moves (the same samples, less work)
+    const bool ramp1 = (cur.kind >= 2) && ((g_.s1Start.k != cur.s1.k) || (g_.s1Start.a1 != cur.s1.a1) || (g_.s1Start.a2 != cur.s1.a2) || (g_.s1Start.a3 != cur.s1.a3));
+    const bool ramp2 = (cur.kind == 3) && ((g_.s2Start.k != cur.s2.k) || (g_.s2Start.a1 != cur.s2.a1) || (g_.s2Start.a2 != cur.s2.a2) || (g_.s2Start.a3 != cur.s2.a3));
     for (uint16_t i = 0; i < n_; i++) {
         const float t = static_cast<float>(i + 1) * invN;
         const float x = glideDrive(in_[i], g_.driveStart + t * (g_.drive - g_.driveStart));
         GlideSvf c1 = cur.s1, c2 = cur.s2;
-        if (ramp) {
-            glideLerp(c1, g_.s1Start, cur.s1, t);
-            if (cur.kind == 3) glideLerp(c2, g_.s2Start, cur.s2, t);
-        }
+        if (ramp1) glideLerp(c1, g_.s1Start, cur.s1, t);
+        if (ramp2) glideLerp(c2, g_.s2Start, cur.s2, t);
         const float op = g_.opStart + t * (cur.op - g_.opStart);
         float y = glideShapeRun(cur.kind, cur.out, c1, c2, op, st, x);
         if (g_.fading) {

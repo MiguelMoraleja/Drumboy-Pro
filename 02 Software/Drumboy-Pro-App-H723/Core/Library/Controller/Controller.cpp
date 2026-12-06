@@ -29708,7 +29708,8 @@ void Controller::processAudioChannelStrips() {
     }
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         const ChSettings s = chSettings[i];  // one copy per block: the page may change it between two blocks
-        if ((s.on & ((1u << CH_BLOCKS) - 1u)) == 0) {
+        if (((s.on & ((1u << CH_BLOCKS) - 1u)) == 0) && !chBusy(chDsp.state[i])) {  // every block off and faded out
+            chPassDry(chDsp.state[i]);  // a block switched on later fades in
             chDsp.trig[i] = false;
             continue;
         }
@@ -29729,8 +29730,7 @@ void Controller::processAudioChannelStrips() {
         if (silent) {
             if (chDsp.idle[i] >= kIdleBlocks) {
                 if (chDsp.idle[i] == kIdleBlocks) {  // asleep: clean state for the next sound
-                    ChState fresh;
-                    chDsp.state[i] = fresh;
+                    chReset(chDsp.state[i]);
                     chDsp.idle[i]++;
                 }
                 continue;

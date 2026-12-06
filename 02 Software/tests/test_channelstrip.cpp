@@ -1,7 +1,9 @@
 // Host-side test of the channel strip (ChannelStrip.h): known responses and levels of every block, the fixed order,
-// bypass, NaN safety and the file block.
+// bypass, NaN safety and the file block; since V1.24 also that the FILTER, EQ and BASS MONO have at rest exactly the
+// response of the biquads they ran as until V1.23, and that moving them clicks far less than those did.
 
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -66,6 +68,413 @@ static double bin(const std::vector<float>& v, float hz, size_t from) {
 }
 
 static uint8_t idxOfHz(float hz) { return static_cast<uint8_t>(std::lround(100.0 * std::log10(hz / 20.0) / 3.0)); }
+
+// ---- V1.24: the glided FILTER, EQ and BASS MONO against the V1.23 biquads --------------------------------------------
+static const double kPi = 3.141592653589793;
+
+static double biquadMag(const BiquadCoef& c, double f) {
+    const double w = 2.0 * kPi * f / kRate;
+    const std::complex<double> z1 = std::polar(1.0, -w), z2 = std::polar(1.0, -2.0 * w);
+    return std::abs((static_cast<double>(c.b0) + static_cast<double>(c.b1) * z1 + static_cast<double>(c.b2) * z2) / (1.0 + static_cast<double>(c.a1) * z1 + static_cast<double>(c.a2) * z2));
+}
+
+// The analog filters FilterCurve.h designs, through the bilinear transform prewarped at fc, in double: the response they are meant to have.
+static std::complex<double> exactSection(uint8_t type, double w, double q) {
+    const std::complex<double> s(0.0, w), d = s * s + s / q + 1.0;
+    switch (type) {
+        case 1: return 1.0 / d;
+        case 2: return s * s / d;
+        case 3: return (s / q) / d;
+        default: return (s * s + 1.0) / d;
+    }
+}
+static double exactFilterMag(uint8_t type, uint8_t slope, double fc, double q, double f) {
+    if (fc > 0.45 * kRate) fc = 0.45 * kRate;
+    const double w = std::tan(kPi * f / kRate) / std::tan(kPi * fc / kRate);
+    const std::complex<double> s(0.0, w);
+    if (slope == 0) {
+        if (type >= 3) return std::abs(exactSection(type, w, q * 0.5));
+        return std::abs((type == 1) ? 1.0 / (s + 1.0) : s / (s + 1.0));
+    }
+    if (slope == 1) return std::abs(exactSection(type, w, q));
+    if (type >= 3) return std::abs(exactSection(type, w, q) * exactSection(type, w, q));
+    return std::abs(exactSection(type, w, kFilterStage1Q) * exactSection(type, w, q * kFilterStage2QScale));
+}
+// The RBJ bell and shelves (their analog prototypes, bilinear, prewarped at f0), in double.
+static double exactEqMag(uint8_t type, double f0, double db, double q, double f) {
+    if (f0 > 0.45 * kRate) f0 = 0.45 * kRate;
+    const double a = std::pow(10.0, db / 40.0), ra = std::sqrt(a), w = std::tan(kPi * f / kRate) / std::tan(kPi * f0 / kRate);
+    const std::complex<double> s(0.0, w);
+    if (type == 1) return std::abs(a * (s * s + (ra / q) * s + a) / (a * s * s + (ra / q) * s + 1.0));
+    if (type == 2) return std::abs(a * (a * s * s + (ra / q) * s + 1.0) / (s * s + (ra / q) * s + a));
+    return std::abs((s * s + s * (a / q) + 1.0) / (s * s + s / (a * q) + 1.0));
+}
+
+// The amplitude of a tone of f Hz in n samples from `from` (f a multiple of 5 Hz and n = 8820: whole cycles, no leakage).
+static double toneAmp(const std::vector<float>& y, size_t from, size_t n, double f) {
+    double c = 0, sn = 0;
+    for (size_t i = from; i < from + n; i++) {
+        const double ph = 2.0 * kPi * f * static_cast<double>(i) / kRate;
+        c += y[i] * std::cos(ph), sn += y[i] * std::sin(ph);
+    }
+    return 2.0 * std::sqrt(c * c + sn * sn) / static_cast<double>(n);
+}
+
+// Five tones around fc (multiples of 5 Hz), 0.05 each.
+static std::vector<double> tonesAround(double fc) {
+    std::vector<double> f;
+    for (double m : {0.25, 0.707, 1.0, 1.414, 4.0}) {
+        double v = 5.0 * std::round(fc * m / 5.0);
+        if (v < 25.0) v = 25.0;
+        if (v > 19000.0) v = 19000.0;
+        bool dup = false;
+        for (double u : f) dup = dup || (u == v);
+        if (!dup) f.push_back(v);
+    }
+    return f;
+}
+
+static std::vector<float> toneSum(const std::vector<double>& f, size_t n, double amp = 0.05) {
+    std::vector<float> v(n, 0.0f);
+    for (size_t i = 0; i < n; i++) {
+        double x = 0;
+        for (double h : f) x += amp * std::sin(2.0 * kPi * h * static_cast<double>(i) / kRate);
+        v[i] = static_cast<float>(x);
+    }
+    return v;
+}
+
+// Compares measured tone amplitudes (out of 0.05) with the expected gains: the worst difference in dB where the gain is
+// above -60 dB, and the worst absolute difference below.
+struct Diff {
+    double db = 0, abs = 0;
+};
+static void compare(Diff& d, const std::vector<float>& y, const std::vector<double>& f, const std::vector<double>& want) {
+    const size_t n = 8820, from = y.size() - n;
+    for (size_t k = 0; k < f.size(); k++) {
+        const double got = toneAmp(y, from, n, f[k]) / 0.05;
+        if (want[k] > 1e-3) d.db = std::fmax(d.db, std::fabs(20.0 * std::log10(got / want[k])));
+        else d.abs = std::fmax(d.abs, std::fabs(got - want[k]));
+    }
+}
+
+// The click in a signal: the peak of what lies above 10 kHz (two 12 dB high-passes in double), from sample from_ on.
+static double clickPeak(const std::vector<float>& y_, size_t from_) {
+    const double w0 = 2.0 * kPi * 10000.0 / kRate, alpha = std::sin(w0) / (2.0 * 0.70710678), cw = std::cos(w0);
+    const double a0 = 1.0 + alpha;
+    const double b0 = (1.0 + cw) / 2.0 / a0, b1 = -(1.0 + cw) / a0, b2 = b0, a1 = -2.0 * cw / a0, a2 = (1.0 - alpha) / a0;
+    double x1[2] = {0, 0}, x2[2] = {0, 0}, y1[2] = {0, 0}, y2[2] = {0, 0}, peak = 0.0;
+    for (size_t i = 0; i < y_.size(); i++) {
+        double v = y_[i];
+        for (int s = 0; s < 2; s++) {
+            const double o = b0 * v + b1 * x1[s] + b2 * x2[s] - a1 * y1[s] - a2 * y2[s];
+            x2[s] = x1[s], x1[s] = v, y2[s] = y1[s], y1[s] = o;
+            v = o;
+        }
+        if (i >= from_) peak = std::fmax(peak, std::fabs(v));
+    }
+    return peak;
+}
+
+// The V1.23 FILTER, EQ and BASS MONO: direct-form biquads whose coefficients are designed again, at once, on any change.
+struct OldStrip {
+    struct Z {
+        float z1 = 0, z2 = 0;
+    };
+    Z f[2][3], e[2], b[2];
+    static float bq(const BiquadCoef& c, Z& z, float x) {
+        const float y = c.b0 * x + z.z1;
+        z.z1 = c.b1 * x - c.a1 * y + z.z2;
+        z.z2 = c.b2 * x - c.a2 * y;
+        return y;
+    }
+    void run(const ChSettings& s, float* l, float* r, uint16_t n) {
+        BiquadCoef fc[3], ec, bc[2];
+        uint8_t nf = 0;
+        if (s.filterHp > 0) filterDesignSection(2, chHz(s.filterHp), 0.70710678f, kRate, fc[nf++]);
+        BiquadCoef a, bb;
+        const uint8_t k = filterDesign(s.filterType, s.filterSlope, chHz(s.filterCutoff), chQ(s.filterReson), kRate, a, bb);
+        fc[nf++] = a;
+        if (k == 2) fc[nf++] = bb;
+        chEqDesign(s.eqType, chHz(s.eqFreq), chEqDb(s.eqGain), chQ(s.eqQ), kRate, ec);
+        if (s.imgBass > 0) filterDesign(2, 2, chBassHz(s.imgBass), 0.70710678f, kRate, bc[0], bc[1]);
+        float* buf[2] = {l, r};
+        for (int c = 0; c < 2; c++) {
+            if (!buf[c]) continue;
+            for (uint16_t i = 0; i < n; i++) {
+                float y = buf[c][i];
+                if (chOn(s, CH_FILTER)) for (uint8_t j = 0; j < nf; j++) y = bq(fc[j], f[c][j], y);
+                if (chOn(s, CH_EQ)) y = bq(ec, e[c], y);
+                buf[c][i] = y;
+            }
+        }
+        if (r && chOn(s, CH_IMAGE) && (s.imgBass > 0)) {
+            for (uint16_t i = 0; i < n; i++) {
+                const float m = 0.5f * (l[i] + r[i]), sd = bq(bc[1], b[1], bq(bc[0], b[0], 0.5f * (l[i] - r[i])));
+                l[i] = m + sd, r[i] = m - sd;
+            }
+        }
+    }
+};
+
+// Runs a signal block by block with the settings of each block from set(b); the new strip into y, the V1.23 one into yo.
+template <typename F>
+static void runMoving(const std::vector<float>& x, const std::vector<float>* xr, F set, std::vector<float>& y, std::vector<float>& yo, std::vector<float>* yr = nullptr) {
+    ChState st;
+    OldStrip old;
+    y = x, yo = x;
+    std::vector<float> r1, r2;
+    if (xr) r1 = *xr, r2 = *xr;
+    for (size_t i = 0; i + kBlock <= x.size(); i += kBlock) {
+        const ChSettings s = set(i / kBlock);
+        chProcess(s, st, &y[i], xr ? &r1[i] : nullptr, xr != nullptr, nullptr, kBlock, kRate);
+        old.run(s, &yo[i], xr ? &r2[i] : nullptr, kBlock);
+    }
+    const size_t whole = x.size() / kBlock * kBlock;  // a tail that was not processed would be a jump in both
+    y.resize(whole), yo.resize(whole), r1.resize(xr ? whole : 0);
+    if (yr) *yr = r1;
+}
+
+static void reportClick(const char* what, const std::vector<float>& y, const std::vector<float>& yo, double atLeastDb) {
+    const double pNew = clickPeak(y, 2000), pOld = clickPeak(yo, 2000);
+    const double less = 20.0 * std::log10(pOld / std::fmax(pNew, 1e-12));
+    std::printf("   %s: click peak above 10 kHz %.2e (V1.23: %.2e, %.1f dB less)\n", what, pNew, pOld, less);
+    CHECK(less >= atLeastDb, "%s: at least %.0f dB less click energy than V1.23: %.1f dB", what, atLeastDb, less);
+}
+
+static void testGlides() {
+    // 1. At rest the FILTER (with and without its HIGH PASS) has the response of its design (the bilinear transform of the
+    //    analog filter, prewarped at the cutoff, worked out in double), as the V1.23 biquads had: every TYPE, SLOPE, three
+    //    cutoffs, three resonances. (The V1.23 biquads are measured too: their float coefficients stray at low cutoffs.)
+    {
+        Diff d, dOld;
+        for (uint8_t type = 1; type <= 4; type++)
+            for (uint8_t slope = 0; slope <= 2; slope++)
+                for (uint8_t cut : {30, 60, 85})
+                    for (uint8_t res : {0, 40, 80})
+                        for (uint8_t hp : {0, 25}) {
+                            ChSettings s = chDefaults();
+                            s.on = 1u << CH_FILTER;
+                            s.filterType = type, s.filterSlope = slope, s.filterCutoff = cut, s.filterReson = res, s.filterHp = hp;
+                            const auto f = tonesAround(chHz(cut));
+                            std::vector<double> want, old;
+                            BiquadCoef a, b, h;
+                            const uint8_t k = filterDesign(type, slope, chHz(cut), chQ(res), kRate, a, b);
+                            if (hp) filterDesignSection(2, chHz(hp), 0.70710678f, kRate, h);
+                            for (double v : f) {
+                                want.push_back(exactFilterMag(type, slope, chHz(cut), chQ(res), v) * (hp ? exactFilterMag(2, 1, chHz(hp), 0.70710678, v) : 1.0));
+                                old.push_back(biquadMag(a, v) * ((k == 2) ? biquadMag(b, v) : 1.0) * (hp ? biquadMag(h, v) : 1.0));
+                            }
+                            auto x = toneSum(f, 26464);
+                            ChState st;
+                            run(s, st, x);
+                            compare(d, x, f, want);
+                            for (size_t j = 0; j < f.size(); j++) {
+                                if (want[j] > 1e-3) dOld.db = std::fmax(dOld.db, std::fabs(20.0 * std::log10(old[j] / want[j])));
+                            }
+                        }
+        std::printf("   FILTER at rest against its exact design: %.4f dB (above -60 dB), %.1e below; the V1.23 biquads: %.4f dB\n", d.db, d.abs, dOld.db);
+        CHECK(d.db < 0.02 && d.abs < 2e-4, "the FILTER has its response: %f dB, %e", d.db, d.abs);
+        CHECK(d.db <= dOld.db, "and is not further from it than V1.23");
+    }
+    // 2. The EQ: every type, gains from -18 to +18 dB, three frequencies, three Qs (the RBJ bell and shelves, exact)
+    {
+        Diff d, dOld;
+        for (uint8_t type = 0; type <= 2; type++)
+            for (uint8_t gain : {0, 12, 30, 36, 48, 72})
+                for (uint8_t fq : {20, 50, 85})
+                    for (uint8_t q : {0, 30, 80}) {
+                        ChSettings s = chDefaults();
+                        s.on = 1u << CH_EQ;
+                        s.eqType = type, s.eqGain = gain, s.eqFreq = fq, s.eqQ = q;
+                        const auto f = tonesAround(chHz(fq));
+                        BiquadCoef c;
+                        chEqDesign(type, chHz(fq), chEqDb(gain), chQ(q), kRate, c);
+                        std::vector<double> want;
+                        for (double v : f) {
+                            want.push_back(exactEqMag(type, chHz(fq), chEqDb(gain), chQ(q), v));
+                            dOld.db = std::fmax(dOld.db, std::fabs(20.0 * std::log10(biquadMag(c, v) / want.back())));
+                        }
+                        auto x = toneSum(f, 26464);
+                        ChState st;
+                        run(s, st, x);
+                        compare(d, x, f, want);
+                    }
+        std::printf("   EQ at rest against the exact RBJ band: %.4f dB; the V1.23 biquad: %.4f dB\n", d.db, dOld.db);
+        CHECK(d.db < 0.01 && d.abs < 2e-4, "the EQ has its response: %f dB, %e", d.db, d.abs);
+        CHECK(d.db <= dOld.db, "and is not further from it than V1.23");
+    }
+    // 3. BASS MONO: the side signal's 24 dB high-pass at three corners
+    {
+        Diff d, dOld;
+        for (uint8_t bass : {1, 50, 100}) {
+            ChSettings s = chDefaults();
+            s.on = 1u << CH_IMAGE;
+            s.imgBass = bass;
+            const auto f = tonesAround(chBassHz(bass));
+            BiquadCoef a, b;
+            filterDesign(2, 2, chBassHz(bass), 0.70710678f, kRate, a, b);
+            std::vector<double> want;
+            for (double v : f) {
+                want.push_back(exactFilterMag(2, 2, chBassHz(bass), 0.70710678, v));
+                if (want.back() > 1e-3) dOld.db = std::fmax(dOld.db, std::fabs(20.0 * std::log10(biquadMag(a, v) * biquadMag(b, v) / want.back())));
+            }
+            auto l = toneSum(f, 26464), r = l;
+            for (auto& v : r) v = -v;  // all side
+            ChState st;
+            run(s, st, l, &r);
+            compare(d, l, f, want);
+        }
+        std::printf("   BASS MONO at rest against its exact design: %.4f dB; the V1.23 biquads: %.4f dB\n", d.db, dOld.db);
+        CHECK(d.db < 0.01 && d.abs < 2e-4, "BASS MONO has its response: %f dB, %e", d.db, d.abs);
+    }
+
+    // 4. Moving them: far less click energy than V1.23. A 300 Hz sine (nothing of its own above 10 kHz).
+    const auto x = sine(300, 0.5f, 44100);
+    std::vector<float> y, yo;
+    {  // CUTOFF stepped by 1 to 8 table steps every two blocks (a knob turned fast, an LFO), resonance up
+        runMoving(x, nullptr, [](size_t b) {
+            ChSettings s = chDefaults();
+            s.on = 1u << CH_FILTER;
+            s.filterReson = 60;
+            const int k = static_cast<int>(b / 2) % 40;
+            s.filterCutoff = static_cast<uint8_t>(45 + ((k < 20) ? k : 40 - k) * ((b / 80) % 8 + 1) / 2);
+            return s;
+        }, y, yo);
+        reportClick("CUTOFF steps", y, yo, 20.0);
+    }
+    {  // TYPE and SLOPE every 100 ms
+        runMoving(x, nullptr, [](size_t b) {
+            ChSettings s = chDefaults();
+            s.on = 1u << CH_FILTER;
+            s.filterCutoff = 50;
+            s.filterType = static_cast<uint8_t>(1 + (b / 138) % 4);
+            s.filterSlope = static_cast<uint8_t>((b / 97) % 3);
+            return s;
+        }, y, yo);
+        reportClick("TYPE / SLOPE changes", y, yo, 20.0);
+    }
+    {  // FILTER switched on and off, and its HIGH PASS on, moved and off
+        runMoving(x, nullptr, [](size_t b) {
+            ChSettings s = chDefaults();
+            s.filterCutoff = 45;
+            s.on = ((b / 100) % 2) ? (1u << CH_FILTER) : 0u;
+            if ((b / 100) % 2) s.on |= 1u << CH_EQ;  // so V1.23 keeps the strip running too
+            s.eqGain = 36;
+            s.filterHp = ((b / 60) % 3 == 0) ? 0 : static_cast<uint8_t>(30 + 5 * ((b / 60) % 3));
+            return s;
+        }, y, yo);
+        reportClick("FILTER and HIGH PASS on / off", y, yo, 20.0);
+    }
+    {  // EQ: the gain from -18 to +18 dB in steps, the frequency, the type, the switch
+        runMoving(x, nullptr, [](size_t b) {
+            ChSettings s = chDefaults();
+            s.on = ((b / 300) % 3 == 2) ? 0u : (1u << CH_EQ);
+            s.eqFreq = static_cast<uint8_t>(35 + (b / 7) % 20);
+            s.eqGain = static_cast<uint8_t>((b * 3) % 73);
+            s.eqType = static_cast<uint8_t>((b / 211) % 3);
+            s.eqQ = 50;
+            return s;
+        }, y, yo);
+        reportClick("EQ gain / frequency / type / switch", y, yo, 20.0);
+    }
+    {  // BASS MONO on a stereo pair: the corner moved, then OFF and on
+        auto l = sine(300, 0.4f, 44100), r = sine(300, 0.4f, 44100);
+        for (size_t i = 0; i < r.size(); i++) r[i] = static_cast<float>(0.4 * std::sin(2.0 * kPi * 300.0 * static_cast<double>(i) / kRate + 2.0));
+        std::vector<float> yr;
+        runMoving(l, &r, [](size_t b) {
+            ChSettings s = chDefaults();
+            s.on = 1u << CH_IMAGE;
+            s.imgWidth = 52;  // keeps the image running in V1.23 when BASS MONO is off
+            s.imgBass = ((b / 200) % 3 == 2) ? 0 : static_cast<uint8_t>(40 + (b / 3) % 40);
+            return s;
+        }, y, yo, &yr);
+        reportClick("BASS MONO corner / on / off", y, yo, 20.0);
+    }
+
+    // 5. Switched off, the FILTER fades out, the strip then stops and leaves the buffers alone, bit for bit
+    {
+        ChSettings s = chDefaults();
+        s.on = 1u << CH_FILTER;
+        s.filterCutoff = 40;
+        ChState st;
+        auto a = sine(1000, 0.5f, 3200);
+        run(s, st, a);
+        CHECK(chBusy(st), "the filter plays");
+        s.on = 0;
+        auto b = sine(1000, 0.5f, 32 * 40), b0 = b;
+        run(s, st, b);
+        CHECK(!chBusy(st), "40 blocks after the switch the fade is over");
+        CHECK(std::fabs(b[31]) < std::fabs(b0[31]) * 0.9f || std::fabs(b0[31]) < 0.05f, "it does not stop at once");
+        auto c = sine(1000, 0.5f, 3200), c0 = c;
+        run(s, st, c);
+        CHECK(memcmp(c.data(), c0.data(), c.size() * sizeof(float)) == 0, "then the strip is bit exact again");
+    }
+    // 6. The EQ switched off glides to 0 dB and parks; switched on while it plays, it glides up from 0 dB
+    {
+        ChSettings s = chDefaults();
+        s.on = (1u << CH_EQ) | (1u << CH_COMP);
+        s.compRatio = 0;  // 1:1: the COMP keeps the strip running and does nothing
+        s.eqGain = 72;
+        s.eqFreq = idxOfHz(1000);
+        ChState st;
+        auto a = sine(1000, 0.1f, 8820);
+        run(s, st, a);
+        CHECK(std::fabs(rms(a, 4000) / (0.1 * 0.70710678) - 7.94) < 0.3, "+18 dB: %f", rms(a, 4000) / (0.1 * 0.70710678));
+        s.on = 1u << CH_COMP;
+        auto b = sine(1000, 0.1f, 8820);
+        run(s, st, b);
+        CHECK(st.eq.mode == CH_EQ_PARKED && std::fabs(rms(b, 6000) / (0.1 * 0.70710678) - 1.0) < 0.01, "switched off: back to 0 dB and parked");
+        CHECK(std::fabs(b[0]) > 0.3f || std::fabs(b[1]) > 0.3f || std::fabs(b[2]) > 0.3f || std::fabs(b[3]) > 0.3f, "but not at once");
+        s.on = (1u << CH_EQ) | (1u << CH_COMP);
+        auto c = sine(1000, 0.1f, 8820);
+        run(s, st, c);
+        float first = 0;
+        for (int i = 0; i < 32; i++) first = std::fmax(first, std::fabs(c[i]));
+        CHECK(first < 0.15f, "switched on while it plays: it starts near 0 dB: %f", first);
+        CHECK(std::fabs(rms(c, 6000) / (0.1 * 0.70710678) - 7.94) < 0.3, "and gets to +18 dB");
+    }
+    // 7. From rest (a fresh state, a new sound) the settings are there at once: the first block is the V1.23 output
+    {
+        ChSettings s = chDefaults();
+        s.on = (1u << CH_FILTER) | (1u << CH_EQ);
+        s.filterHp = 30;
+        s.eqGain = 60;
+        s.eqType = 1;
+        auto x1 = sine(440, 0.4f, 320);
+        std::vector<float> y1, yo1;
+        runMoving(x1, nullptr, [&s](size_t) { return s; }, y1, yo1);
+        double dmax = 0;
+        for (size_t i = 0; i < y1.size(); i++) dmax = std::fmax(dmax, std::fabs(y1[i] - yo1[i]));
+        CHECK(dmax < 1e-3, "from rest the strip sounds as V1.23 from the first sample (float rounding apart): %e", dmax);
+    }
+    // 8. Ramps: WIDTH, SPREAD and DRIVE's AMOUNT move through the block, not in a step
+    {
+        ChSettings s = chDefaults();
+        s.on = 1u << CH_IMAGE;
+        ChState st;
+        auto l = sine(500, 0.4f, 64), r = sine(700, 0.4f, 64);
+        run(s, st, l, &r);
+        s.imgWidth = 100;
+        std::vector<float> l2(32, 0.3f), r2(32, -0.3f);  // all side: the side's gain shows the ramp
+        chProcess(s, st, l2.data(), r2.data(), true, nullptr, 32, kRate);
+        CHECK(l2[0] > 0.3f && l2[0] < 0.32f && std::fabs(l2[31] - 0.6f) < 1e-4f, "WIDTH ramps from 100 to 200 percent: %f .. %f", l2[0], l2[31]);
+        ChSettings d = chDefaults();
+        d.on = 1u << CH_DRIVE;
+        d.driveAmount = 0;
+        ChState sd;
+        std::vector<float> z(320, 0.1f);
+        run(d, sd, z);
+        d.driveAmount = 100;
+        std::vector<float> z2(64, 0.1f);
+        run(d, sd, z2);
+        // with AMOUNT 0 the drive is 0.1 in, 0.1 out; at 100 it is chShape(2.5); in between the gain rises sample by sample
+        bool rises = true;
+        for (int i = 3; i < 24; i++) rises = rises && (z2[i + 1] > z2[i]);  // (the halfband filter ripples over the first samples)
+        std::printf("   DRIVE 0 -> 100 under a constant 0.1: %.3f %.3f %.3f %.3f ... %.3f\n", z2[0], z2[4], z2[8], z2[16], z2[50]);
+        CHECK(rises && (z2[0] < 0.2f) && std::fabs(z2[50] - chShape(2.5f)) < 1e-3f, "DRIVE's gain rises through the block, from %f to %f", z2[0], z2[50]);
+    }
+}
 
 int main() {
     // The scales.
@@ -325,7 +734,7 @@ int main() {
         run(s, st, y);
         CHECK(rms(y, 4000) > 0.01 && std::isfinite(rms(y, 4000)), "and the chain still makes sound afterwards");
     }
-    // Changing a setting changes the response at once (the coefficients are designed again).
+    // Changing a setting changes the response within a few milliseconds (the filter glides there).
     {
         ChSettings s = chDefaults();
         s.on = 1u << CH_FILTER;
@@ -540,6 +949,7 @@ int main() {
         bad[4] = 64;  // a block bit that does not exist
         CHECK(!chReadBlock(back, bad, kChFileSize), "an unknown block switch rejects the block");
     }
+    testGlides();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

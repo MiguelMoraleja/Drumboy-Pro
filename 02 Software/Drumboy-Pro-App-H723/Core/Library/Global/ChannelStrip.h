@@ -18,6 +18,16 @@
 //           signal comes out exactly as it went in and the lows keep their phase and level. The layer's pan stays where it
 //           is (Pan.h) and works on the pair this block makes.
 // Settings are 0..100 style indices, so the page, the LFO and the file all speak the same small numbers.
+//
+// Without clicks (V1.24, backlog 78): until V1.23 a new FILTER, EQ or BASS MONO setting (the page, an LFO, the automation)
+// designed new biquad coefficients that the next sample used, so a sweep went in steps and a TYPE or SLOPE change clicked.
+// Now they move as FILTER 1 and 2 do since V1.23 (FilterGlide.h): TPT state-variable filters with the same response at rest
+// (the bilinear transform of the same analog filters, prewarped at the same frequency), the frequency glides on a log axis
+// (10 ms), the Q (15 ms) and the EQ gain (10 ms) glide, the coefficients are ramped sample by sample, and a new TYPE or SLOPE
+// is crossfaded (20 ms, S-curve). Switching FILTER, its HIGH PASS, the EQ or BASS MONO on or off fades too (the filter
+// crossfades with the dry signal, the EQ gain glides from or to 0 dB), and the strip keeps running until the fade is over.
+// DRIVE's AMOUNT, WIDTH and SPREAD are ramped through the block. A strip that starts from rest (a new sound after silence)
+// takes its settings at once, as before.
 #ifndef __CHANNELSTRIP_H
 #define __CHANNELSTRIP_H
 
@@ -27,8 +37,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <new>
+
 #include "DspMath.h"
 #include "FilterCurve.h"
+#include "FilterGlide.h"
 
 enum ChBlock : uint8_t { CH_ENV = 0, CH_DRIVE, CH_FILTER, CH_EQ, CH_COMP, CH_IMAGE, CH_BLOCKS };
 const uint8_t kChSide = 10;          // compSide: 0 = the layer itself, 1..10 = that layer's buffer
@@ -92,18 +105,7 @@ inline float chBassHz(uint8_t i_) { return 40.0f * powf(10.0f, static_cast<float
 inline float chMakeupDb(uint8_t i_) { return 0.3f * static_cast<float>(i_ > kChMaxIndex ? kChMaxIndex : i_); }                          // 0 .. 30 dB
 
 // --- The blocks ----------------------------------------------------------------------------------------------
-struct ChBiquadState {
-    float z1 = 0.0f, z2 = 0.0f;
-};
-
-DSPINLINE float chBiquad(const BiquadCoef& c_, ChBiquadState& s_, float x_) {
-    const float y = c_.b0 * x_ + s_.z1;
-    s_.z1 = c_.b1 * x_ - c_.a1 * y + s_.z2;
-    s_.z2 = c_.b2 * x_ - c_.a2 * y;
-    return y;
-}
-
-// One EQ band, from the RBJ cookbook.
+// One EQ band, from the RBJ cookbook: the response the EQ has (until V1.23 it ran as this biquad; test_channelstrip compares).
 inline void chEqDesign(uint8_t type_, float hz_, float gainDb_, float q_, float rate_, BiquadCoef& c_) {
     if (hz_ > 0.45f * rate_) hz_ = 0.45f * rate_;
     const float a = powf(10.0f, gainDb_ / 40.0f), w = 6.2831853f * hz_ / rate_, cs = cosf(w), sn = sinf(w), alpha = sn / (2.0f * q_);
@@ -122,6 +124,167 @@ inline void chEqDesign(uint8_t type_, float hz_, float gainDb_, float q_, float 
     }
     const float inv = 1.0f / a0;
     c_.b0 = b0 * inv, c_.b1 = b1 * inv, c_.b2 = b2 * inv, c_.a1 = a1 * inv, c_.a2 = a2 * inv;
+}
+
+// The EQ band as a TPT state-variable filter (Simper): y = m0 x + m1 band + m2 low. The same analog prototypes as the RBJ
+// bell and shelves, prewarped at the same frequency, so the response is the one of chEqDesign(); unlike a biquad it can move
+// while it plays. At 0 dB it is y = x exactly.
+const float kChEqGainMs = 10.0f;  // the EQ gain's time constant
+
+struct ChEqCoef {
+    float a1, a2, a3, m0, m1, m2;
+};
+
+inline void chEqSvfDesign(ChEqCoef& c_, uint8_t type_, float hz_, float db_, float q_, float rate_) {
+    if (hz_ > 0.45f * rate_) hz_ = 0.45f * rate_;
+    if (hz_ < 1.0f) hz_ = 1.0f;
+    if (q_ < 0.05f) q_ = 0.05f;
+    const float a = exp2f(db_ * 0.083048202f);  // 10^(dB/40)
+    float g = tanf(3.14159265f * hz_ / rate_), k;
+    if (type_ == 1) {  // low shelf
+        g /= sqrtf(a);
+        k = 1.0f / q_;
+        c_.m0 = 1.0f, c_.m1 = k * (a - 1.0f), c_.m2 = a * a - 1.0f;
+    } else if (type_ == 2) {  // high shelf
+        g *= sqrtf(a);
+        k = 1.0f / q_;
+        c_.m0 = a * a, c_.m1 = k * (1.0f - a) * a, c_.m2 = 1.0f - a * a;
+    } else {  // bell
+        k = 1.0f / (q_ * a);
+        c_.m0 = 1.0f, c_.m1 = k * (a * a - 1.0f), c_.m2 = 0.0f;
+    }
+    c_.a1 = 1.0f / (1.0f + g * (g + k));
+    c_.a2 = g * c_.a1;
+    c_.a3 = g * c_.a2;
+}
+
+DSPINLINE float chEqSvfRun(const ChEqCoef& c_, GlideSvfState& s_, float x_) {
+    const float v3 = x_ - s_.ic2;
+    const float v1 = c_.a1 * s_.ic1 + c_.a2 * v3;
+    const float v2 = s_.ic2 + c_.a2 * s_.ic1 + c_.a3 * v3;
+    s_.ic1 = 2.0f * v1 - s_.ic1;
+    s_.ic2 = 2.0f * v2 - s_.ic2;
+    return c_.m0 * x_ + c_.m1 * v1 + c_.m2 * v2;
+}
+
+// The EQ's glide. FRESH: never ran since the strip started from rest (it takes its settings at once). RUNNING: it plays.
+// PARKED: switched off and back at 0 dB, nothing runs (switched on again, the gain glides up from 0 dB).
+enum ChEqMode : uint8_t { CH_EQ_FRESH = 0, CH_EQ_RUNNING, CH_EQ_PARKED };
+
+struct ChEqGlide {
+    float cFreq, cQ, cGain, fadeStep, rate;  // constants (chEqInit)
+    uint8_t mode, type, seenType;
+    bool fading;                             // a TYPE change: the old type plays on frozen and fades out
+    float logHz, db, q, fade, fadeStart;
+    ChEqCoef cur, start, old;                // the coefficients at the end and the start of this block, the old type's
+    GlideSvfState ch[2], oldCh[2];
+};
+
+inline void chEqInit(ChEqGlide& e_, float rate_, uint16_t block_) {
+    e_ = ChEqGlide();
+    e_.rate = rate_;
+    e_.cFreq = glideBlockCoef(kGlideFreqMs, rate_, block_);
+    e_.cQ = glideBlockCoef(kGlideQMs, rate_, block_);
+    e_.cGain = glideBlockCoef(kChEqGainMs, rate_, block_);
+    e_.fadeStep = static_cast<float>(block_) / (kGlideFadeMs * 0.001f * rate_);
+}
+
+// Once per block: on_ the EQ's switch, the rest its settings. True when the EQ runs in this block.
+inline bool chEqBlock(ChEqGlide& e_, bool on_, uint8_t type_, float hz_, float db_, float q_) {
+    const float logT = log2f((hz_ < 1.0f) ? 1.0f : hz_);
+    const float dbT = on_ ? db_ : 0.0f;
+    if (e_.mode != CH_EQ_RUNNING) {
+        if (!on_) return false;  // off and flat: nothing runs
+        e_.db = (e_.mode == CH_EQ_FRESH) ? dbT : 0.0f;  // from rest at once; switched on while it plays, from 0 dB
+        e_.mode = CH_EQ_RUNNING;
+        e_.logHz = logT;
+        e_.q = q_;
+        e_.type = e_.seenType = type_;
+        e_.fading = false;
+        e_.fade = e_.fadeStart = 1.0f;
+        for (uint8_t c = 0; c < 2; c++) e_.ch[c] = e_.oldCh[c] = GlideSvfState();
+        chEqSvfDesign(e_.cur, e_.type, exp2f(e_.logHz), e_.db, e_.q, e_.rate);
+        e_.start = e_.cur;
+        return true;
+    }
+    e_.start = e_.cur;
+    e_.fadeStart = e_.fade;
+    if (e_.fading) {
+        e_.fade += e_.fadeStep;
+        if (e_.fade >= 1.0f) e_.fade = 1.0f;
+    }
+    // a new TYPE, once it stood for a block and no crossfade runs: the old one plays on frozen, the new one goes on from
+    // the same states (the same state-variable core)
+    const bool stable = (type_ == e_.seenType);
+    e_.seenType = type_;
+    bool swap = false;
+    if (stable && (type_ != e_.type) && (!e_.fading || (e_.fadeStart >= 1.0f))) {
+        e_.old = e_.cur;
+        for (uint8_t c = 0; c < 2; c++) e_.oldCh[c] = e_.ch[c];
+        e_.type = type_;
+        e_.fading = true;
+        e_.fade = e_.fadeStart = 0.0f;
+        swap = true;
+    }
+    if (e_.fading && !swap && (e_.fadeStart >= 1.0f)) e_.fading = false;
+    // glides
+    float d = e_.cFreq * (logT - e_.logHz);
+    if (d > kGlideMaxOctaves) d = kGlideMaxOctaves;
+    if (d < -kGlideMaxOctaves) d = -kGlideMaxOctaves;
+    const bool freqMoving = fabsf(logT - e_.logHz) > 1.0e-5f;
+    e_.logHz = freqMoving ? (e_.logHz + d) : logT;
+    const bool qMoving = fabsf(q_ - e_.q) > 1.0e-5f;
+    e_.q = qMoving ? (e_.q + e_.cQ * (q_ - e_.q)) : q_;
+    const bool dbMoving = fabsf(dbT - e_.db) > 1.0e-3f;
+    e_.db = dbMoving ? (e_.db + e_.cGain * (dbT - e_.db)) : dbT;
+    if (swap || freqMoving || qMoving || dbMoving || (e_.db != dbT)) chEqSvfDesign(e_.cur, e_.type, exp2f(e_.logHz), e_.db, e_.q, e_.rate);
+    if (swap) e_.start = e_.cur;  // no ramp across types
+    if (!on_ && (e_.db == 0.0f) && !e_.fading) e_.mode = CH_EQ_PARKED;  // this block ends at 0 dB: the next ones do not run
+    return true;
+}
+
+// One block of one channel in place, after chEqBlock() said it runs.
+inline void chEqRun(ChEqGlide& e_, uint8_t channel_, float* x_, uint16_t n_) {
+    GlideSvfState& st = e_.ch[channel_ & 1];
+    GlideSvfState& os = e_.oldCh[channel_ & 1];
+    const ChEqCoef a = e_.start, b = e_.cur;
+    const bool ramp = (memcmp(&a, &b, sizeof a) != 0);
+    const float invN = 1.0f / static_cast<float>(n_);
+    for (uint16_t i = 0; i < n_; i++) {
+        const float t = static_cast<float>(i + 1) * invN;
+        ChEqCoef c = b;
+        if (ramp) {
+            c.a1 = a.a1 + t * (b.a1 - a.a1);
+            c.a2 = a.a2 + t * (b.a2 - a.a2);
+            c.a3 = a.a3 + t * (b.a3 - a.a3);
+            c.m0 = a.m0 + t * (b.m0 - a.m0);
+            c.m1 = a.m1 + t * (b.m1 - a.m1);
+            c.m2 = a.m2 + t * (b.m2 - a.m2);
+        }
+        const float x = finiteOrZero(x_[i]);
+        float y = chEqSvfRun(c, st, x);
+        if (e_.fading) {
+            const float f = e_.fadeStart + t * (e_.fade - e_.fadeStart);
+            const float w = f * f * (3.0f - 2.0f * f);  // S-curve
+            const float yo = chEqSvfRun(e_.old, os, x);
+            y = yo + w * (y - yo);
+        }
+        x_[i] = y;
+    }
+    if (!isFiniteBits(st.ic1) || !isFiniteBits(st.ic2)) st = GlideSvfState();  // one bad value must not poison the history for good
+    if (!isFiniteBits(os.ic1) || !isFiniteBits(os.ic2)) os = GlideSvfState();
+}
+
+// A glided filter (FilterGlide.h) plays in this block: it is on, or fading in or out.
+inline bool chGlideRuns(const FilterGlide& g_) { return g_.running && ((g_.cur.kind != 0) || g_.fading); }
+
+inline void chGlideSanitize(FilterGlide& g_) {
+    for (uint8_t c = 0; c < 2; c++) {
+        GlideChannel* k[2] = {&g_.ch[c], &g_.oldCh[c]};
+        for (uint8_t j = 0; j < 2; j++) {
+            if (!isFiniteBits(k[j]->s1.ic1) || !isFiniteBits(k[j]->s1.ic2) || !isFiniteBits(k[j]->s2.ic1) || !isFiniteBits(k[j]->s2.ic2) || !isFiniteBits(k[j]->op)) glideClear(*k[j]);
+        }
+    }
 }
 
 // The drive curve: the rational tanh, exact in slope at 0 and limited to +-1 (above |3| it is the limit).
@@ -159,31 +322,35 @@ inline float chDriveSample(ChDriveState& s_, float x_, float g_, float norm_) {
 struct ChState {
     // ENV
     float envAttackRamp = 1.0f, envGain = 1.0f;
-    // DRIVE
+    // DRIVE: the gain at the end of the last block (0: DRIVE did not run, the next block starts at its setting)
     ChDriveState drive[2];
-    // FILTER: a high-pass section and up to two more, per channel; EQ: one band per channel
-    ChBiquadState filter[2][3];
-    ChBiquadState eq[2];
+    float driveG = 0.0f;
+    // FILTER: the extra high-pass and the filter; EQ: one band (both channels)
+    FilterGlide fHp = FilterGlide(), fMain = FilterGlide();
+    ChEqGlide eq = ChEqGlide();
     // COMP
     float compEnv = 0.0f, compGain = 1.0f;
-    // IMAGE: the all-pass chains of the spread, and the bass mono low-passes
+    // IMAGE: the all-pass chains of the spread, WIDTH and SPREAD at the end of the last block (-1: the next block starts at the
+    // setting), and the bass mono high-pass of the side signal
     float apA[4], apB[4];
-    ChBiquadState bass[2];  // the side signal's high-pass: two sections
-    BiquadCoef bassCoef[2];
-    // Coefficients, designed again when the settings or the rate change
-    BiquadCoef filterCoef[3];
-    uint8_t filterSections = 0;
-    bool filterHp = false;
-    BiquadCoef eqCoef;
-    uint32_t designKey = 0xFFFFFFFFu;
+    float imgWidthNow = -1.0f, imgSpreadNow = -1.0f;
+    FilterGlide bass = FilterGlide();
+    // the rate and block length the glides were set up for (0: not yet)
     float designRate = 0.0f;
+    uint16_t designBlock = 0;
+    // the sound went past the strip dry (every block off): what is switched on next fades in, it does not start at once
+    bool dry = false;
     ChState() {
         memset(apA, 0, sizeof apA);
         memset(apB, 0, sizeof apB);
     }
 };
 
-inline void chReset(ChState& st_) { st_ = ChState(); memset(st_.apA, 0, sizeof st_.apA); memset(st_.apB, 0, sizeof st_.apB); }
+// The chain starts again from rest, built in place (a state is about 1.3 KB: no copy on the audio interrupt's stack).
+inline void chReset(ChState& st_) {
+    st_.~ChState();
+    new (&st_) ChState();
+}
 
 // A new note: the envelope starts again.
 inline void chTrigger(ChState& st_) {
@@ -191,36 +358,43 @@ inline void chTrigger(ChState& st_) {
     st_.envGain = 1.0f;
 }
 
-inline uint32_t chDesignKey(const ChSettings& s_) {
-    uint32_t h = 2166136261u;
-    const uint8_t v[10] = {s_.filterType, s_.filterSlope, s_.filterCutoff, s_.filterReson, s_.filterHp, s_.eqType, s_.eqFreq, s_.eqGain, s_.eqQ, s_.imgBass};
-    for (uint8_t k = 0; k < 10; k++) h = (h ^ v[k]) * 16777619u;
-    return h;
-}
+// The strip did not run for this block (every block off): the sound went past it dry.
+inline void chPassDry(ChState& st_) { st_.dry = true; }
 
-inline void chDesign(const ChSettings& s_, ChState& st_, float rate_) {
-    st_.filterSections = 0;
-    st_.filterHp = (s_.filterHp > 0);
-    if (st_.filterHp) filterDesignSection(2, chHz(s_.filterHp), 0.70710678f, rate_, st_.filterCoef[st_.filterSections++]);
-    BiquadCoef a, b;
-    const uint8_t n = filterDesign(s_.filterType, s_.filterSlope, chHz(s_.filterCutoff), chQ(s_.filterReson), rate_, a, b);
-    st_.filterCoef[st_.filterSections++] = a;
-    if (n == 2) st_.filterCoef[st_.filterSections++] = b;
-    chEqDesign(s_.eqType, chHz(s_.eqFreq), chEqDb(s_.eqGain), chQ(s_.eqQ), rate_, st_.eqCoef);
-    if (s_.imgBass > 0) filterDesign(2, 2, chBassHz(s_.imgBass), 0.70710678f, rate_, st_.bassCoef[0], st_.bassCoef[1]);  // a 24 dB Butterworth high-pass
-    st_.designKey = chDesignKey(s_);
+// Something of the chain still plays although its switch may be off: a filter or the EQ fading out.
+inline bool chBusy(const ChState& st_) { return chGlideRuns(st_.fHp) || chGlideRuns(st_.fMain) || (st_.eq.mode == CH_EQ_RUNNING) || chGlideRuns(st_.bass); }
+
+inline void chSetup(ChState& st_, float rate_, uint16_t n_) {
+    glideInit(st_.fHp, rate_, n_);
+    glideInit(st_.fMain, rate_, n_);
+    glideInit(st_.bass, rate_, n_);
+    chEqInit(st_.eq, rate_, n_);
     st_.designRate = rate_;
+    st_.designBlock = n_;
 }
 
 // Runs the strip on n_ samples in place. l_ is the layer's buffer; r_ its right channel when stereo_ is true (a stereo
 // sample), else null or a scratch buffer: the IMAGE block fills it from the mono signal. side_ is the sidechain buffer of
 // the COMP (null: the layer itself). Returns true when r_ holds the right channel afterwards (the layer was stereo, or the
-// IMAGE block made it so). A strip with every block off returns at once and leaves the buffers as they are.
+// IMAGE block made it so). A strip with every block off returns at once and leaves the buffers as they are, once what was
+// switched off has faded out (chBusy). n_ is the same every call. A strip that starts from rest (a new state) takes its settings
+// at once; after blocks that went past dry (every block off) what is switched on fades in.
 inline bool chProcess(const ChSettings& s_, ChState& st_, float* l_, float* r_, bool stereo_, const float* side_, uint16_t n_, float rate_) {
-    if ((s_.on & ((1u << CH_BLOCKS) - 1u)) == 0) return stereo_;
+    if (((s_.on & ((1u << CH_BLOCKS) - 1u)) == 0) && !chBusy(st_)) {
+        chPassDry(st_);
+        return stereo_;
+    }
     const uint8_t chans = (stereo_ && (r_ != nullptr)) ? 2 : 1;
     float* buf[2] = {l_, r_};
-    if ((st_.designKey != chDesignKey(s_)) || (st_.designRate != rate_)) chDesign(s_, st_, rate_);
+    if ((st_.designRate != rate_) || (st_.designBlock != n_)) chSetup(st_, rate_, n_);
+    if (st_.dry) {  // the sound went past dry until now: the filters start at TYPE 0 (they pass) and the EQ at 0 dB, then fade in
+        st_.dry = false;
+        FilterGlide* g[3] = {&st_.fHp, &st_.fMain, &st_.bass};
+        for (uint8_t k = 0; k < 3; k++) {
+            if (!g[k]->running) glideBlock(*g[k], 0, 1, 1000.0f, 0.70710678f, 0.0f);
+        }
+        if (st_.eq.mode == CH_EQ_FRESH) st_.eq.mode = CH_EQ_PARKED;
+    }
 
     // ENV: the ramp and the tail multiply both channels alike
     if (chOn(s_, CH_ENV)) {
@@ -241,32 +415,47 @@ inline bool chProcess(const ChSettings& s_, ChState& st_, float* l_, float* r_, 
         st_.envAttackRamp = ramp;
         st_.envGain = gain;
     }
-    // DRIVE
+    // DRIVE: the gain is ramped from the last block's to this one's, the normalisation follows it sample by sample
     if (chOn(s_, CH_DRIVE)) {
-        const float g = chDriveGain(s_.driveAmount), norm = 1.0f / chShape(g);
-        for (uint8_t c = 0; c < chans; c++) {
-            for (uint16_t i = 0; i < n_; i++) buf[c][i] = chDriveSample(st_.drive[c], finiteOrZero(buf[c][i]), g, norm);
+        const float g1 = chDriveGain(s_.driveAmount), n1 = 1.0f / chShape(g1);
+        const float g0 = (st_.driveG > 0.0f) ? st_.driveG : g1;
+        if (g0 == g1) {
+            for (uint8_t c = 0; c < chans; c++) {
+                for (uint16_t i = 0; i < n_; i++) buf[c][i] = chDriveSample(st_.drive[c], finiteOrZero(buf[c][i]), g1, n1);
+            }
+        } else {
+            const float dg = (g1 - g0) / static_cast<float>(n_);
+            for (uint8_t c = 0; c < chans; c++) {
+                float g = g0;
+                for (uint16_t i = 0; i < n_; i++) {
+                    g += dg;
+                    buf[c][i] = chDriveSample(st_.drive[c], finiteOrZero(buf[c][i]), g, 1.0f / chShape(g));
+                }
+            }
         }
+        st_.driveG = g1;
+    } else {
+        st_.driveG = 0.0f;
     }
-    // FILTER (the extra high-pass first)
-    if (chOn(s_, CH_FILTER)) {
-        for (uint8_t c = 0; c < chans; c++) {
-            for (uint16_t i = 0; i < n_; i++) {
-                float y = finiteOrZero(buf[c][i]);
-                for (uint8_t k = 0; k < st_.filterSections; k++) y = chBiquad(st_.filterCoef[k], st_.filter[c][k], y);
-                buf[c][i] = y;
+    // FILTER (the extra high-pass first): switched off, each part crossfades to the dry signal (TYPE 0 passes)
+    {
+        const bool on = chOn(s_, CH_FILTER);
+        glideBlock(st_.fHp, (on && (s_.filterHp > 0)) ? 2 : 0, 1, chHz(s_.filterHp), 0.70710678f, 0.0f);
+        glideBlock(st_.fMain, on ? s_.filterType : 0, s_.filterSlope, chHz(s_.filterCutoff), chQ(s_.filterReson), 0.0f);
+        const bool hp = chGlideRuns(st_.fHp), flt = chGlideRuns(st_.fMain);
+        if (hp || flt) {
+            for (uint8_t c = 0; c < chans; c++) {
+                for (uint16_t i = 0; i < n_; i++) buf[c][i] = finiteOrZero(buf[c][i]);
+                if (hp) glideRun(st_.fHp, c, buf[c], buf[c], n_);
+                if (flt) glideRun(st_.fMain, c, buf[c], buf[c], n_);
             }
-            for (uint8_t k = 0; k < 3; k++) {  // one bad value must not poison the history for good
-                if (!isFiniteBits(st_.filter[c][k].z1) || !isFiniteBits(st_.filter[c][k].z2)) st_.filter[c][k] = ChBiquadState();
-            }
+            chGlideSanitize(st_.fHp);
+            chGlideSanitize(st_.fMain);
         }
     }
     // EQ
-    if (chOn(s_, CH_EQ)) {
-        for (uint8_t c = 0; c < chans; c++) {
-            for (uint16_t i = 0; i < n_; i++) buf[c][i] = chBiquad(st_.eqCoef, st_.eq[c], finiteOrZero(buf[c][i]));
-            if (!isFiniteBits(st_.eq[c].z1) || !isFiniteBits(st_.eq[c].z2)) st_.eq[c] = ChBiquadState();
-        }
+    if (chEqBlock(st_.eq, chOn(s_, CH_EQ), s_.eqType, chHz(s_.eqFreq), chEqDb(s_.eqGain), chQ(s_.eqQ))) {
+        for (uint8_t c = 0; c < chans; c++) chEqRun(st_.eq, c, buf[c], n_);
     }
     // COMP
     if (chOn(s_, CH_COMP)) {
@@ -294,16 +483,23 @@ inline bool chProcess(const ChSettings& s_, ChState& st_, float* l_, float* r_, 
         }
         st_.compGain = target;
     }
-    // IMAGE: spread (a mono layer becomes a pair), then width, then bass mono
+    // IMAGE: spread (a mono layer becomes a pair), then width, then bass mono; WIDTH and SPREAD are ramped through the block
     bool stereoOut = (chans == 2);
-    if (chOn(s_, CH_IMAGE) && (r_ != nullptr)) {
+    const bool image = chOn(s_, CH_IMAGE) && (r_ != nullptr);
+    const float invN = 1.0f / static_cast<float>(n_);
+    if (image) {
         if (chans == 1) {
-            const float sp = static_cast<float>(s_.imgSpread > kChMaxIndex ? kChMaxIndex : s_.imgSpread) * 0.01f;
+            const float sp1 = static_cast<float>(s_.imgSpread > kChMaxIndex ? kChMaxIndex : s_.imgSpread) * 0.01f;
+            const float sp0 = (st_.imgSpreadNow >= 0.0f) ? st_.imgSpreadNow : sp1, dsp = (sp1 - sp0) * invN;
+            const bool all = (sp0 > 0.0f) || (sp1 > 0.0f);
+            st_.imgSpreadNow = sp1;
             static const float kA[4] = {0.13f, 0.47f, 0.72f, 0.89f}, kB[4] = {-0.21f, -0.55f, -0.78f, -0.91f};
+            float sp = sp0;
             for (uint16_t i = 0; i < n_; i++) {
+                sp += dsp;
                 const float x = finiteOrZero(l_[i]);
                 float a = x, b = x;
-                if (sp > 0.0f) {
+                if (all) {
                     for (uint8_t k = 0; k < 4; k++) {  // first-order all-passes: y = c x + z, z = x - c y
                         const float ya = kA[k] * a + st_.apA[k];
                         st_.apA[k] = a - kA[k] * ya;
@@ -321,26 +517,42 @@ inline bool chProcess(const ChSettings& s_, ChState& st_, float* l_, float* r_, 
                 memset(st_.apB, 0, sizeof st_.apB);
             }
         }
-        const float width = static_cast<float>(s_.imgWidth > kChMaxIndex ? kChMaxIndex : s_.imgWidth) * 0.02f;  // 0 .. 2
-        if (width != 1.0f) {
+        const float w1 = static_cast<float>(s_.imgWidth > kChMaxIndex ? kChMaxIndex : s_.imgWidth) * 0.02f;  // 0 .. 2
+        const float w0 = (st_.imgWidthNow >= 0.0f) ? st_.imgWidthNow : w1, dw = (w1 - w0) * invN;
+        st_.imgWidthNow = w1;
+        if ((w0 != 1.0f) || (w1 != 1.0f)) {
+            float width = w0;
             for (uint16_t i = 0; i < n_; i++) {
+                width += dw;
                 const float m = 0.5f * (l_[i] + r_[i]), sd = 0.5f * (l_[i] - r_[i]) * width;
                 l_[i] = m + sd;
                 r_[i] = m - sd;
             }
         }
-        if (s_.imgBass > 0) {
+        stereoOut = true;
+    } else {
+        st_.imgWidthNow = st_.imgSpreadNow = -1.0f;
+    }
+    // BASS MONO: the side signal's 24 dB high-pass, on a pair; set to OFF (or IMAGE off) it crossfades to the dry side
+    if (stereoOut) {
+        const bool on = image && (s_.imgBass > 0);
+        glideBlock(st_.bass, on ? 2 : 0, 2, chBassHz(on ? s_.imgBass : 1), 0.70710678f, 0.0f);
+        if (chGlideRuns(st_.bass)) {
+            for (uint16_t i = 0; i < n_; i++) {  // the middle in l_, the side in r_ for the filter
+                const float m = 0.5f * (l_[i] + r_[i]), sd = 0.5f * (l_[i] - r_[i]);
+                l_[i] = m;
+                r_[i] = finiteOrZero(sd);
+            }
+            glideRun(st_.bass, 0, r_, r_, n_);
             for (uint16_t i = 0; i < n_; i++) {
-                const float m = 0.5f * (l_[i] + r_[i]);
-                const float sd = chBiquad(st_.bassCoef[1], st_.bass[1], chBiquad(st_.bassCoef[0], st_.bass[0], 0.5f * (l_[i] - r_[i])));
+                const float m = l_[i], sd = r_[i];
                 l_[i] = m + sd;
                 r_[i] = m - sd;
             }
-            for (uint8_t k = 0; k < 2; k++) {
-                if (!isFiniteBits(st_.bass[k].z1) || !isFiniteBits(st_.bass[k].z2)) st_.bass[k] = ChBiquadState();
-            }
+            chGlideSanitize(st_.bass);
         }
-        stereoOut = true;
+    } else {
+        st_.bass.running = false;  // no pair: nothing to fade, the next pair starts at its setting
     }
     // A last guard: nothing that is not a number leaves the strip.
     const uint8_t outChans = stereoOut ? 2 : 1;

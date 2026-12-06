@@ -286,6 +286,7 @@ void Controller::initialize() {
     filter_reset(1);
     lpf[0].initialize(true, 8500, 0.00, 1.00);  // Primary anti-aliasing/tone LPF
     lpf[1].initialize(true, 8500, 0.00, 1.00);
+    masterOutInit(masterOut, AUDIO_SAMPLE_RATE);  // LIMITER and MUTE (MasterOut.h)
 
     // Set initial Delay settings (Dry/Wet) for clean signal startup
     effect_setEData(0, EF_DELAY, kInitialDelayDry);
@@ -4212,6 +4213,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_REVERB_X2:
         case ENC_REVERB_X3:
         case ENC_REVERB_X4:
+        case ENC_REVERB_LOWCUT:
             reverb_pageStep(encoder[encoderNum_].function, true);
             break;
 
@@ -4915,6 +4917,7 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_REVERB_X2:
         case ENC_REVERB_X3:
         case ENC_REVERB_X4:
+        case ENC_REVERB_LOWCUT:
             reverb_pageStep(encoder[encoderNum_].function, false);
             break;
 
@@ -7249,7 +7252,7 @@ void Controller::file_readNotes(const char* fileName_) {
     memset(apanLfo, 0, sizeof apanLfo);  // and without an APN block no LFO is on a pan or on the balance
     effect[0].delay.boost = effect[1].delay.boost = 0.0f;  // an echo pushed past 100 % with the X-Y pad is back to its song's feedback
     if (f_open(&sd.file, fileName_, FA_READ) != FR_OK) {
-        reverb_endLoad(false, REVERB_ROOM, nullptr);  // no block to read: the ROOM of the body
+        reverb_endLoad(false, REVERB_ROOM, nullptr, 0);  // no block to read: the ROOM of the body, LOW CUT OFF
         return;
     }
     uint8_t buffer[kNoteHeaderSize + 64 * kNoteEntrySize];
@@ -7257,6 +7260,7 @@ void Controller::file_readNotes(const char* fileName_) {
     bool rvbRead = false;  // the RVB block follows the APN block (ReverbTypes.h): the reverb type and each type's settings
     uint8_t rvbType = REVERB_ROOM;
     ReverbSet rvbSets[kReverbTypeCount];
+    uint8_t rvxLowCut = 0;  // the RVX block follows the RVB block (ReverbInput.h): LOW CUT; OFF without it
     if ((f_lseek(&sd.file, strlen(kFileRef) + kFileByteSize + 3 + kChainFileSize) == FR_OK) &&
         (f_read(&sd.file, buffer, kNoteHeaderSize, &got) == FR_OK)) {
         int32_t remaining = noteReadHeader(buffer, static_cast<uint16_t>(got));
@@ -7356,6 +7360,11 @@ void Controller::file_readNotes(const char* fileName_) {
                                                                 uint8_t rvbData[kReverbFileSize] = {0};
                                                                 UINT rvbGot = 0;
                                                                 if (f_read(&sd.file, rvbData, kReverbFileSize, &rvbGot) == FR_OK) rvbRead = reverbReadBlock(rvbType, rvbSets, rvbData, static_cast<uint16_t>(rvbGot));
+                                                                if (rvbGot == kReverbFileSize) {
+                                                                    uint8_t rvxData[kReverbInputFileSize] = {0};
+                                                                    UINT rvxGot = 0;
+                                                                    if (f_read(&sd.file, rvxData, kReverbInputFileSize, &rvxGot) == FR_OK) reverbInputReadBlock(rvxLowCut, rvxData, static_cast<uint16_t>(rvxGot));
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -7372,7 +7381,7 @@ void Controller::file_readNotes(const char* fileName_) {
         }
     }
     f_close(&sd.file);
-    reverb_endLoad(rvbRead, rvbType, rvbSets);  // a song without the block has the ROOM of its body
+    reverb_endLoad(rvbRead, rvbType, rvbSets, rvxLowCut);  // a song without the block has the ROOM of its body
 }
 
 uint32_t Controller::file_dubCrc(uint32_t crc_) {
@@ -7501,6 +7510,10 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t rvbData[kReverbFileSize];
             reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);
             out.write(rvbData, kReverbFileSize);
+            // and the RVX block after the RVB block (ReverbInput.h): LOW CUT
+            uint8_t rvxData[kReverbInputFileSize];
+            reverbInputWriteBlock(reverb.lowCut, rvxData);
+            out.write(rvxData, kReverbInputFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -7679,6 +7692,7 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                 uint8_t kitReverbType = REVERB_ROOM;      // the RVB block follows the LPW block (ReverbTypes.h): the reverb type and each type's settings
                 ReverbSet kitReverbSets[kReverbTypeCount];
                 bool kitReverbRead = false;
+                uint8_t kitLowCut = 0;                     // the RVX block follows the RVB block (ReverbInput.h): LOW CUT; OFF without it
                 {
                     uint8_t chnData[kChFileSize];
                     char eofRead[3] = {0, 0, 0};
@@ -7693,6 +7707,11 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                                 uint8_t rvbData[kReverbFileSize] = {0};
                                 UINT rvbGot = 0;
                                 if (f_read(&sd.file, rvbData, kReverbFileSize, &rvbGot) == FR_OK) kitReverbRead = reverbReadBlock(kitReverbType, kitReverbSets, rvbData, static_cast<uint16_t>(rvbGot));
+                                if (rvbGot == kReverbFileSize) {
+                                    uint8_t rvxData[kReverbInputFileSize] = {0};
+                                    UINT rvxGot = 0;
+                                    if (f_read(&sd.file, rvxData, kReverbInputFileSize, &rvxGot) == FR_OK) reverbInputReadBlock(kitLowCut, rvxData, static_cast<uint16_t>(rvxGot));
+                                }
                             }
                         }
                     }
@@ -7772,7 +7791,7 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                     reverb_setSurround(data[172]);
                     reverb_setDry(data[173]);
                     reverb_setWet(data[174]);
-                    reverb_endLoad(kitReverbRead, kitReverbType, kitReverbSets);  // the RVB block after the LPW block, if the kit has one
+                    reverb_endLoad(kitReverbRead, kitReverbType, kitReverbSets, kitLowCut);  // the RVB block after the LPW block, if the kit has one
 
                     // Module destinations (Routing.h); files without them get the default chain.
                     routing_setPatch(reinterpret_cast<const uint8_t*>(data));
@@ -8187,6 +8206,10 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
             uint8_t rvbData[kReverbFileSize];
             reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);
             out.write(rvbData, kReverbFileSize);
+            // and the RVX block after the RVB block (ReverbInput.h): LOW CUT
+            uint8_t rvxData[kReverbInputFileSize];
+            reverbInputWriteBlock(reverb.lowCut, rvxData);
+            out.write(rvxData, kReverbInputFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -12718,20 +12741,29 @@ void Controller::lcd_drawReverbPage2() {
     lcd.clearRect(kMenuNumX, kMenuNumY, 7, 9);
     lcd.drawText("2", 1, kMenuNumX, kMenuNumY);  // the page, where a layer menu shows its layer
     for (uint8_t f = 0; f < 8; f++) {
-        const char* header = (f == 0) ? "TYPE      " : ((f <= kReverbExtras) ? reverbExtraHeader(reverb.type, static_cast<uint8_t>(f - 1)) : "");
-        const bool used = (f == 0) || ((f <= kReverbExtras) && ((f - 1) < reverbExtraCount(reverb.type)));
+        const bool lowCut = (f == kReverbPage2LowCut);
+        const char* header = (f == 0) ? "TYPE      " : (lowCut ? "LOW CUT   " : ((f <= kReverbExtras) ? reverbExtraHeader(reverb.type, static_cast<uint8_t>(f - 1)) : ""));
+        const bool used = (f == 0) || lowCut || ((f <= kReverbExtras) && ((f - 1) < reverbExtraCount(reverb.type)));
         lcd_setMenuHeaderState(CYAN);
         lcd.drawText(used ? header : "          ", kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
-        lcd_setMenuSignState(CYAN);
-        lcd.drawText((used && (f > 0)) ? "  %" : "   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+        if (!lowCut) {  // LOW CUT's unit goes with its value (OFF, HZ or KHZ)
+            lcd_setMenuSignState(CYAN);
+            lcd.drawText((used && (f > 0)) ? "  %" : "   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+        }
         lcd_drawReverb_P2Data(f);
     }
 }
 
 void Controller::lcd_drawReverb_P2Data(uint8_t field_) {
-    /// @brief Draws one value of REVERB page 2 (0 the type, 1 to 4 the extra settings; a setting the type does not have stays blank).
+    /// @brief Draws one value of REVERB page 2 (0 the type, 1 to 4 the extra settings, a setting the type does not have stays blank;
+    /// 5 LOW CUT with its unit).
     char text[kMenuDataTextSize + 1];
-    if (field_ == 0) {
+    if (field_ == kReverbPage2LowCut) {
+        const uint8_t v = (reverb.lowCut <= kReverbLowCutMax) ? reverb.lowCut : 0;
+        lcd_setMenuSignState(CYAN);
+        lcd.drawText((v == 0) ? "   " : ((kFilterFrequencyDataLibrary[v].data < 1000) ? " HZ" : "KHZ"), kMenuSignTextSize, kMenuSignBoxX[field_], kMenuSignBoxY[field_]);
+        snprintf(text, sizeof text, "%s", (v == 0) ? "       OFF" : kFilterFrequencyDataLibrary[v].nameLongR);
+    } else if (field_ == 0) {
         snprintf(text, sizeof text, "%s", reverbTypeName(reverb.type));
     } else if ((field_ <= kReverbExtras) && ((field_ - 1) < reverbExtraCount(reverb.type))) {
         snprintf(text, sizeof text, "%10u", static_cast<unsigned>(reverb.x[field_ - 1]));
@@ -18070,39 +18102,21 @@ void Controller::filter_setActive(uint8_t filterNum_, bool active_) {
 }
 
 void Controller::filter_setType(uint8_t filterNum_, uint8_t type_) {
-    /// @brief Sets filter type and applies transition path when filter is active.
+    /// @brief Sets the filter type. Since V1.23 the audio path crossfades from the old type to the new one
+    /// (FilterGlide.h); before, the filter faded to the dry signal and back.
     if (type_ > kMaxFilterType) return;  // a value from a damaged or newer file would index the coefficient tables
 
     Filter& filter_ = filter[filterNum_];
+    filter_.type = type_;
+    filter_.calculateCoef();
+    if (loadAction) return;
 
-    // 1. TRANSITION GUARD
-    // Ignore requests while a previous filter transition is still active.
-    if (!filter[filterNum_].genTransition.active) {
-        if (loadAction) {
-            // 2. LOAD-TIME DIRECT APPLY
-            // During load workflow, apply type immediately without transition.
-            filter_.type = type_;
-            filter_.calculateCoef();
-        } else {
-            // 3. RUNTIME TYPE APPLY
-            // Active filter uses type transition; inactive filter updates coefficients directly.
-            if (filter_.active) {
-                filter_genTransition(filterNum_, FIL_MODE_TYPE, filter_.active, filter_.active, filter_.type, type_);
-                filter_.type = type_;
-            } else {
-                filter_.type = type_;
-                filter_.calculateCoef();
-            }
-
-            // 4. UI & GLOBAL REFRESH
-            // Refresh Filter tab data (if visible) and global summary field.
-            if ((((menu == FILTER_0_MENU) && (filterNum_ == 0)) || ((menu == FILTER_1_MENU) && (filterNum_ == 1))))
-                lcd_drawFilter_TypeData(filterNum_);
-            EncoderFunc function;
-            (filterNum_ == 0) ? function = ENC_FILTER_0_TYPE : function = ENC_FILTER_1_TYPE;
-            lcd_updateGlobalMenuData(function);
-        }
-    }
+    // UI & GLOBAL REFRESH: the Filter tab (if visible) and the global summary field.
+    if ((((menu == FILTER_0_MENU) && (filterNum_ == 0)) || ((menu == FILTER_1_MENU) && (filterNum_ == 1))))
+        lcd_drawFilter_TypeData(filterNum_);
+    EncoderFunc function;
+    (filterNum_ == 0) ? function = ENC_FILTER_0_TYPE : function = ENC_FILTER_1_TYPE;
+    lcd_updateGlobalMenuData(function);
 }
 
 void Controller::filter_setSlope(uint8_t filterNum_, uint8_t slope_) {
@@ -19817,6 +19831,7 @@ void Controller::reverb_reset() {
     reverb_setDamping(kInitialReverbDamping);
     reverb_setPreDelay(kInitialReverbPreDelay);
     reverb_setSurround(kInitialReverbSurround);
+    reverb_setLowCut(0);
     reverb_setDry(kInitialReverbDry);
     reverb_setWet(kInitialReverbWet);
 }
@@ -19825,8 +19840,8 @@ void Controller::reverb_menuRight() {
     /// @brief Advances Reverb menu tab to the right with wrap-around.
 
     // 1. TAB STATE UPDATE
-    // Advance tab index and wrap to first tab at upper boundary (page 2 has the type and four settings).
-    const uint8_t lastTab = (reverbPage == 1) ? kReverbExtras : kMaxMenu8Tab;
+    // Advance tab index and wrap to first tab at upper boundary (page 2 has the type, four settings and LOW CUT).
+    const uint8_t lastTab = (reverbPage == 1) ? kReverbPage2LastTab : kMaxMenu8Tab;
     preMenuTab = menuTab;
     menuTab = (menuTab < lastTab) ? (menuTab + 1) : kMinMenu8Tab;
 
@@ -19839,8 +19854,8 @@ void Controller::reverb_menuLeft() {
     /// @brief Moves Reverb menu tab to the left with wrap-around.
 
     // 1. TAB STATE UPDATE
-    // Decrement tab index and wrap to last tab at lower boundary (page 2 has the type and four settings).
-    const uint8_t lastTab = (reverbPage == 1) ? kReverbExtras : kMaxMenu8Tab;
+    // Decrement tab index and wrap to last tab at lower boundary (page 2 has the type, four settings and LOW CUT).
+    const uint8_t lastTab = (reverbPage == 1) ? kReverbPage2LastTab : kMaxMenu8Tab;
     preMenuTab = menuTab;
     menuTab = (menuTab > kMinMenu8Tab) ? (menuTab - 1) : lastTab;
 
@@ -20026,78 +20041,33 @@ void Controller::reverb_setDamping(uint8_t damping_) {
 }
 
 void Controller::reverb_setPreDelay(uint8_t preDelay_) {
-    /// @brief Sets reverb pre-delay and applies transition path when reverb is active.
+    /// @brief Sets reverb pre-delay. The audio path crossfades from the old delay to the new one (20 ms, ReverbInput.h, V1.23);
+    /// until V1.22 the whole reverb faded out and back in (about a second) and changes were ignored during any reverb fade.
+    if ((preDelay_ < kMinReverbPreDelay) || (preDelay_ > kMaxReverbPreDelay)) return;
+    reverb.preDelay = preDelay_;
+    reverb.setPreDelay(kReverbPreDelayDataLibrary[preDelay_].data);
+    if (loadAction) return;
+    if (menu == REVERB_MENU) lcd_drawReverb_PreDelayData();
+    lcd_updateGlobalMenuData(ENC_REVERB_PREDELAY);
+}
 
-    // 1. INPUT VALIDATION
-    // Accept only values inside configured pre-delay limits.
-    if ((preDelay_ >= kMinReverbPreDelay) && (preDelay_ <= kMaxReverbPreDelay)) {
-        // 2. TRANSITION GUARD
-        // Ignore requests while a previous reverb transition is still active.
-        if ((!reverb.genTransition.active)) {
-            if (loadAction) {
-                // 3. LOAD-TIME DIRECT APPLY
-                // During load workflow, apply value immediately without transition.
-                reverb.preDelay = preDelay_;
-                reverb.setPreDelay(kReverbPreDelayDataLibrary[preDelay_].data);
-            } else {
-                // 4. RUNTIME APPLY MODE
-                // Active reverb uses transition; inactive reverb updates directly.
-                if (reverb.active) {
-                    reverb.preDelay = preDelay_;
-                    reverb_genTransition(REV_MODE_PREDELAY, reverb.active, reverb.active);
-                } else {
-                    reverb.preDelay = preDelay_;
-                    reverb.setPreDelay(kReverbPreDelayDataLibrary[preDelay_].data);
-                }
-
-                // 5. UI & GLOBAL REFRESH
-                // Refresh Reverb tab data (if visible) and global summary field.
-                if (menu == REVERB_MENU) lcd_drawReverb_PreDelayData();
-                lcd_updateGlobalMenuData(ENC_REVERB_PREDELAY);
-            }
-        }
-    }
+void Controller::reverb_setLowCut(uint8_t lowCut_) {
+    /// @brief Sets LOW CUT (REVERB page 2, V1.23): the high-pass on the reverb's input for every type, 0 OFF or 20 Hz to 1 kHz.
+    /// The audio path glides to it (ReverbInput.h); the dry signal is not touched.
+    if (lowCut_ > kReverbLowCutMax) return;
+    reverb.lowCut = lowCut_;
+    if ((menu == REVERB_MENU) && (reverbPage == 1)) lcd_drawReverb_P2Data(kReverbPage2LowCut);
 }
 
 void Controller::reverb_setSurround(uint8_t surround_) {
-    /// @brief Sets reverb surround amount and applies transition path when reverb is active.
-
-    // 1. INPUT VALIDATION
-    // Accept only values inside configured surround limits.
-    if ((surround_ >= kMinReverbSurround) && (surround_ <= kMaxReverbSurround)) {
-        // 1b. SPRING AND SPACE: SURROUND is their width, read by the audio path at once (no delay to change, nothing to fade)
-        if (reverb.type != REVERB_ROOM) {
-            reverb.surround = surround_;
-            if (menu == REVERB_MENU) lcd_drawReverb_SurroundData();
-            lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
-            return;
-        }
-        // 2. TRANSITION GUARD
-        // Ignore requests while a previous reverb transition is still active.
-        if ((!reverb.genTransition.active)) {
-            if (loadAction) {
-                // 3. LOAD-TIME DIRECT APPLY
-                // During load workflow, apply value immediately without transition.
-                reverb.surround = surround_;
-                reverb.setSurround(kReverbSurroundDataLibrary[surround_].data);
-            } else {
-                // 4. RUNTIME APPLY MODE
-                // Active reverb uses transition; inactive reverb updates directly.
-                if (reverb.active) {
-                    reverb.surround = surround_;
-                    reverb_genTransition(REV_MODE_SURROUND, reverb.active, reverb.active);
-                } else {
-                    reverb.surround = surround_;
-                    reverb.setSurround(kReverbSurroundDataLibrary[surround_].data);
-                }
-
-                // 5. UI & GLOBAL REFRESH
-                // Refresh Reverb tab data (if visible) and global summary field.
-                if (menu == REVERB_MENU) lcd_drawReverb_SurroundData();
-                lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
-            }
-        }
-    }
+    /// @brief Sets reverb surround. ROOM: the delay of the right channel, which the audio path crossfades to (20 ms, V1.23; until
+    /// V1.22 the reverb faded out and back). SPRING and SPACE: their width, read by the audio path at once.
+    if ((surround_ < kMinReverbSurround) || (surround_ > kMaxReverbSurround)) return;
+    reverb.surround = surround_;
+    if (reverb.type == REVERB_ROOM) reverb.setSurround(kReverbSurroundDataLibrary[surround_].data);
+    if (loadAction && (reverb.type == REVERB_ROOM)) return;
+    if (menu == REVERB_MENU) lcd_drawReverb_SurroundData();
+    lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
 }
 
 void Controller::reverb_setDry(uint8_t dry_) {
@@ -20351,6 +20321,12 @@ void Controller::reverb_pageStep(EncoderFunc function_, bool up_) {
         reverb_setType(up_ ? static_cast<uint8_t>((t + 1) % kReverbTypeCount) : static_cast<uint8_t>((t + kReverbTypeCount - 1) % kReverbTypeCount));
         return;
     }
+    if (function_ == ENC_REVERB_LOWCUT) {
+        const uint8_t v = reverb.lowCut;
+        if (up_ && (v < kReverbLowCutMax)) reverb_setLowCut(static_cast<uint8_t>(v + 1));
+        if (!up_ && (v > 0)) reverb_setLowCut(static_cast<uint8_t>(v - 1));
+        return;
+    }
     if ((function_ < ENC_REVERB_X1) || (function_ > ENC_REVERB_X4)) return;
     const uint8_t i = static_cast<uint8_t>(function_ - ENC_REVERB_X1);
     if (i >= reverbExtraCount(reverb.type)) return;  // a setting this type does not have
@@ -20363,12 +20339,14 @@ void Controller::reverb_beginLoad() {
     /// @brief A song or a kit starts from the ROOM and the other types' defaults; the bytes 167 to 174 of its body (the ROOM's settings,
     /// as older firmware writes them) come next, and the RVB block, if it has one, after them (reverb_endLoad).
     reverb.resetTypes();
+    reverb.lowCut = 0;
 }
 
-void Controller::reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount]) {
+void Controller::reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount], uint8_t lowCut_) {
     /// @brief The RVB block of a song or a kit, if it had one: the type shown and each type's own settings. The engine follows in the audio
-    /// path when the type is another one, else it is given the settings now.
+    /// path when the type is another one, else it is given the settings now. lowCut_: the RVX block's LOW CUT (0, OFF, without it).
     if (haveBlock_) reverb.loadAll(type_, sets_);
+    reverb.lowCut = (lowCut_ <= kReverbLowCutMax) ? lowCut_ : 0;
     reverb.applyEngine();
     if (menu == REVERB_MENU) lcd_drawReverbMenu();
     lcd_updateGlobalMenuData(ENC_REVERB_SIZE);
@@ -21198,7 +21176,10 @@ uint32_t Controller::file_genCrc(uint32_t crc_) {
     apanWriteBlock(apanLfo, apnData);  // and the LFOs on the pans and on the balance
     uint8_t rvbData[kReverbFileSize];
     reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);  // and the reverb type and each type's settings
-    return autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize), rvbData, kReverbFileSize);
+    uint8_t rvxData[kReverbInputFileSize];
+    reverbInputWriteBlock(reverb.lowCut, rvxData);  // and LOW CUT
+    const uint32_t crc = autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize), rvbData, kReverbFileSize);
+    return autosaveCrc32(crc, rvxData, kReverbInputFileSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -29252,9 +29233,13 @@ void Controller::processAudioReceive(uint32_t* inputBuffer_) {
     (void)lpfState2;                              // unused in the one-pole configuration
     static float env = 0.0f, gateGain = 0.0f;     // expander state
     static uint32_t holdCounter = 0;
+    static float muteGain = 0.0f;                 // MUTE fades over 7 blocks (5 ms) both ways (V1.23; it cut at once)
+    static float lastVol = 0.0f;                  // LI-VOL x master volume at the end of the last block (ramped, V1.23)
 
-    if (mixer.liMute) {
-        // Clear the filter and expander state too. Leaving it stale means the next enable
+    const float muteStart = muteGain;
+    muteGain = mixer.liMute ? fmaxf(muteGain - (1.0f / 7.0f), 0.0f) : fminf(muteGain + (1.0f / 7.0f), 1.0f);
+    if (mixer.liMute && (muteStart <= 0.0f)) {
+        // Shut: clear the filter and expander state too. Leaving it stale means the next enable
         // rings the dc blocker and can start with the expander already open.
         memset(audioReceive, 0, I2S_BLOCK_SIZE * sizeof(float));
         dcX1 = 0.0f;
@@ -29264,16 +29249,25 @@ void Controller::processAudioReceive(uint32_t* inputBuffer_) {
         env = 0.0f;
         gateGain = 0.0f;
         holdCounter = 0;
+        lastVol = mixer.masterVolumeFloat * kMixerLiVolumeDataLibrary[mixer.liVolume].data;
         return;
     }
-    const float currentVol = mixer.masterVolumeFloat * kMixerLiVolumeDataLibrary[mixer.liVolume].data;
+    const float muteStep = (muteGain - muteStart) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+    float mute = muteStart;
+    // A step of LI-VOL or of the master volume was a step of gain on a running signal: ramped through the block.
+    const float targetVol = mixer.masterVolumeFloat * kMixerLiVolumeDataLibrary[mixer.liVolume].data;
+    const float volStep = (targetVol - lastVol) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+    float currentVol = lastVol;
+    lastVol = targetVol;
     for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
         int32_t rawL = static_cast<int32_t>(inputBuffer_[i * 2]);
         int32_t rawR = static_cast<int32_t>(inputBuffer_[i * 2 + 1]);
         float rawSignal = (static_cast<float>(rawL) + static_cast<float>(rawR)) * LINE_IN_INPUT_SCALE;
+        currentVol += volStep;
+        mute += muteStep;
 
-        // stage 0: dc blocker (high-pass filter at ~5hz)
-        float signal = rawSignal - dcX1 + (0.995f * dcY1);
+        // stage 0: dc blocker, a high-pass at about 5 Hz (the pole was 0.995 until V1.22: 35 Hz, the input lost its bass)
+        float signal = rawSignal - dcX1 + (0.99929f * dcY1);
         dcX1 = rawSignal;
         dcY1 = signal;
 
@@ -29317,7 +29311,7 @@ void Controller::processAudioReceive(uint32_t* inputBuffer_) {
         gateGain = 1.0f;
 #endif
 
-        float out = signal * gateGain * currentVol;
+        float out = signal * gateGain * currentVol * mute;
         audioReceive[i] = clamp(out, -1.0f, 1.0f);
     }
 }
@@ -29877,17 +29871,27 @@ void Controller::processAudioEq() {
 void Controller::processAudioFilter(uint8_t filterNum_) {
     /// @brief Processes one filter node's routed input (audioFilter[filterNum_]) in place.
     ///        A filter that is off leaves the buffer untouched, so it passes the signal through.
+    ///        V1.23: the cutoff, Q and DRIVE glide and TYPE / SLOPE changes crossfade (FilterGlide.h).
     Filter& filter_ = filter[filterNum_];
     if ((filter_.active) || (filter_.genTransition.active)) {
         float* buffer = audioFilter[filterNum_];
         float* bufferR = stereoDsp.nodeR[1 + filterNum_];
+        glideBlock(filter_.glide, filter_.type, filter_.slope, filter_.audioHz, filter_.audioQ, static_cast<float>(filter_.drive));
+        float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE];
+        glideRun(filter_.glide, 0, buffer, wetL, I2S_BLOCK_SIZE);
+        glideRun(filter_.glide, 1, bufferR, wetR, I2S_BLOCK_SIZE);
+        const bool fading = filter_.genTransition.active;
+        const float wet = fading ? filter_.genTransition.activeWet : filter_.wetFloat;
+        const float dry = fading ? filter_.genTransition.activeDry : filter_.dryFloat;
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
-            buffer[i] = processAudioFilterHelper(filterNum_, 0, buffer[i]);
-            bufferR[i] = processAudioFilterHelper(filterNum_, 1, bufferR[i]);
+            buffer[i] = (wetL[i] * wet) + (buffer[i] * dry);
+            bufferR[i] = (wetR[i] * wet) + (bufferR[i] * dry);
         }
-        // One NaN or infinity in the history is fed back for good and the route stays silent: clear what is bad (once per block).
-        historySanitize(&filter_.state[0].x1, 8);
-        historySanitize(&filter_.state[1].x1, 8);
+        // One NaN or infinity in the states is fed back for good and the route stays silent: clear what is bad (once per block).
+        historySanitize(&filter_.glide.ch[0].s1.ic1, 10);
+        historySanitize(&filter_.glide.oldCh[0].s1.ic1, 10);
+    } else {
+        filter_.glide.running = false;  // switched on again: it starts at its settings, with clear states
     }
 }
 
@@ -29958,10 +29962,18 @@ void Controller::processAudioReverb() {
             return fade;
         };
 
-        // Cache parameters locally for faster access during the sample loop
-        float cFB = reverb.combFeedback;
-        float cD1 = reverb.combDecay1;
-        float cD2 = reverb.combDecay2;
+        // The reverb's input, all types (ReverbInput.h, V1.23): the mid signal (L+R)/2 through LOW CUT (the dry keeps it as it was),
+        // then the pre-delay, which crossfades to a new PREDELAY (20 ms; until V1.22 the whole reverb faded out and back, about a second).
+        float monoIn[I2S_BLOCK_SIZE], revIn[I2S_BLOCK_SIZE];
+        for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) revIn[i] = monoIn[i] = 0.5f * (audioReverb_L[i] + audioReverb_R[i]);
+        const uint8_t lowCut = (reverb.lowCut <= kReverbLowCutMax) ? reverb.lowCut : 0;
+        reverbLowCutRun(reverb.lowCutDsp, (lowCut > 0) ? static_cast<float>(kFilterFrequencyDataLibrary[lowCut].data) : 0.0f, revIn, I2S_BLOCK_SIZE);
+        reverbTapBlock(reverb.preTap, reverb.preDelay_lag, reverb.kPreDelayBufferSize);
+        for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+            // anti-denormal offset after LOW CUT (a high-pass would take it away), so the tails never reach denormal numbers
+            revIn[i] = finiteOrZero(reverbTapRun(reverb.preTap, reverb.preDelayBuffer, reverb.kPreDelayBufferSize, reverb.preDelay_recordInterval, revIn[i] + REVERB_ANTI_DENORMAL));
+        }
+
         float apFB = reverb.apassFeedback;
 
         // Pre-calculate scaler for comb filter inputs to prevent clipping
@@ -29972,16 +29984,12 @@ void Controller::processAudioReverb() {
         const float revDry = (reverb.genTransition.active ? ((reverb.dryFloat * reverb.genTransition.activeWet) + reverb.genTransition.activeDry) : reverb.dryFloat) * fxDryScale;
         if (reverb.engineType != REVERB_ROOM) {
             // SPRING or SPACE (ReverbTypes.h): the engine gives a stereo pair of its own; SURROUND is its width (the side signal's share).
-            float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE], dryIn[I2S_BLOCK_SIZE];
+            float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE];
+            const float* dryIn = monoIn;
             const bool spring = (reverb.engineType == REVERB_SPRING);
             const float outScale = reverbOutScale(reverb.engineType);
             for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
-                const float inputSample = 0.5f * (audioReverb_L[i] + audioReverb_R[i]) + REVERB_ANTI_DENORMAL;
-                dryIn[i] = inputSample;
-                reverb.preDelayBuffer[reverb.preDelay_recordInterval] = inputSample;
-                const float reverbInput = finiteOrZero(reverb.preDelayBuffer[reverb.preDelay_playInterval]);
-                if (++reverb.preDelay_playInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_playInterval = 0;
-                if (++reverb.preDelay_recordInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_recordInterval = 0;
+                const float reverbInput = revIn[i];
                 float l, r;
                 if (spring) {
                     reverb.spring.process(reverbInput, l, r);
@@ -30014,20 +30022,25 @@ void Controller::processAudioReverb() {
             reverb.typeFade = fade;
             return;
         }
+        // The ROOM's comb coefficients glide to the ones set (SIZE, DECAY, DAMPING: 30 ms, V1.23), ramped through the block; the
+        // right channel's delay (SURROUND) crossfades to a new one (20 ms) instead of fading the reverb out and back.
+        const float fb0 = reverb.runFeedback, d10 = reverb.runDecay1;
+        reverb.runFeedback = reverbGlide(fb0, reverb.combFeedback, reverb.roomGlide);
+        reverb.runDecay1 = reverbGlide(d10, reverb.combDecay1, reverb.roomGlide);
+        const float dFB = (reverb.runFeedback - fb0) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+        const float dD1 = (reverb.runDecay1 - d10) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
+        float cFB = fb0, cD1 = d10;
+        reverbTapBlock(reverb.surTap, reverb.surround_lag, reverb.kSurroundBufferSize);
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
             const float inL = audioReverb_L[i], inR = audioReverb_R[i];
-            float inputSample = 0.5f * (inL + inR);
+            const float inputSample = monoIn[i];
             const float side = 0.5f * (inL - inR) * revDry;
+            cFB += dFB;
+            cD1 += dD1;
+            const float cD2 = 1.0f - cD1;
 
-            // Apply anti-denormal noise to prevent CPU spikes on low signals
-            inputSample += REVERB_ANTI_DENORMAL;
-
-            // 3.1 PRE-DELAY PROCESSING
-            reverb.preDelayBuffer[reverb.preDelay_recordInterval] = inputSample;
-            float reverbInput = reverb.preDelayBuffer[reverb.preDelay_playInterval];
-
-            if (++reverb.preDelay_playInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_playInterval = 0;
-            if (++reverb.preDelay_recordInterval >= reverb.kPreDelayBufferSize) reverb.preDelay_recordInterval = 0;
+            // 3.1 PRE-DELAY: done for the block above (LOW CUT, then the delay line)
+            const float reverbInput = revIn[i];
 
             // 3.2 COMB FILTERS (Parallel)
             float inputComb = reverbInput * kCombInputScale;
@@ -30061,25 +30074,20 @@ void Controller::processAudioReverb() {
             // Handle Parameter Transitions
             if (reverb.genTransition.active) {
                 finalReverb = (mixedSignal * reverb.genTransition.activeWet) + (inputSample * reverb.genTransition.activeDry * fxDryScale);  // the dry of a transition is off in DUB too
-                reverb.surroundBuffer[reverb.surround_recordInterval] = finalReverb;
+                const float delayed = reverbTapRun(reverb.surTap, reverb.surroundBuffer, reverb.kSurroundBufferSize, reverb.surround_recordInterval, finalReverb);
 
                 if ((reverb.genTransition.mode == REV_MODE_ACTIVE) || (reverb.genTransition.mode == REV_MODE_SURROUND)) {
                     outL = finalReverb;
-                    outR = (reverb.surroundBuffer[reverb.surround_playInterval] * reverb.genTransition.activeWet) + (finalReverb * reverb.genTransition.activeDry);
+                    outR = (delayed * reverb.genTransition.activeWet) + (finalReverb * reverb.genTransition.activeDry);
                 } else {
                     outL = finalReverb;
-                    outR = reverb.surroundBuffer[reverb.surround_playInterval];
+                    outR = delayed;
                 }
             } else {
                 finalReverb = mixedSignal;
-                reverb.surroundBuffer[reverb.surround_recordInterval] = finalReverb;
                 outL = finalReverb;
-                outR = reverb.surroundBuffer[reverb.surround_playInterval];
+                outR = reverbTapRun(reverb.surTap, reverb.surroundBuffer, reverb.kSurroundBufferSize, reverb.surround_recordInterval, finalReverb);
             }
-
-            // Update surround circular buffer indices
-            if (++reverb.surround_playInterval >= reverb.kSurroundBufferSize) reverb.surround_playInterval = 0;
-            if (++reverb.surround_recordInterval >= reverb.kSurroundBufferSize) reverb.surround_recordInterval = 0;
 
             // Final block output write
             audioReverb_L[i] = outL + side;
@@ -30088,28 +30096,21 @@ void Controller::processAudioReverb() {
         reverb.typeFade = fade;
     } else {
         // Bypass mode: the reverb is off and leaves the pair it got unchanged (the router fills both
-        // channels; copying the left into the right would undo every pan).
+        // channels; copying the left into the right would undo every pan). LOW CUT starts again from rest.
+        reverb.lowCutDsp.s = GlideSvfState();
     }
 }
 
 void Controller::processAudioSend(uint32_t* outputBuffer) {
-    /// @brief Takes the routed master pair (audioSend_L/R), applies master volume and LPF, and performs final output processing including soft clipping and peak detection.
+    /// @brief Takes the routed master pair (audioSend_L/R), applies master volume and LPF, measures the peaks, and
+    /// hands the block to the LIMITER and MUTE stage (MasterOut.h, V1.23), which plays the previous block.
 
-    // 1. MASTER MUTE CHECK
-    // Output silence and return when master mute is enabled.
-    if (mixer.masterMute) {
-        memset(outputBuffer, 0, I2S_BLOCK_SIZE * I2S_CHANNEL_COUNT * sizeof(uint32_t));
-        return;
-    }
-
-    // 2. FINAL OUTPUT FORMATTING
-    // Apply gain/LPF/peak/clipping and write interleaved I2S samples.
-    // LIMITER (mixer, -10 to +0 dB) is the output ceiling: the soft-knee clip is scaled to it.
-    // At +0 dB (the default) the output is exactly what it was before LIMITER did anything.
+    // LIMITER (mixer, -10 to +0 dB) is the ceiling of the look-ahead limiter. Until V1.22 it scaled the soft-knee clip,
+    // which bent every peak above -3.5 dBFS even at +0 dB; now a signal under the ceiling passes unchanged.
     const uint8_t limiter = (mixer.limiter <= kMaxMixerLimiter) ? mixer.limiter : kMaxMixerLimiter;
     const float ceiling = kMixerLimiterDataLibrary[limiter].data;
-    const float invCeiling = 1.0f / ceiling;
-    const bool limit = (ceiling < 1.0f);
+    const bool muted = mixer.masterMute;
+    float masterL[I2S_BLOCK_SIZE], masterR[I2S_BLOCK_SIZE];
 
     // Sample preview (Preview.h): mono, added to both sides before master volume.
     float previewBlock[I2S_BLOCK_SIZE];
@@ -30170,98 +30171,27 @@ void Controller::processAudioSend(uint32_t* outputBuffer) {
         if (lpf[0].active) outL = processAudioLpfHelper(0, outL);
         if (lpf[1].active) outR = processAudioLpfHelper(1, outR);
 
-        // Calculate and update peak levels
-        float absAudioMax_L = fabsf(outL);
-        float absAudioMax_R = fabsf(outR);
-        if (absAudioMax_L > audioPeak_L) audioPeak_L = absAudioMax_L;
-        if (absAudioMax_R > audioPeak_R) audioPeak_R = absAudioMax_R;
-
-        // Apply soft knee clipping to prevent digital distortion, at the LIMITER ceiling
-        if (limit) {
-            outL = ceiling * softKneeClip(outL * invCeiling);
-            outR = ceiling * softKneeClip(outR * invCeiling);
-        } else {
-            outL = softKneeClip(outL);
-            outR = softKneeClip(outR);
+        // Peak levels before the limiter (the meters and the over alert show what the limiter has to catch); none while muted
+        if (!muted) {
+            const float absAudioMax_L = fabsf(outL);
+            const float absAudioMax_R = fabsf(outR);
+            if (absAudioMax_L > audioPeak_L) audioPeak_L = absAudioMax_L;
+            if (absAudioMax_R > audioPeak_R) audioPeak_R = absAudioMax_R;
         }
-
-        // Convert float samples to 32-bit integers
-        int32_t sampleL = static_cast<int32_t>(outL * INT32_MAX_FLOAT);
-        int32_t sampleR = static_cast<int32_t>(outR * INT32_MAX_FLOAT);
-
-        // Write final samples to the interleaved I2S output buffer
-        outputBuffer[i * 2] = static_cast<uint32_t>(sampleL);
-        outputBuffer[i * 2 + 1] = static_cast<uint32_t>(sampleR);
-    }
-}
-
-float Controller::processAudioFilterHelper(uint8_t filterNum_, uint8_t channel_, float audio_) {
-    /// @brief Computes a biquad filter sample with input drive saturation, slope selection, and smooth parameter transitions.
-
-    // 1. FILTER STATE RESOLUTION
-    // Resolve filter reference and initialize local input/output values.
-
-    Filter& filter_ = filter[filterNum_];
-    FilterState& st = filter_.state[channel_];
-    float input = audio_;
-    float output;
-
-    if ((filter_.active) || (filter_.genTransition.active)) {
-        // 2. INPUT DRIVE APPLY
-        // Convert drive control to gain multiplier and apply optional soft clip.
-
-        float driveGain = 1.0f + ((float)filter_.drive * 0.04f);
-        input *= driveGain;
-
-        // Optional: Soft-clip the driven input to keep it within a musical range
-        if (filter_.drive > 0) {
-            input = softKneeClip(input);
-        }
-
-        // 3. BIQUAD CALCULATION
-        // Compute filtered sample with anti-denormal protection.
-
-        float filteredSample = (filter_.b0 * input) + (filter_.b1 * st.x1) + (filter_.b2 * st.x2) - (filter_.a1 * st.y1) - (filter_.a2 * st.y2) + FILTER_ANTI_DENORMAL;
-
-        // 4. FILTER HISTORY UPDATE
-        // Shift input/output delay-line history buffers.
-
-        st.x2 = st.x1;
-        st.x1 = input;
-        st.y2 = st.y1;
-        st.y1 = filteredSample;
-
-        // 5. SECOND SECTION (24 dB slope)
-        float finalFilterOut = filteredSample;
-        if (filter_.stages == 2) {
-            const BiquadCoef& c = filter_.stage2;
-            finalFilterOut = (c.b0 * filteredSample) + (c.b1 * st.u1) + (c.b2 * st.u2) - (c.a1 * st.v1) - (c.a2 * st.v2);
-            st.u2 = st.u1;
-            st.u1 = filteredSample;
-            st.v2 = st.v1;
-            st.v1 = finalFilterOut;
-        }
-
-        // Apply transition mix or standard wet/dry levels
-        float wetLevel, dryLevel;
-        if (filter_.genTransition.active) {
-            wetLevel = filter_.genTransition.activeWet;
-            dryLevel = filter_.genTransition.activeDry;
-        } else {
-            wetLevel = filter_.wetFloat;
-            dryLevel = filter_.dryFloat;
-        }
-
-        // Generate final mixed output
-        output = (finalFilterOut * wetLevel) + (audio_ * dryLevel);
-    } else {
-        // 6. BYPASS OUTPUT
-        // Return original input when filter path is inactive.
-
-        output = input;
+        masterL[i] = outL;
+        masterR[i] = outR;
     }
 
-    return output;
+    // LIMITER and MUTE: the block played now is the previous one, never above the ceiling; MUTE fades over 5 ms
+    if (!masterOutBlock(masterOut, masterL, masterR, I2S_BLOCK_SIZE, ceiling, muted)) {
+        memset(outputBuffer, 0, I2S_BLOCK_SIZE * I2S_CHANNEL_COUNT * sizeof(uint32_t));
+        return;
+    }
+    for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+        // 32-bit samples, interleaved (the stage keeps them just under full scale)
+        outputBuffer[i * 2] = static_cast<uint32_t>(static_cast<int32_t>(masterL[i] * INT32_MAX_FLOAT));
+        outputBuffer[i * 2 + 1] = static_cast<uint32_t>(static_cast<int32_t>(masterR[i] * INT32_MAX_FLOAT));
+    }
 }
 
 float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {

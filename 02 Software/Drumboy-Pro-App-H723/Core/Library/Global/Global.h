@@ -19,6 +19,8 @@
 #include "LaneView.h"
 #include "LoadMeter.h"
 #include "FilterCurve.h"
+#include "FilterGlide.h"
+#include "MasterOut.h"
 #include "StatusLine.h"
 #include "SampleView.h"
 #include "DubMix.h"
@@ -36,6 +38,7 @@
 #include "StageScreens.h"
 #include "Automation.h"
 #include "ReverbTypes.h"
+#include "ReverbInput.h"
 #include "NoteView.h"
 #include "Pan.h"
 #include "UndoLog.h"
@@ -1381,6 +1384,7 @@ typedef enum {
     ENC_REVERB_X2                                   = 0xAE,
     ENC_REVERB_X3                                   = 0xAF,
     ENC_REVERB_X4                                   = 0xB0,
+    ENC_REVERB_LOWCUT                               = 0xB1,  // REVERB page 2: LOW CUT, the high-pass on the reverb's input (ReverbInput.h, V1.23)
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1458,7 +1462,9 @@ const EncoderFunc kDubPage3Function[8] = {ENC_DUB_HISS, ENC_DUB_HISSLEVEL, ENC_D
 const EncoderFunc kPerfFunction[8] = {ENC_PERF_TEMPO, ENC_PERF_BANK, ENC_FNC_NONE, ENC_FNC_NONE, ENC_CHAIN_STEP, ENC_CHAIN_REPEATS, ENC_PERF_FILL, ENC_PERF_UNDO};
 const uint8_t kDubPageHiss = 2;  // dubPage of the HISS page (0 and 1 are the desk)
 // REVERB page 2 (the REVERB key tapped again): the type on the first field, then the type's extra settings.
-const EncoderFunc kReverbPage2Function[8] = {ENC_REVERB_TYPE, ENC_REVERB_X1, ENC_REVERB_X2, ENC_REVERB_X3, ENC_REVERB_X4, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE};
+const EncoderFunc kReverbPage2Function[8] = {ENC_REVERB_TYPE, ENC_REVERB_X1, ENC_REVERB_X2, ENC_REVERB_X3, ENC_REVERB_X4, ENC_REVERB_LOWCUT, ENC_FNC_NONE, ENC_FNC_NONE};
+const uint8_t kReverbPage2LowCut = 5;    // the field of LOW CUT on REVERB page 2 (the type, its four settings, then LOW CUT for every type)
+const uint8_t kReverbPage2LastTab = 5;
 
 struct EncoderFuncData {
     EncoderFunc function;
@@ -1675,7 +1681,8 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_REVERB_X1,           ENC_RES_F, "EXTRA 1   ", "REVERB", "  %", false},
     {ENC_REVERB_X2,           ENC_RES_F, "EXTRA 2   ", "REVERB", "  %", false},
     {ENC_REVERB_X3,           ENC_RES_F, "EXTRA 3   ", "REVERB", "  %", false},
-    {ENC_REVERB_X4,           ENC_RES_F, "EXTRA 4   ", "REVERB", "  %", false}
+    {ENC_REVERB_X4,           ENC_RES_F, "EXTRA 4   ", "REVERB", "  %", false},
+    {ENC_REVERB_LOWCUT,       ENC_RES_F, "LOW CUT   ", "REVERB", " HZ", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -2987,12 +2994,6 @@ struct FilterMixTransition {
 };
 
 // The history of one channel of a filter: the first section (x, y) and the second one (u, v: the 24 dB slope).
-struct FilterState {
-    float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
-    float u1 = 0.0f, u2 = 0.0f, v1 = 0.0f, v2 = 0.0f;
-};
-static_assert(sizeof(FilterState) == 8 * sizeof(float), "historySanitize walks the eight history values in a row");
-
 struct Filter {
     uint8_t num;
     bool active;
@@ -3013,15 +3014,19 @@ struct Filter {
     const bool limitMix                             = true;
     const uint8_t limitMixData                      = 125;
 
-    // standard biquad coefficients
+    // The biquad coefficients of the design, for the curve on the FILTER page (FilterCurve.h). The audio does not
+    // use them since V1.23: it runs the glide below.
     float b0                                        = 1.0f;
     float b1                                        = 0.0f;
     float b2                                        = 0.0f;
     float a1                                        = 0.0f;
     float a2                                        = 0.0f;
 
-    // history (states): one set per channel, left then right (the filter is stereo since V1.15)
-    FilterState state[2];
+    // The audio path (FilterGlide.h, V1.23): the cutoff and Q the main loop asks for (set values or the LFO's,
+    // written as a pair in designAt), and the glide that gets there without clicks; its states hold left and right.
+    float audioHz                                   = 1000.0f;
+    float audioQ                                    = 0.70f;
+    FilterGlide glide;
 
     void initialize() {
         active = kInitialFilterActive;
@@ -3036,6 +3041,7 @@ struct Filter {
         dryFloat = (float)dry / 100.0f;
         wetFloat = (float)wet / 100.0f;
 
+        glideInit(glide, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);
         calculateCoef();
         cleanMemory();
     }
@@ -3063,7 +3069,7 @@ struct Filter {
         BiquadCoef first, second;
         const uint8_t count = filterDesign(type, slope, hz_, kFilterResonanceDataLibrary[resonance_].data,
                                            AUDIO_SAMPLE_RATE, first, second);
-        IrqGuard guard;  // the audio interrupt reads all of them in one block
+        IrqGuard guard;  // the audio interrupt reads the cutoff and Q as a pair
         b0 = first.b0;
         b1 = first.b1;
         b2 = first.b2;
@@ -3071,12 +3077,12 @@ struct Filter {
         a2 = first.a2;
         stage2 = second;
         stages = count;
+        audioHz = hz_;
+        audioQ = kFilterResonanceDataLibrary[resonance_].data;
     }
 
-    void cleanMemory() {
-        state[0] = FilterState();
-        state[1] = FilterState();
-    }
+    // The next block starts at the set values with clear states (the audio interrupt clears them itself).
+    void cleanMemory() { glide.running = false; }
 
     Filter(uint8_t num_) : num(num_) {}
     ~Filter() {}
@@ -6076,18 +6082,23 @@ struct Reverb {
     const bool limitMix                             = true;
     const uint8_t limitMixData                      = 150;
 
-    // Pre-Delay
+    // LOW CUT (REVERB page 2, V1.23, ReverbInput.h): the high-pass on what goes into the reverb, all types. 0 OFF, 1 to 99 the
+    // cutoff table's 20 Hz to 1 kHz. The audio path glides to it.
+    uint8_t lowCut                                  = 0;
+    ReverbLowCut lowCutDsp;
+
+    // Pre-Delay: preDelay_lag is the delay set, in samples; the audio path crossfades to it (preTap, ReverbInput.h)
     uint16_t preDelay_lag;
-    uint16_t preDelay_playInterval;
     uint16_t preDelay_recordInterval;
+    ReverbTap preTap;
 
     const static uint16_t kPreDelayBufferSize       = 4500;
     float preDelayBuffer[kPreDelayBufferSize]       = {0.0f};
 
-    // Surround
+    // Surround (the ROOM's): surround_lag is the delay of the right channel set, in samples; the audio path crossfades to it (surTap)
     uint16_t surround_lag;
-    uint16_t surround_playInterval;
     uint16_t surround_recordInterval;
+    ReverbTap surTap;
 
     const static uint16_t kSurroundBufferSize       = 900;
     float* surroundBuffer                           = nullptr;  // in the pool (layoutRoom)
@@ -6140,10 +6151,13 @@ struct Reverb {
     float* comb7Buffer                             = nullptr;
     float* comb8Buffer                             = nullptr;
 
-    // Internal coefficients
+    // Internal coefficients: the ones set (main loop) and the ones the audio path runs, which glide to them (30 ms, V1.23)
     float combFeedback;                             // Controlled by Size and Decay
     float combDecay1;                               // Damping (Filter state)
     float combDecay2;                               // Damping (Input gain)
+    float runFeedback                               = 0.0f;
+    float runDecay1                                 = 0.0f;
+    float roomGlide                                 = 0.0f;  // glideBlockCoef(kReverbRoomGlideMs)
 
     // All-Pass filters 
     const static uint16_t apass1Size                = 225;
@@ -6261,7 +6275,10 @@ struct Reverb {
                 apass1Index = apass2Index = apass3Index = apass4Index = 0;
                 updateFeedback();
                 updateDamping();
+                runFeedback = combFeedback;  // from silence: nothing to glide
+                runDecay1 = combDecay1;
                 setSurround(kReverbSurroundDataLibrary[surround].data);
+                reverbTapSnap(surTap, surround_lag, kSurroundBufferSize);
                 break;
         }
     }
@@ -6303,16 +6320,20 @@ struct Reverb {
         dryFloat = kNumberDataLibrary[dry].stdMultiplier;
         wetFloat = kNumberDataLibrary[wet].stdMultiplier;
 
-        cleanPreDelayBuffer();
-        startEngine();
+        lowCut = 0;
+        reverbLowCutInit(lowCutDsp, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);
+        roomGlide = glideBlockCoef(kReverbRoomGlideMs, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);
 
         preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbPreDelayDataLibrary[preDelay].data);
-        preDelay_playInterval = 0;
-        preDelay_recordInterval = preDelay_lag;
+        preDelay_recordInterval = 0;
+        reverbTapInit(preTap, preDelay_lag, AUDIO_SAMPLE_RATE);
 
         surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbSurroundDataLibrary[surround].data);
-        surround_playInterval = 0;
-        surround_recordInterval = surround_lag;
+        surround_recordInterval = 0;
+        reverbTapInit(surTap, surround_lag, AUDIO_SAMPLE_RATE);
+
+        cleanPreDelayBuffer();
+        startEngine();
     }
 
     void updateFeedback() {
@@ -6348,24 +6369,18 @@ struct Reverb {
         applyEngine();
     }
 
-    void setPreDelay(float preDelay_) {
-        preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * preDelay_);
-        int16_t playInterval_ = (int16_t)preDelay_recordInterval - (int16_t)preDelay_lag;
-        if (playInterval_ < 0) playInterval_ += kPreDelayBufferSize;
-        preDelay_playInterval = playInterval_;
-    }
+    // The delays set (seconds); the audio path crossfades to them (V1.23: until V1.22 the read position jumped, under a fade
+    // of the whole reverb).
+    void setPreDelay(float preDelay_) { preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * preDelay_); }
 
-    void setSurround(float surround_) {
-        surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * surround_);
-        int16_t playInterval_ = (int16_t)surround_recordInterval - (int16_t)surround_lag;
-        if (playInterval_ < 0) playInterval_ += kSurroundBufferSize;
-        surround_playInterval = playInterval_;
-    }
+    void setSurround(float surround_) { surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * surround_); }
 
     void cleanPreDelayBuffer() { memset(preDelayBuffer, 0, sizeof(preDelayBuffer)); }
 
     void cleanMemory() {
         cleanPreDelayBuffer();
+        reverbTapSnap(preTap, preDelay_lag, kPreDelayBufferSize);
+        lowCutDsp.mix = 0.0f;  // LOW CUT starts again from rest (where it is set)
         startEngine();
     }
 };

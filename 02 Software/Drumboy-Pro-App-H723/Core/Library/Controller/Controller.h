@@ -72,6 +72,7 @@ class Controller {
     Rhythm rhythm;                                                      // Rhythm configuration (BPM, Time Signature)
     Metronome metronome;                                                // Metronome timing and sound generator
     Lpf lpf[kLpfLibrarySize];                                           // Master Low-Pass Filters for anti-aliasing/tone
+    MasterOut masterOut;                                                // LIMITER and MUTE, the last stage (MasterOut.h, V1.23)
     Eq eq;                                                              // Global Equalizer
     Filter filter[kFilterLibrarySize];                                  // Multimode filters for instrument layers
     Effect effect[kEffectLibrarySize];                                  // Multi-effects (Delay, Chorus, etc.)
@@ -1339,7 +1340,7 @@ class Controller {
     void reverb_setExtra(uint8_t extra_, uint8_t value_);
     void reverb_pageStep(EncoderFunc function_, bool up_);
     void reverb_beginLoad();
-    void reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount]);
+    void reverb_endLoad(bool haveBlock_, uint8_t type_, const ReverbSet sets_[kReverbTypeCount], uint8_t lowCut_);
 
     void reverb_menuRight();
     void reverb_menuLeft();
@@ -1351,6 +1352,7 @@ class Controller {
     void reverb_setDecay(uint8_t decay_);
     void reverb_setDamping(uint8_t damping_);
     void reverb_setPreDelay(uint8_t preDelay_);
+    void reverb_setLowCut(uint8_t lowCut_);
     void reverb_setSurround(uint8_t surround_);
     void reverb_setDry(uint8_t dry_);
     void reverb_setWet(uint8_t wet_);
@@ -1537,7 +1539,6 @@ class Controller {
     void processAudioReverb();
     void processAudioSend(uint32_t* outputBuffer);
 
-    float processAudioFilterHelper(uint8_t filterNum_, uint8_t channel_, float audio_);
     float effectDryGain(uint8_t effectNum_) const;
     float processAudioEffectHelper(uint8_t effectNum_, float audio_);
     float processAudioLpfHelper(uint8_t lpfNum_, float audio_);

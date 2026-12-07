@@ -128,6 +128,7 @@ void swap(T& a, T& b) {
 
 #include "Util.h"     // clamp()
 #include "DspMath.h"  // soft clip, bit depth reduction, wavefolder, overdrive curve
+#include "SampleRead.h"  // the band-limited read of a pitched sample
 #include "PingPong.h"  // ping-pong echo
 #include "SamplePool.h"  // the sample memory pool (up to 20 s per sample)
 #include "Routing.h"  // RouteNode, routing helpers
@@ -6994,7 +6995,7 @@ struct BeatPlayData {
     float volumeMultiplier;
     uint32_t resolutionCoef;
 
-    float counter;
+    double counter;                                 // the read position in frames (a double: exact at any length, SampleRead.h)
     uint32_t counterMax;
     uint32_t counterStart;
     uint32_t counterEnd;
@@ -7006,7 +7007,7 @@ struct BeatPlayData {
 
     bool newBeatFlag;
 
-    float increment;
+    double increment;                               // frames per output sample (the PITCH factor)
 
     uint8_t directionMode;
     uint8_t directionPhase;

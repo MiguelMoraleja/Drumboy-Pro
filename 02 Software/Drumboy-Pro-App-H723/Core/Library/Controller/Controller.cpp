@@ -9,6 +9,9 @@
 static float lfoSineTable[kLfoWaveSize];
 static_assert(kLfoWaveSize == kLfoTableSize, "the waves have the LFO table's length");
 
+// The kernel of the pitched sample read (SampleRead.h), worked out at start-up: 9.3 KB of RAM, read by the audio interrupt only.
+static SincTable sincTable;
+
 // The wave at an index of its table: the SQR type is a pulse of the LFO's WIDTH (LfoMod.h; at 50 it is the old square entry for entry),
 // the others are the waves of LfoWave.h.
 static __attribute__((noinline)) float lfoWaveValue(const Lfo& lfo_, uint16_t index_) {  // read at each hit, not per sample: one copy, not one in each of the ten callers
@@ -276,6 +279,7 @@ void Controller::initialize() {
     // Initialize timing base and DSP modules with startup defaults.
     dwt_initialize();  // High-resolution microsecond timing for profiling
     lfoSineFill(lfoSineTable);  // before anything reads an LFO
+    sincTableFill(sincTable);   // before the audio starts
 
     // Initialize individual DSP modules to default states
     chInitSettings();
@@ -29489,8 +29493,8 @@ void Controller::processAudioLayer() {
         }
 
         // 3. PROCESSING PATH RESOLUTION
-        // Use fast path for unity pitch + forward direction; else use interpolated slow path.
-        bool isFastPath = (aBD.increment == 1.0f) && (aBD.directionMode == 0);
+        // The fast path copies the frames (PITCH 0, forward, on a frame); anything else takes the band-limited read below.
+        const bool isFastPath = (aBD.increment == 1.0) && (aBD.directionMode == 0) && (aBD.counter == static_cast<double>(static_cast<uint32_t>(aBD.counter)));
 
         if (isFastPath) {
             // --- Optimized Fast Path Processing ---
@@ -29537,45 +29541,29 @@ void Controller::processAudioLayer() {
             }
 
             // Update sample counter and check for playback end
-            aBD.counter += (float)copySize;
+            aBD.counter += static_cast<double>(copySize);
             if (copySize < I2S_BLOCK_SIZE) {
                 lD.beatStartFlag = false;
                 lD.beatEndFlag = true;
                 aBD.active = false;
-                aBD.counter = 0.0f;
+                aBD.counter = 0.0;
                 io.midi.txTriggerNoteOff[i] = true;
             }
         } else {
             // 4. SLOW PATH PROCESSING
-            // Handle interpolated read and multi-direction playback modes.
+            // Another PITCH or another direction. The read is band-limited (SampleRead.h, V1.24): x 1 on a frame gives the
+            // frames themselves (the RESOLUTION applied), any other speed a windowed sinc over the frames around the position,
+            // which filters away what a faster read would fold back and leaves no images when it is slower. Taps before the
+            // sample's first frame or after its last hold that frame.
+            const float* srcL = reinterpret_cast<const float*>(aBD.ramAddress);
+            const float* srcR = stereo ? reinterpret_cast<const float*>(aBD.ramAddress + aBD.stereoOffset) : nullptr;
+            const int32_t lastFrame = static_cast<int32_t>(aBD.counterMax) - 1;
+            const float rate = static_cast<float>(aBD.increment);
             for (uint16_t k = 0; k < I2S_BLOCK_SIZE; k++) {
                 bool endFlag = false;
 
-                // Perform Linear Interpolation for pitch shifting
-                float counterFloat = aBD.counter;
-                uint32_t counterInt = (uint32_t)counterFloat;
-                float counterDiff = counterFloat - (float)counterInt;
-                uint32_t ramAddress = aBD.ramAddress + (counterInt * 4);
-
-                // Helper lambda for reading RAM with integrated bitcrushing
-                auto getSample = [&](uint32_t addr) -> float {
-                    float val = *(volatile float*)addr;
-                    if (aBD.resolutionCoef != 0x00FFFFFF) val = quantize24(val, aBD.resolutionCoef);
-                    return val;
-                };
-
-                float currentSample, currentSampleR = 0.0f;
-                if (counterDiff == 0.0f) {
-                    currentSample = getSample(ramAddress);
-                    if (stereo) currentSampleR = getSample(ramAddress + aBD.stereoOffset);
-                } else {
-                    // Linear interpolation between two samples
-                    currentSample = getSample(ramAddress) + ((getSample(ramAddress + 4) - getSample(ramAddress)) * counterDiff);
-                    if (stereo) {
-                        const uint32_t addrR = ramAddress + aBD.stereoOffset;
-                        currentSampleR = getSample(addrR) + ((getSample(addrR + 4) - getSample(addrR)) * counterDiff);
-                    }
-                }
+                float currentSampleR = 0.0f;
+                float currentSample = sampleRead(sincTable, srcL, srcR, lastFrame, aBD.counter, rate, aBD.resolutionCoef, currentSampleR);
 
                 // Handle Fading Triggers
                 if ((aBD.newBeatFlag) && (!aBD.fadeAction)) aBD.fadeAction = true;
@@ -29604,11 +29592,11 @@ void Controller::processAudioLayer() {
                     case 0:  // Forward playback
                         if (aBD.counter == aBD.counterStart) io.midi.txTriggerNoteOn[i] = true;
                         aBD.counter += aBD.increment;
-                        if (aBD.counter > (aBD.counterEnd - 1.0f)) endFlag = true;
+                        if (aBD.counter > (aBD.counterEnd - 1.0)) endFlag = true;
                         break;
 
                     case 1:  // Backward playback
-                        if (aBD.counter == aBD.counterEnd - 1.0f) io.midi.txTriggerNoteOn[i] = true;
+                        if (aBD.counter == aBD.counterEnd - 1.0) io.midi.txTriggerNoteOn[i] = true;
                         aBD.counter -= aBD.increment;
                         if (aBD.counter < aBD.counterStart) endFlag = true;
                         break;
@@ -29618,8 +29606,8 @@ void Controller::processAudioLayer() {
                             case 0:  // Forward phase
                                 if (aBD.counter == aBD.counterStart) io.midi.txTriggerNoteOn[i] = true;
                                 aBD.counter += aBD.increment;
-                                if (aBD.counter > (aBD.counterEnd - 1.0f)) {
-                                    aBD.counter = aBD.counterEnd - 1.0f;
+                                if (aBD.counter > (aBD.counterEnd - 1.0)) {
+                                    aBD.counter = aBD.counterEnd - 1.0;
                                     aBD.directionPhase = 1;
                                     aBD.fadeFlag = true;
                                 }
@@ -29635,7 +29623,7 @@ void Controller::processAudioLayer() {
                     case 3:  // Pong (Backward then Forward)
                         switch (aBD.directionPhase) {
                             case 0:  // Backward phase
-                                if (aBD.counter == aBD.counterEnd - 1.0f) io.midi.txTriggerNoteOn[i] = true;
+                                if (aBD.counter == aBD.counterEnd - 1.0) io.midi.txTriggerNoteOn[i] = true;
                                 aBD.counter -= aBD.increment;
                                 if (aBD.counter < aBD.counterStart) {
                                     aBD.counter = aBD.counterStart;  // the forward half starts at START, not at the first frame
@@ -29646,7 +29634,7 @@ void Controller::processAudioLayer() {
 
                             case 1:  // Forward phase
                                 aBD.counter += aBD.increment;
-                                if (aBD.counter > (aBD.counterEnd - 1.0f)) endFlag = true;
+                                if (aBD.counter > (aBD.counterEnd - 1.0)) endFlag = true;
                                 break;
                         }
                         break;
@@ -29658,7 +29646,7 @@ void Controller::processAudioLayer() {
                     lD.beatStartFlag = false;
                     lD.beatEndFlag = true;
                     aBD.active = false;
-                    aBD.counter = 0.0f;
+                    aBD.counter = 0.0;
                     io.midi.txTriggerNoteOff[i] = true;
                     break;
                 }

@@ -5,10 +5,14 @@
 
 // An LFO's value now, 0..1 with 0.5 in the middle, as every reader of the LFOs takes it. INVERT turns the wave upside down
 // (it only turned the picture on the LFO page before; the sound did not follow).
+// The SINE wave of the LFOs, worked out at start-up (LfoWave.h; until V1.23 every wave was a table in the flash).
+static float lfoSineTable[kLfoWaveSize];
+static_assert(kLfoWaveSize == kLfoTableSize, "the waves have the LFO table's length");
+
 // The wave at an index of its table: the SQR type is a pulse of the LFO's WIDTH (LfoMod.h; at 50 it is the old square entry for entry),
-// the others read their table.
+// the others are the waves of LfoWave.h.
 static __attribute__((noinline)) float lfoWaveValue(const Lfo& lfo_, uint16_t index_) {  // read at each hit, not per sample: one copy, not one in each of the ten callers
-    return (lfo_.type == kLfoTypePulse) ? lfoPulseValue(index_, kLfoTableSize, lfo_.width) : kLfoDataLibrary[lfo_.type][index_];
+    return (lfo_.type == kLfoTypePulse) ? lfoPulseValue(index_, kLfoTableSize, lfo_.width) : lfoWave(lfoSineTable, lfo_.type, index_);
 }
 
 static inline float lfoTableValue(const Lfo& lfo_) {
@@ -271,6 +275,7 @@ void Controller::initialize() {
     // 1. CORE TIMING & DSP CHAIN INITIALIZATION
     // Initialize timing base and DSP modules with startup defaults.
     dwt_initialize();  // High-resolution microsecond timing for profiling
+    lfoSineFill(lfoSineTable);  // before anything reads an LFO
 
     // Initialize individual DSP modules to default states
     chInitSettings();
@@ -25700,7 +25705,7 @@ void Controller::lcd_drawLfoViewData() {
     for (uint8_t n = 0; n < kLfoLibrarySize; n++) {
         const Lfo& l = lfoLibrary[n];
         const uint16_t count = lvCollect(static_cast<uint8_t>(n + 1), layerLfo, kLayerLibrarySize, filterLfo, uses, kLvMaxUses);
-        lvDrawRow(g, n, n == sel, l.active, count, kLfoDataLibrary[l.type], kLfoTableSize, l.invert, l.depth, (l.type == kLfoTypePulse) ? l.width : static_cast<uint8_t>(0));
+        lvDrawRow(g, n, n == sel, l.active, count, LvLfoWave{lfoSineTable, l.type}, kLfoTableSize, l.invert, l.depth, (l.type == kLfoTypePulse) ? l.width : static_cast<uint8_t>(0));
     }
     const Lfo& lfo = lfoLibrary[sel];
     LvInfo info;
@@ -25715,7 +25720,7 @@ void Controller::lcd_drawLfoViewData() {
     info.invert = lfo.invert;
     lvDrawTitle(g, info);
     lvDrawPlotFrame(g);
-    lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, 0, kLvPlotW - 1, (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
+    lvDrawPlotColumns(g, LvLfoWave{lfoSineTable, lfo.type}, kLfoTableSize, lfo.active, lfo.invert, lfo.depth, 0, kLvPlotW - 1, (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     const uint16_t total = lvCollect(static_cast<uint8_t>(sel + 1), layerLfo, kLayerLibrarySize, filterLfo, uses, kLvMaxUses);
     lvDrawUsed(g, uses, layerNames, total, lfo.active);
     lfoDotDrawn = -1;  // the plot is new: no dot on it
@@ -25736,9 +25741,9 @@ void Controller::lcd_drawLfoViewPlay() {
     if (column == lfoDotDrawn) return;
     if (lfoDotDrawn >= 0) {  // the wave back under the old dot and its line
         const int16_t from = (lfoDotDrawn > 4) ? static_cast<int16_t>(lfoDotDrawn - 4) : static_cast<int16_t>(0);
-        lvDrawPlotColumns(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.active, lfo.invert, lfo.depth, static_cast<uint16_t>(from), static_cast<uint16_t>(lfoDotDrawn + 4), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
+        lvDrawPlotColumns(g, LvLfoWave{lfoSineTable, lfo.type}, kLfoTableSize, lfo.active, lfo.invert, lfo.depth, static_cast<uint16_t>(from), static_cast<uint16_t>(lfoDotDrawn + 4), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     }
-    if (column >= 0) lvDrawDot(g, kLfoDataLibrary[lfo.type], kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
+    if (column >= 0) lvDrawDot(g, LvLfoWave{lfoSineTable, lfo.type}, kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     lfoDotDrawn = column;
 }
 

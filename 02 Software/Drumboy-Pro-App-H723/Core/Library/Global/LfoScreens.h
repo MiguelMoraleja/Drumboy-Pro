@@ -25,9 +25,10 @@ struct LvInfo {
     uint16_t uses;        // how many things it moves
 };
 
-// One row of the left list: the number, the small wave, and how many things the LFO moves.
-template <class G>
-inline void lvDrawRow(G& g, uint8_t lfo_, bool selected_, bool active_, uint16_t uses_, const float* table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint8_t pulseWidth_ = 0) {
+// One row of the left list: the number, the small wave, and how many things the LFO moves. table_ is what lvTableAt() reads:
+// a table of floats, or an LvLfoWave (the firmware's waves, LfoWave.h).
+template <class G, class T>
+inline void lvDrawRow(G& g, uint8_t lfo_, bool selected_, bool active_, uint16_t uses_, const T& table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint8_t pulseWidth_ = 0) {
     const uint16_t y = lvRowY(lfo_);
     const uint16_t c = active_ ? (selected_ ? kGsCyan : kGsGray75) : kGsGray25;
     g.setBackColor(kGsBlack);
@@ -73,8 +74,8 @@ inline void lvDrawTitle(G& g, const LvInfo& in_) {
 }
 
 // Columns x0_..x1_ (inclusive, 0..kLvPlotW-1) of the plot: the background, the grid, the middle line and the wave.
-template <class G>
-inline void lvDrawPlotColumns(G& g, const float* table_, uint16_t tableSize_, bool active_, bool invert_, uint8_t depth_, uint16_t x0_, uint16_t x1_, uint8_t pulseWidth_ = 0) {
+template <class G, class T>
+inline void lvDrawPlotColumns(G& g, const T& table_, uint16_t tableSize_, bool active_, bool invert_, uint8_t depth_, uint16_t x0_, uint16_t x1_, uint8_t pulseWidth_ = 0) {
     const uint16_t mid = static_cast<uint16_t>(kLvPlotY + kLvPlotH / 2);
     const int16_t amp = static_cast<int16_t>(kLvPlotH / 2 - 6);
     if (x1_ >= kLvPlotW) x1_ = static_cast<uint16_t>(kLvPlotW - 1);
@@ -110,8 +111,8 @@ inline void lvDrawPlotFrame(G& g) {
 }
 
 // The phase dot with its cursor line at a plot column, over the wave (the columns around it are redrawn first).
-template <class G>
-inline void lvDrawDot(G& g, const float* table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint16_t column_, uint8_t pulseWidth_ = 0) {
+template <class G, class T>
+inline void lvDrawDot(G& g, const T& table_, uint16_t tableSize_, bool invert_, uint8_t depth_, uint16_t column_, uint8_t pulseWidth_ = 0) {
     const uint16_t mid = static_cast<uint16_t>(kLvPlotY + kLvPlotH / 2);
     const int16_t amp = static_cast<int16_t>(kLvPlotH / 2 - 6);
     const float frac = static_cast<float>((static_cast<uint32_t>(column_) * kLvPlotCycles) % kLvPlotW) / static_cast<float>(kLvPlotW);

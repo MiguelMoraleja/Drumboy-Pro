@@ -11,7 +11,7 @@
 #include "Quantize.h"
 #include "MidiCc.h"
 #include "LfoMod.h"
-#include "Lfo.h"
+#include "LfoWave.h"
 #include "MCP23017.h"
 #include "Autosave.h"
 #include "BeatNote.h"

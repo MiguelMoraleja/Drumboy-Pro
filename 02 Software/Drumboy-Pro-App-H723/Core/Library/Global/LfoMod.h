@@ -22,7 +22,7 @@
 
 const float kLfoFreqOctaves = 6.0f;           // total sweep at full depth: +-3 octaves
 const float kLfoFreqStepOctaves = 1.0f / 512.0f;
-const uint16_t kLfoTableSize = 3200;          // the entries of an LFO table (kLfoDataLibrary)
+const uint16_t kLfoTableSize = 3200;          // the entries of an LFO wave (LfoWave.h)
 const uint8_t kLfoModUpdateMs = 5;            // the main loop looks at the LFOs this often
 
 // The entry of an LFO table that the counter points at, always inside the table. The counter is a float that the

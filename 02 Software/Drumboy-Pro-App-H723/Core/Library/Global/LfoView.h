@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "LfoMod.h"
+#include "LfoWave.h"
 
 const uint8_t kLvLfos = 10;
 const uint8_t kLvLayerFields = 8;   // LEVEL, PITCH, DIRECTION, RESOLUTION, START, END, TIMING, PROBABILITY
@@ -92,6 +93,19 @@ inline float lvTableAt(const float* table_, uint16_t size_, float frac_, uint8_t
     uint32_t i = static_cast<uint32_t>(frac_ * static_cast<float>(size_));
     if (pulseWidth_ != 0) return lfoPulseValue(static_cast<uint16_t>(i % size_), size_, pulseWidth_);
     return table_[i % size_];
+}
+
+// A wave of the LFO types, read from LfoWave.h (since V1.24 the firmware has no table of every wave to point at).
+struct LvLfoWave {
+    const float* sine;  // the SINE table (lfoSineFill)
+    uint8_t type;       // 0 SINE .. 4 RANDOM
+};
+inline float lvTableAt(const LvLfoWave& wave_, uint16_t size_, float frac_, uint8_t pulseWidth_ = 0) {
+    if ((wave_.sine == nullptr) || (size_ == 0)) return 0.5f;
+    if (!(frac_ >= 0.0f)) frac_ = 0.0f;
+    uint32_t i = static_cast<uint32_t>(frac_ * static_cast<float>(size_));
+    if (pulseWidth_ != 0) return lfoPulseValue(static_cast<uint16_t>(i % size_), size_, pulseWidth_);
+    return lfoWave(wave_.sine, wave_.type, static_cast<uint16_t>(i % size_));
 }
 
 // The plot column of the phase dot: the LFO's position in its cycle (0..1) over the first cycle of the plot.

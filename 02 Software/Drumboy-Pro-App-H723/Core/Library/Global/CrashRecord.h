@@ -126,6 +126,7 @@ enum WdStageCode {
     WD_STAGE_SYNC = 17,      // sync in
     WD_STAGE_CC = 18,        // the MIDI controller (midi_serviceCc)
     WD_STAGE_LFO = 19,       // the LFOs on the filters (lfo_updateModules)
+    WD_STAGE_SDTEST = 20,    // the SD card speed test (sdTest_run, SdTest.h)
 };
 
 typedef struct {

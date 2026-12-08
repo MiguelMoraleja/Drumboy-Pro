@@ -36,6 +36,7 @@
 #include "ChannelStrip.h"
 #include "ChainScreens.h"
 #include "StageScreens.h"
+#include "SdTestScreens.h"
 #include "Automation.h"
 #include "ReverbTypes.h"
 #include "ReverbInput.h"
@@ -898,7 +899,8 @@ const uint16_t kMenuIconRightY                      = 52;
 
 const uint8_t kMinMenu4Tab                          = 0;
 const uint8_t kMaxMenu4Tab                          = 3;
-const uint8_t kIoLastTab                            = 5;    // the I/O page: SYNC-IN, SYNC-OUT, MIDI-IN, MIDI-OUT, OUT TONE, IN TONE
+const uint8_t kIoLastTab                            = 6;    // the I/O page: SYNC-IN, SYNC-OUT, MIDI-IN, MIDI-OUT, OUT TONE, IN TONE, SD TEST
+const uint8_t kIoSdTestTab                          = 6;    // its field shows the SD TEST screen in the lanes (SdTestScreens.h)
 
 const uint8_t kMinMenu8Tab                          = 0;
 const uint8_t kMaxMenu8Tab                          = 7;
@@ -1390,6 +1392,7 @@ typedef enum {
     ENC_REVERB_LOWCUT                               = 0xB1,  // REVERB page 2: LOW CUT, the high-pass on the reverb's input (ReverbInput.h, V1.23)
     ENC_IO_OUTTONE                                  = 0xB2,  // I/O page: OUT TONE, the master low-pass (OutputTone.h, V1.23) ...
     ENC_IO_INTONE                                   = 0xB3,  // ... and IN TONE, the line-in's low-pass
+    ENC_IO_SDTEST                                   = 0xB4,  // I/O page: SD TEST, the card speed test (SdTest.h): turning it asks to start
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1410,7 +1413,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // METRO_MENU = 0x06
     {ENC_METRO_ACTIVE, ENC_METRO_PRECOUNT, ENC_METRO_SAMPLE, ENC_METRO_VOLUME, ENC_METRO_PREVIEW, ENC_METRO_PREVIEW_LEVEL, ENC_METRO_AUTOSAVE, ENC_FNC_NONE},
     // IO_MENU = 0x07
-    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_IO_OUTTONE, ENC_IO_INTONE, ENC_FNC_NONE, ENC_FNC_NONE},
+    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_IO_OUTTONE, ENC_IO_INTONE, ENC_IO_SDTEST, ENC_FNC_NONE},
     // FILTER_0_MENU = 0x08
     {ENC_FILTER_0_ACTIVE, ENC_FILTER_0_TYPE, ENC_FILTER_0_SLOPE, ENC_FILTER_0_FREQ, ENC_FILTER_0_RESON, ENC_FILTER_0_DRIVE, ENC_FILTER_0_DRY, ENC_FILTER_0_WET},
     // FILTER_1_MENU = 0x09
@@ -1689,7 +1692,8 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_REVERB_X4,           ENC_RES_F, "EXTRA 4   ", "REVERB", "  %", false},
     {ENC_REVERB_LOWCUT,       ENC_RES_F, "LOW CUT   ", "REVERB", " HZ", false},
     {ENC_IO_OUTTONE,          ENC_RES_S, "OUT TONE  ", "I/O   ", "KHZ", false},
-    {ENC_IO_INTONE,           ENC_RES_S, "IN TONE   ", "I/O   ", "KHZ", false}
+    {ENC_IO_INTONE,           ENC_RES_S, "IN TONE   ", "I/O   ", "KHZ", false},
+    {ENC_IO_SDTEST,           ENC_RES_S, "SD TEST   ", "I/O   ", "   ", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -1858,6 +1862,7 @@ typedef enum {
     ALERT_SHUTDOWN                                  = 0x18,
     ALERT_RESTOREAUTOSAVE                           = 0x19,
     ALERT_CRASH                                     = 0x1A,  // the last crash (CrashRecord.h), until ADD or CLEAR
+    ALERT_SDTEST                                    = 0x1B,  // start the SD card speed test (SdTest.h)?
     ALERT_OFF                                       = 0x20
 } AlertType;
 
@@ -1866,6 +1871,7 @@ const char kAlertTextResetPlay[]                    = "RESET PLAY?";
 const char kAlertTextNewFile[]                      = "NEW FILE?";
 const char kAlertTextLoadFile[]                     = "LOAD FILE?";
 const char kAlertTextRestoreAutosave[]              = "RESTORE AUTOSAVE?";
+const char kAlertTextSdTest[]                       = "START THE SD TEST?";
 const char kAlertTextSaveFile[]                     = "SAVE FILE?";
 const char kAlertTextClearFile[]                    = "CLEAR FILE?";
 const char kAlertTextOverwriteFile[]                = "OVERWRITE FILE?";

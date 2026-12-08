@@ -145,6 +145,12 @@ class Controller {
     uint32_t monitorCpuDrawn = 0xFFFFFFFFu;                             // what the screen shows (number, bar, colour)
     uint32_t monitorMemDrawn = 0xFFFFFFFFu;
 
+    // The SD card speed test (SdTest.h, backlog 79): the last run's results, shown on the I/O page.
+    SdTestRun sdTestRun{};
+    uint32_t sdTestDrawnMs = 0;
+    uint32_t sdTestUdrStart = 0;     // I2S underruns when the clock's phase began
+    uint16_t sdTestPeak = 0;         // the worst audio block since the clock's phase began (tenths of a percent)
+
     /* Audio Buffers (I2s Block Processing) ---------------------- */
 
     float audioReceive[I2S_BLOCK_SIZE];                                 // Incoming audio from Line-In
@@ -1024,6 +1030,15 @@ class Controller {
     void lcd_drawIo_MidiInData();
     void lcd_drawIo_MidiOutData();
     void lcd_drawIo_ToneData(uint8_t field_);
+    void lcd_drawIo_SdTestData();
+    void lcd_drawSdTestViewData();
+    void sdTest_ask();
+    void sdTest_run();
+    bool sdTest_runClock(uint8_t clock_);
+    void sdTest_tick(bool force_);
+    void sdTest_readCard();
+    void sdTest_setDivider(uint16_t divider_);
+    void sdTest_writeLog();
     // Eq menu functions
     void lcd_drawEqMenu();
     void lcd_drawEq_ActiveData();

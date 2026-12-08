@@ -2299,6 +2299,11 @@ void Controller::keyboard_action() {
                                             autosave_offerRestore();
                                             break;
 
+                                        case ALERT_SDTEST:
+                                            lcd_clearAlert();
+                                            sdTest_run();
+                                            break;
+
                                         case ALERT_SAVEFILE:
 
                                         case ALERT_OVERWRITEFILE:
@@ -3906,6 +3911,10 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
             if (inToneSetting < kToneOff) io_setInTone(inToneSetting + 1);
             break;
 
+        case ENC_IO_SDTEST:
+            sdTest_ask();
+            break;
+
             // Metronome functions
 
         case ENC_METRO_ACTIVE:
@@ -4637,6 +4646,10 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
 
         case ENC_IO_INTONE:
             if (inToneSetting > 0) io_setInTone(inToneSetting - 1);
+            break;
+
+        case ENC_IO_SDTEST:
+            sdTest_ask();
             break;
 
         case ENC_IO_MIDIIN:
@@ -9076,6 +9089,10 @@ void Controller::lcd_drawAlert() {
             alertText = crashText;
             break;
 
+        case ALERT_SDTEST:
+            alertText = kAlertTextSdTest;
+            break;
+
         case ALERT_SAVEFILE:
             alertText = kAlertTextSaveFile;
             break;
@@ -11758,6 +11775,7 @@ void Controller::lcd_drawIoMenu() {
     lcd.drawText(kHeaderMidiOut, kMenuHeaderTextSize, kMenuHeaderX[3], kMenuHeaderY[3]);
     lcd.drawText("OUT TONE  ", kMenuHeaderTextSize, kMenuHeaderX[4], kMenuHeaderY[4]);
     lcd.drawText("IN TONE   ", kMenuHeaderTextSize, kMenuHeaderX[5], kMenuHeaderY[5]);
+    lcd.drawText("SD TEST   ", kMenuHeaderTextSize, kMenuHeaderX[kIoSdTestTab], kMenuHeaderY[kIoSdTestTab]);
 
     // 4. DATA DRAW
     // Draw current sync/MIDI values. Sign boxes 0 and 1 are managed by SyncInPpqnData/SyncOutPpqnData.
@@ -11767,6 +11785,7 @@ void Controller::lcd_drawIoMenu() {
     lcd_drawIo_MidiOutData();
     lcd_drawIo_ToneData(4);
     lcd_drawIo_ToneData(5);
+    lcd_drawIo_SdTestData();
 }
 
 void Controller::lcd_drawIo_ToneData(uint8_t field_) {
@@ -17068,6 +17087,10 @@ void Controller::io_menuUp() {
         case 5:
             if (inToneSetting < kToneOff) io_setInTone(inToneSetting + 1);
             break;
+
+        case kIoSdTestTab:
+            sdTest_ask();
+            break;
     }
 }
 
@@ -17140,6 +17163,10 @@ void Controller::io_menuDown() {
 
         case 5:
             if (inToneSetting > 0) io_setInTone(inToneSetting - 1);
+            break;
+
+        case kIoSdTestTab:
+            sdTest_ask();
             break;
     }
 }
@@ -17516,6 +17543,327 @@ void Controller::io_setInTone(uint8_t value_) {
         stopSystemPresetTimer();
         startSystemPresetTimer();
     }
+}
+
+/* SD TEST: the card speed test on the I/O page (SdTest.h, SdTestScreens.h; backlog 79) -----------------*/
+
+// The firmware's Lcd for the screens drawn by templates (the generator, file, quantize, LFO, stage and SD TEST
+// screens): the drawing code is a template, so it also runs on a PC in the host tests.
+struct GsLcd {
+    Lcd& l;
+    void setFont(GsFont f) { l.setFont((f == GS_FONT_05x07) ? FONT_05x07 : ((f == GS_FONT_07x09) ? FONT_07x09 : FONT_10x14)); }
+    void setAlignment(GsAlign a) { l.setAlignment((a == GS_LEFT) ? LEFT : ((a == GS_CENTER) ? CENTER : RIGHT)); }
+    void setForeColor(uint16_t c) { l.setForeColor(c); }
+    void setBackColor(uint16_t c) { l.setBackColor(c); }
+    void drawPixel(uint16_t x, uint16_t y) { l.drawPixel(x, y); }
+    void drawVLine(uint16_t x, uint16_t y, int16_t len) { l.drawVLine(x, y, len); }
+    void drawLine(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) { l.drawLine(x0, y0, x1, y1); }
+    void drawRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.drawRect(x, y, w, h); }
+    void fillRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.fillRect(x, y, w, h); }
+    void clearRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.clearRect(x, y, w, h); }
+    void drawText(const char* text, uint16_t length, uint16_t x, uint16_t y) { l.drawText(text, length, x, y); }
+};
+
+// The 32 KB piece lives in the D2 SRAM, which nothing else uses: the SD card's DMA reaches it and the
+// main RAM gives nothing up. The file object is the sample preview's, free while the test runs (the
+// preview is stopped first).
+static uint32_t sdTestBuffer[kSdTestPieceWords] __attribute__((section(".RAM_D2"), aligned(32)));
+extern "C" volatile uint32_t SdErrorCount;  // sd_diskio.c: transfers the driver gave up on
+
+void Controller::lcd_drawIo_SdTestData() {
+    /// @brief The SD TEST field (7th of the I/O page): what turning it does, or how the last test ended.
+    const char* text = "     START";
+    if (sdTestRun.running) {
+        text = "   RUNNING";
+    } else if (sdTestRun.started) {
+        text = ((sdTestRun.stop == SDT_STOP_NONE) && (sdTestBest(sdTestRun) >= 0)) ? "      DONE" : "    FAILED";
+    }
+    lcd_setMenuDataState(WHITE);
+    lcd.drawText(text, kMenuDataTextSize, kMenuDataX[kIoSdTestTab], kMenuDataY[kIoSdTestTab]);
+}
+
+void Controller::lcd_drawSdTestViewData() {
+    /// @brief The SD TEST screen in the lanes while its field is selected: before, during and after a test.
+    GsLcd g{lcd};
+    sdtDraw(g, sdTestRun);
+}
+
+void Controller::sdTest_ask() {
+    /// @brief Turning the SD TEST field asks first (ADD starts, CLEAR cancels): the test takes about three
+    /// minutes and the keys wait meanwhile.
+    if (alertFlag || sdTestRun.running || (menu != IO_MENU)) return;
+    if (menuTab != kIoSdTestTab) {
+        // Its encoder turned while another field was selected: the field is selected and its screen
+        // drawn now, so the question stays on top of it.
+        preMenuTab = menuTab;
+        menuTab = kIoSdTestTab;
+        lcd_transitionSelect();
+        lcd_drawLaneView();
+    }
+    alertFlag = true;
+    alertType = ALERT_SDTEST;
+    lcd_drawAlert();
+}
+
+void Controller::sdTest_setDivider(uint16_t divider_) {
+    /// @brief The card clock: kernel clock / (2 x divider_). Written between transfers (the data and
+    /// command paths are idle once a file call has returned). hsd2.Init.ClockDiv keeps the normal
+    /// divider, so a card initialised again after an error comes back at the normal clock.
+    MODIFY_REG(hsd2.Instance->CLKCR, SDMMC_CLKCR_CLKDIV, static_cast<uint32_t>(divider_));
+    const uint32_t t0 = DWT_CYCCNT;
+    while ((DWT_CYCCNT - t0) < 5500u) {  // 10 us: a few card clocks at the slowest setting before the next command
+    }
+}
+
+void Controller::sdTest_readCard() {
+    /// @brief The card's identity: the CID and capacity the driver read at start-up, and the speed class
+    /// from the SD status (ACMD13, a 64-byte read the driver also makes at every start).
+    SdTestCard& c = sdTestRun.card;
+    HAL_SD_CardCIDTypeDef cid;
+    HAL_SD_GetCardCID(&hsd2, &cid);
+    c.maker = cid.ManufacturerID;
+    sdTestSetOem(c, cid.OEM_AppliID);
+    sdTestSetName(c, cid.ProdName1, cid.ProdName2);
+    c.revision = cid.ProdRev;
+    c.made = cid.ManufactDate;
+    HAL_SD_CardInfoTypeDef info;
+    HAL_SD_GetCardInfo(&hsd2, &info);
+    c.blocks = (info.LogBlockSize == 512u) ? info.LogBlockNbr : static_cast<uint32_t>((static_cast<uint64_t>(info.LogBlockNbr) * info.LogBlockSize) / 512u);
+    c.highCapacity = (info.CardType == CARD_SDHC_SDXC) ? 1 : 0;
+    HAL_SD_CardStatusTypeDef status;
+    if (HAL_SD_GetCardStatus(&hsd2, &status) == HAL_OK) {
+        c.speedClass = status.SpeedClass;
+        c.uhsGrade = status.UhsSpeedGrade;
+        c.videoClass = status.VideoSpeedClass;
+    }
+}
+
+void Controller::sdTest_tick(bool force_) {
+    /// @brief Between two pieces: feeds the watchdog, and four times a second reads the audio load (the
+    /// worst block, for the clock being tested and for the CPU bar), counts the dropouts and redraws the
+    /// row being tested and the progress.
+    IWDG1->KR = 0xAAAA;
+    const uint32_t now = HAL_GetTick();
+    if (!force_ && ((now - sdTestDrawnMs) < kMonitorPeriodMs)) return;
+    sdTestDrawnMs = now;
+
+    const uint32_t budget = loadBlockBudget(SystemCoreClock, I2S_BLOCK_SIZE, static_cast<uint32_t>(AUDIO_SAMPLE_RATE));
+    __disable_irq();
+    const LoadReading load = loadMeterTake(dspLoad);
+    __enable_irq();
+    if (load.blocks > 0) {
+        const uint32_t peak = loadPermille(load.peak, budget);
+        if (peak > sdTestPeak) sdTestPeak = static_cast<uint16_t>((peak > 0xFFFFu) ? 0xFFFFu : peak);
+        monitorCpuShown = monitorHold(monitorCpuShown, peak);
+        if (peak > monitorCpuMax) monitorCpuMax = peak;
+    }
+    lcd_drawMonitorBar(kMonitorCpuTextY, kMonitorCpuBarY, monitorCpuShown, monitorCpuDrawn);
+
+    if (!sdTestRun.running) return;
+    SdTestClock& k = sdTestRun.clock[sdTestRun.current];
+    if ((k.state == SDT_WRITING) || (k.state == SDT_READING)) {
+        k.audioPeak = sdTestPeak;
+        const uint32_t drops = i2sUdrCount - sdTestUdrStart;
+        k.underruns = static_cast<uint16_t>((drops > 0xFFFFu) ? 0xFFFFu : drops);
+    }
+    GsLcd g{lcd};
+    sdtDrawRow(g, sdTestRun, sdTestRun.current, force_);  // cleared only when the phase changes: no flicker
+    if (force_) {
+        sdtDrawFoot(g, sdTestRun);
+    } else {
+        sdtDrawProgress(g, sdTestRun);
+    }
+}
+
+bool Controller::sdTest_runClock(uint8_t clock_) {
+    /// @brief One clock: System/SdTest.tmp written in 32 KB pieces (64 MB), closed, read back and every
+    /// word compared with the pattern. Each piece is timed on its own (DWT), with the audio interrupt
+    /// running as in use. Returns true when the clock passed; any error ends the clock there.
+    SdTestClock& k = sdTestRun.clock[clock_];
+    const uint32_t seed = sdTestSeed(clock_);
+    const uint32_t errorsBefore = SdErrorCount;
+    const uint32_t cyclesPerUs = SystemCoreClock / 1000000u;
+    sdTestRun.current = clock_;
+    sdTestUdrStart = i2sUdrCount;
+    sdTestPeak = 0;
+    sdTest_setDivider(kSdTestDivider[clock_]);
+
+    // 1. WRITE. The file's directory entry is written after the first piece (f_sync), so that a file left
+    // by a failed write can still be deleted with all its clusters.
+    k.state = SDT_WRITING;
+    sdTest_tick(true);
+    bool ok = (f_open(&previewFile, kSdTestFileName, FA_CREATE_ALWAYS | FA_WRITE) == FR_OK);
+    if (!ok && (clock_ == 0) && !SdBad && (SdErrorCount == errorsBefore)) {
+        // The file system refused the file before any card traffic failed: not the card's speed.
+        k.state = SDT_WAITING;
+        sdTestRun.stop = SDT_STOP_NO_FILE;
+        sdTest_setDivider(kSdTestNormalDivider);
+        return false;
+    }
+    for (uint32_t p = 0; ok && (p < kSdTestPieces); p++) {
+        sdTestFill(sdTestBuffer, kSdTestPieceWords, p * kSdTestPieceWords, seed);
+        UINT done = 0;
+        const uint32_t t0 = DWT_CYCCNT;
+        FRESULT fr = f_write(&previewFile, sdTestBuffer, kSdTestPieceBytes, &done);
+        if ((fr == FR_OK) && (p == 0)) fr = f_sync(&previewFile);
+        const uint32_t us = (DWT_CYCCNT - t0) / cyclesPerUs;
+        if ((fr != FR_OK) || (done != kSdTestPieceBytes)) {
+            ok = false;
+            break;
+        }
+        sdTestAdd(k.write, us, kSdTestPieceBytes);
+        sdTest_tick(false);
+    }
+    if (ok) {
+        const uint32_t t0 = DWT_CYCCNT;
+        ok = (f_close(&previewFile) == FR_OK);  // the last FAT sectors and the directory entry: part of the throughput
+        k.write.us += (DWT_CYCCNT - t0) / cyclesPerUs;
+    } else {
+        f_close(&previewFile);
+    }
+    if (!ok) k.state = SDT_WRITE_ERROR;
+
+    // 2. READ AND COMPARE
+    if (ok) {
+        k.state = SDT_READING;
+        sdTest_tick(true);
+        ok = (f_open(&previewFile, kSdTestFileName, FA_READ) == FR_OK);
+        for (uint32_t p = 0; ok && (p < kSdTestPieces); p++) {
+            UINT done = 0;
+            const uint32_t t0 = DWT_CYCCNT;
+            const FRESULT fr = f_read(&previewFile, sdTestBuffer, kSdTestPieceBytes, &done);
+            const uint32_t us = (DWT_CYCCNT - t0) / cyclesPerUs;
+            if ((fr != FR_OK) || (done != kSdTestPieceBytes)) {
+                ok = false;
+                break;
+            }
+            sdTestAdd(k.read, us, kSdTestPieceBytes);
+            uint32_t firstBad = 0;
+            const uint32_t bad = sdTestCheck(sdTestBuffer, kSdTestPieceWords, p * kSdTestPieceWords, seed, firstBad);
+            if ((bad > 0) && (k.badWords == 0)) k.firstBad = firstBad;  // the first in the file
+            k.badWords += bad;
+            sdTest_tick(false);
+        }
+        f_close(&previewFile);
+        if (!ok) {
+            k.state = SDT_READ_ERROR;
+        } else if (k.badWords > 0) {
+            k.state = SDT_BAD_DATA;
+        } else {
+            k.state = SDT_PASSED;
+        }
+    }
+
+    // 3. THE CLOCK'S FIGURES
+    k.driverErrors = SdErrorCount - errorsBefore;
+    if ((k.state == SDT_PASSED) && (k.driverErrors > 0)) k.state = SDT_READ_ERROR;  // cannot happen (every driver error fails the call): kept honest
+    k.audioPeak = sdTestPeak;
+    const uint32_t drops = i2sUdrCount - sdTestUdrStart;
+    k.underruns = static_cast<uint16_t>((drops > 0xFFFFu) ? 0xFFFFu : drops);
+    sdTest_setDivider(kSdTestNormalDivider);
+    return k.state == SDT_PASSED;
+}
+
+void Controller::sdTest_writeLog() {
+    /// @brief Appends one line per clock tested to System/SdTest.log (SdTest.h: the card, the clock and
+    /// every figure, so a line can be read alone).
+    sdTestRun.logWritten = 0;
+    FIL& f = previewFile;
+    if (f_open(&f, kSdTestLogName, FA_OPEN_APPEND | FA_WRITE) != FR_OK) return;
+    bool ok = true;
+    char line[kSdTestLogLineSize];
+    for (uint8_t c = 0; c < kSdTestClocks; c++) {
+        const uint8_t s = sdTestRun.clock[c].state;
+        if ((s == SDT_WAITING) || (s == SDT_SKIPPED)) continue;
+        sdTestLogLine(sdTestRun, c, FW_VERSION_MAJOR, FW_VERSION_MINOR, line, sizeof line);
+        UINT written = 0;
+        const UINT len = static_cast<UINT>(strlen(line));
+        if ((f_write(&f, line, len, &written) != FR_OK) || (written != len)) ok = false;
+    }
+    if (f_close(&f) != FR_OK) ok = false;
+    sdTestRun.logWritten = ok ? 1 : 0;
+}
+
+void Controller::sdTest_run() {
+    /// @brief The SD card speed test (SdTest.h; backlog 79, step 1), after the confirmation. It holds the
+    /// main loop for its length (about three minutes), as a long sample load does: the audio, the
+    /// sequencer and the LEDs go on in their interrupts, the keys wait. The watchdog is fed after every
+    /// piece. At 3.75, 8, 12 and 24 MHz in turn; the first clock with an error ends it. The file is
+    /// deleted and the card is back at 3.75 MHz at the end, whatever happened.
+    if ((menu != IO_MENU) || (menuTab != kIoSdTestTab) || sdTestRun.running) return;
+    const uint32_t kernelHz = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SDMMC);
+    sdTestReset(sdTestRun, (kernelHz >= 1000u) ? (kernelHz / 1000u) : 240000u);
+    sdTestRun.started = 1;
+    sdTestRun.playing = playActive ? 1 : 0;
+    watchdog_stage(WD_STAGE_SDTEST);
+    __HAL_RCC_D2SRAM1_CLK_ENABLE();  // the D2 SRAM holding the piece (enabled from reset; made sure)
+    __HAL_RCC_D2SRAM2_CLK_ENABLE();
+
+    // 1. THE CARD: ready, its file closed, room for the file (a file left by a test cut short goes first).
+    if (!sd.ready || SdBad) {
+        sdTestRun.stop = SDT_STOP_NO_CARD;
+    } else {
+        if (previewVoice.state == PREVIEW_PLAY) previewVoice.state = PREVIEW_STOP;
+        previewPending = false;
+        if (previewFileOpen) {
+            f_close(&previewFile);
+            previewFileOpen = false;
+        }
+        f_unlink(kSdTestFileName);
+        DWORD freeClusters = 0;
+        FATFS* fs = &sd.fs;
+        if (f_getfree(SDPath, &freeClusters, &fs) == FR_OK) sdTestRun.freeMiB = static_cast<uint32_t>((static_cast<uint64_t>(freeClusters) * fs->csize) / 2048u);
+        if (sdTestRun.freeMiB < kSdTestNeedMiB) sdTestRun.stop = SDT_STOP_NO_SPACE;
+    }
+    if (sdTestRun.stop != SDT_STOP_NONE) {
+        lcd_drawIo_SdTestData();
+        viewFull = true;
+        return;
+    }
+    keyboard_disable();
+    sdTest_readCard();
+    sdTestRun.running = 1;
+    lcd_drawIo_SdTestData();
+    lcd_drawLaneView();
+
+    // 2. THE AUDIO LOAD BEFORE: the worst block of one second, to compare with the load during the test.
+    sdTestPeak = 0;
+    sdTest_tick(true);
+    sdTestPeak = 0;
+    const uint32_t before = HAL_GetTick();
+    while ((HAL_GetTick() - before) < 1000u) sdTest_tick(false);
+    sdTest_tick(true);
+    sdTestRun.audioBefore = sdTestPeak;
+
+    // 3. THE CLOCKS, until one fails
+    bool failed = false;
+    for (uint8_t c = 0; c < kSdTestClocks; c++) {
+        if (failed) {
+            sdTestRun.clock[c].state = SDT_SKIPPED;
+            continue;
+        }
+        GsLcd g{lcd};
+        failed = !sdTest_runClock(c);
+        sdtDrawRow(g, sdTestRun, c);
+    }
+
+    // 4. BACK TO NORMAL: the clock, the card after an error (initialised again at 3.75 MHz, as the main
+    // loop does after a lost transfer), the file deleted, the results logged.
+    sdTest_setDivider(kSdTestNormalDivider);
+    if (SdBad) {
+        sd.lostMs = HAL_GetTick();
+        sd.ready = false;
+        f_close(&sd.file);
+        sd_reinitialize();
+    }
+    IWDG1->KR = 0xAAAA;
+    sdTestRun.fileDeleted = (f_unlink(kSdTestFileName) == FR_OK) ? 1 : 0;
+    sdTest_writeLog();
+    if (sdTestRun.fileDeleted) sd_getSpace();
+    sdTestRun.running = 0;
+    keyboard_enable();
+    lcd_drawIo_SdTestData();
+    viewFull = true;  // the whole screen with the outcome, at the next pass
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -23709,7 +24057,8 @@ bool Controller::laneViewHidden() const {
     /// refreshed instead.
     return (menu == EUCLID_MENU) || (menu == SONG_MENU) || (menu == LFO_MENU) || (menu == CHAIN_MENU) || (menu == STAGE_MENU) || (menu == ROUTING_MENU) || (menu == FILTER_0_MENU) || (menu == FILTER_1_MENU) || (menu == EQ_MENU) || (menu == LAYER_INST_1_MENU) || (menu == DUB_MENU) || (menu == NOTE_MENU) ||
            (((menu == FILE_MENU) || (menu == DRUMKIT_MENU)) && (menuTab > 0)) ||  // the load, save and clear tabs show the slots
-           ((menu == RHYTHM_MENU) && (menuTab >= 3));                              // the QUANTIZE and STRENGTH fields show the grids
+           ((menu == RHYTHM_MENU) && (menuTab >= 3)) ||                            // the QUANTIZE and STRENGTH fields show the grids
+           ((menu == IO_MENU) && (menuTab == kIoSdTestTab));                       // the SD TEST field shows its screen
 }
 
 void Controller::lcd_drawLaneView() {
@@ -23784,6 +24133,9 @@ void Controller::lcd_drawLaneViewData() {
             break;
         case RHYTHM_MENU:
             lcd_drawQuantizeViewData();
+            break;
+        case IO_MENU:
+            lcd_drawSdTestViewData();
             break;
         default:
             break;
@@ -24544,21 +24896,7 @@ void Controller::lcd_drawSampleViewData() {
 
 /* Generator screens (GeneratorView.h, GeneratorScreens.h) -----------------------------*/
 
-// The firmware's Lcd for the generator screens: the drawing code is a template (it also runs on a PC).
-struct GsLcd {
-    Lcd& l;
-    void setFont(GsFont f) { l.setFont((f == GS_FONT_05x07) ? FONT_05x07 : ((f == GS_FONT_07x09) ? FONT_07x09 : FONT_10x14)); }
-    void setAlignment(GsAlign a) { l.setAlignment((a == GS_LEFT) ? LEFT : ((a == GS_CENTER) ? CENTER : RIGHT)); }
-    void setForeColor(uint16_t c) { l.setForeColor(c); }
-    void setBackColor(uint16_t c) { l.setBackColor(c); }
-    void drawPixel(uint16_t x, uint16_t y) { l.drawPixel(x, y); }
-    void drawVLine(uint16_t x, uint16_t y, int16_t len) { l.drawVLine(x, y, len); }
-    void drawLine(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) { l.drawLine(x0, y0, x1, y1); }
-    void drawRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.drawRect(x, y, w, h); }
-    void fillRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.fillRect(x, y, w, h); }
-    void clearRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.clearRect(x, y, w, h); }
-    void drawText(const char* text, uint16_t length, uint16_t x, uint16_t y) { l.drawText(text, length, x, y); }
-};
+// (GsLcd, the firmware's Lcd for the screens drawn by templates, is defined with the SD TEST further up.)
 
 void Controller::lcd_drawGenViewData() {
     /// @brief The GEN view (instrument page 2 while a generator plays instead of the sample): the

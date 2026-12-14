@@ -41,6 +41,7 @@
 
 #include "DspMath.h"
 #include "FilterCurve.h"
+#include "FixedText.h"
 #include "FilterGlide.h"
 
 enum ChBlock : uint8_t { CH_ENV = 0, CH_DRIVE, CH_FILTER, CH_EQ, CH_COMP, CH_IMAGE, CH_BLOCKS };
@@ -637,33 +638,37 @@ inline void chParamText(ChBlock b_, uint8_t i_, const ChSettings& s_, char* out_
         }
         case CK_HZ: {
             const float hz = chHz(v);
-            if (hz < 1000.0f) snprintf(t, sizeof t, "%.0f", static_cast<double>(hz));
-            else snprintf(t, sizeof t, "%.1f", static_cast<double>(hz) / 1000.0);
+            if (hz < 1000.0f) fixedText(t, sizeof t, hz, 0);
+            else fixedText(t, sizeof t, hz / 1000.0f, 1);
             break;
         }
         case CK_HPHZ: {
             if (v == 0) snprintf(t, sizeof t, "OFF");
-            else if (chHz(v) < 1000.0f) snprintf(t, sizeof t, "%.0f", static_cast<double>(chHz(v)));
-            else snprintf(t, sizeof t, "%.1f", static_cast<double>(chHz(v)) / 1000.0);
+            else if (chHz(v) < 1000.0f) fixedText(t, sizeof t, chHz(v), 0);
+            else fixedText(t, sizeof t, chHz(v) / 1000.0f, 1);
             break;
         }
-        case CK_Q: snprintf(t, sizeof t, "%.2f", static_cast<double>(chQ(v))); break;
+        case CK_Q: fixedText(t, sizeof t, chQ(v), 2); break;
         case CK_MS: {
             const float ms = (p.offset == CH_OFS(envAttack)) ? chAttackMs(v) : ((p.offset == CH_OFS(compAttack)) ? chCompAttackMs(v) : chCompReleaseMs(v));
-            if (ms < 10.0f) snprintf(t, sizeof t, "%.1f", static_cast<double>(ms));
-            else snprintf(t, sizeof t, "%.0f", static_cast<double>(ms));
+            fixedText(t, sizeof t, ms, (ms < 10.0f) ? 1 : 0);
             break;
         }
         case CK_DECAY:
             if (v >= kChMaxIndex) snprintf(t, sizeof t, "HOLD");
-            else snprintf(t, sizeof t, "%.0f", static_cast<double>(chDecayMs(v)));
+            else fixedText(t, sizeof t, chDecayMs(v), 0);
             break;
         case CK_DB: {
             const float db = (p.offset == CH_OFS(eqGain)) ? chEqDb(v) : ((p.offset == CH_OFS(compThresh)) ? chThreshDb(v) : chMakeupDb(v));
-            snprintf(t, sizeof t, (p.offset == CH_OFS(eqGain)) ? "%+.1f" : "%.1f", static_cast<double>(db));
+            fixedText(t, sizeof t, db, 1, p.offset == CH_OFS(eqGain));
             break;
         }
-        case CK_RATIO: snprintf(t, sizeof t, "%.1f:1", static_cast<double>(chRatio(v))); break;
+        case CK_RATIO: {
+            char n[16];
+            fixedText(n, sizeof n, chRatio(v), 1);
+            snprintf(t, sizeof t, "%.6s:1", n);
+            break;
+        }
         case CK_SIDE:
             if (v == 0) snprintf(t, sizeof t, "SELF");
             else snprintf(t, sizeof t, "LAYER %u", static_cast<unsigned>(v));
@@ -671,7 +676,7 @@ inline void chParamText(ChBlock b_, uint8_t i_, const ChSettings& s_, char* out_
         case CK_WIDTH: snprintf(t, sizeof t, "%u", static_cast<unsigned>(v * 2u)); break;
         case CK_BASS:
             if (v == 0) snprintf(t, sizeof t, "OFF");
-            else snprintf(t, sizeof t, "%.0f", static_cast<double>(chBassHz(v)));
+            else fixedText(t, sizeof t, chBassHz(v), 0);
             break;
         default: snprintf(t, sizeof t, "%u", static_cast<unsigned>(v)); break;
     }

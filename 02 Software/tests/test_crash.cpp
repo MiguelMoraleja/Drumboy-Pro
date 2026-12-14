@@ -102,7 +102,7 @@ int main() {
         char text2[40];
         crashAlertText(&w, text2, sizeof text2);
         CHECK(crashValid(&w) && w.psr == 0x0802AB1Cu && w.bfar == 0x08011234u && w.mmfar == 0x24001000u && w.sp == 241, "stall pc, lr and sp in the record");
-        CHECK(std::string(text2) == "CRASH 7 S04 P16 @2AB1C" && strlen(text2) <= 22, "alert with the stall address: %s", text2);
+        CHECK(std::string(text2) == "CRASH 7 S04 P16 #2AB1C" && strlen(text2) <= 22, "alert with the stall address: %s", text2);
         sr.magic = 0;
         crashFromWatchdog(&w, &st, &sr, (1u << 8) | 21u);
         crashAlertText(&w, text2, sizeof text2);

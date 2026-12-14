@@ -40,6 +40,7 @@
 #include "Automation.h"
 #include "ReverbTypes.h"
 #include "ReverbInput.h"
+#include "FxScreens.h"
 #include "OutputTone.h"
 #include "NoteView.h"
 #include "Pan.h"
@@ -695,6 +696,7 @@ const RGB16Color GRAY_95                            = 0xF79E;
 static_assert((kGsBlack == BLACK) && (kGsWhite == WHITE) && (kGsYellow == YELLOW) && (kGsGreen == GREEN) && (kGsCyan == CYAN) && (kGsMagenta == MAGENTA) &&
                   (kGsGray25 == GRAY_25) && (kGsGray50 == GRAY_50) && (kGsGray75 == GRAY_75),
               "GeneratorScreens.h uses the colours of Global.h");
+static_assert(kFvRed == RED, "FxScreens.h uses the red of Global.h");
 const RGB16Color kLayerColorPalette[]               = {WHITE, GRAY_75, WHITE, GRAY_75, WHITE, GRAY_75, WHITE, GRAY_75, WHITE, GRAY_75};
 
 const RGB16Color kBeatSelectedColor                 = MAGENTA;

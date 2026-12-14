@@ -80,9 +80,9 @@ static inline void crashAlertText(const CrashRecord* r_, char* out_, size_t size
         // screen so the card need not be read.
         const unsigned long stage = (r_->pc >> 8) & 0xFF, page = r_->pc & 0xFF, load = r_->sp / 10;
         if (r_->psr != 0) {
-            // The stall detector (SysTick) saw where the main loop was stuck: "CRASH 7 S15 P16 @2AB1C" = flash address 0802AB1C
+            // The stall detector (SysTick) saw where the main loop was stuck: "CRASH 7 S15 P16 #2AB1C" = flash address 0802AB1C
             // (the full address and the caller are in System/Crash.log: psr = pc, bfar = lr).
-            snprintf(out_, size_, "CRASH 7 S%02lu P%02lX @%05lX", stage, page, (unsigned long)(r_->psr & 0xFFFFFu));
+            snprintf(out_, size_, "CRASH 7 S%02lu P%02lX #%05lX", stage, page, (unsigned long)(r_->psr & 0xFFFFFu));
         } else if (load >= 99) {
             snprintf(out_, size_, "CRASH 7 S%02lu P%02lX LOV", stage, page);
         } else {
@@ -140,7 +140,8 @@ typedef struct {
 // and the link register of the code it interrupted here, every 50 ms while the loop is stalled, and clears it when
 // the loop runs again. It sits in the 16 bytes between the stage block and the crash record. At a watchdog restart
 // the record holds it (psr = pc, bfar = lr, mmfar = sp), so System/Crash.log names the code that hung:
-// arm-none-eabi-addr2line -f -C -e build/app.elf 0xPC (the screen shows the low 20 bits: CRASH 7 S15 P16 @2AB1C).
+// arm-none-eabi-addr2line -f -C -e build/app.elf 0xPC (the screen shows the low 20 bits: CRASH 7 S15 P16 #2AB1C).
+// Since V1.25, when the loop is stuck in HAL_Delay the pc is HAL_Delay's caller (the return address) and lr the wait loop.
 #define STALL_ADDRESS 0x2001FFB0u
 #define STALL_MAGIC 0x53544C4Cu  // "STLL"
 #define STALL_AFTER_MS 4000u

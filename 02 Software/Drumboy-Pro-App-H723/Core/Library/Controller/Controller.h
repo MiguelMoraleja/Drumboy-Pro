@@ -329,6 +329,14 @@ class Controller {
     bool ccUiDirty = false;                     // something changed through the controller: the DUB page redraws soon
     uint32_t ccUiMs = 0;
     uint32_t lfoViewKey = 0;                    // 0 = the LFO overview is not drawn
+    // The REVERB and DELAY views (FxView.h, FxScreens.h, V1.25): fxPeak[node][0] what goes in, [1] what comes back (the wet, without the
+    // dry), node 0 EFFECT 1, 1 EFFECT 2, 2 REVERB; peaks since the last readout (audio interrupt).
+    volatile float fxPeak[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+    float fxWetRun = 0.0f;                      // the delay's wet peak within a block (audio interrupt only)
+    FvMeter fxMeter[2];                         // IN and OUT of the view's node as shown
+    uint32_t fxMeterDrawn[2] = {0, 0};          // their keys as drawn (0 = nothing drawn)
+    uint32_t fxViewKey = 0;                     // 0 = no REVERB or DELAY view drawn
+    uint32_t fxViewStateDrawn = 0;
     uint32_t lfoViewStateDrawn = 0;
     int16_t lfoDotDrawn = -1;                   // the phase dot's plot column as drawn (-1 = none)
     ChSettings chSettings[kLayerLibrarySize];   // the channel strip of each layer (ChannelStrip.h), saved in the song's CHN block
@@ -492,6 +500,10 @@ class Controller {
     void processAudioChannelStrips();
     uint32_t lfoViewState() const;
     void lcd_drawLfoViewData();
+    int8_t fxViewNode() const;
+    uint32_t fxViewState() const;
+    void lcd_drawFxViewData();
+    void lcd_drawFxMeters();
     void lcd_drawLfoViewPlay();
     void perf_step(EncoderFunc function_, bool up_);
     void lcd_drawPerformMenu();

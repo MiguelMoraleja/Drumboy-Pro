@@ -24058,7 +24058,8 @@ bool Controller::laneViewHidden() const {
     return (menu == EUCLID_MENU) || (menu == SONG_MENU) || (menu == LFO_MENU) || (menu == CHAIN_MENU) || (menu == STAGE_MENU) || (menu == ROUTING_MENU) || (menu == FILTER_0_MENU) || (menu == FILTER_1_MENU) || (menu == EQ_MENU) || (menu == LAYER_INST_1_MENU) || (menu == DUB_MENU) || (menu == NOTE_MENU) ||
            (((menu == FILE_MENU) || (menu == DRUMKIT_MENU)) && (menuTab > 0)) ||  // the load, save and clear tabs show the slots
            ((menu == RHYTHM_MENU) && (menuTab >= 3)) ||                            // the QUANTIZE and STRENGTH fields show the grids
-           ((menu == IO_MENU) && (menuTab == kIoSdTestTab));                       // the SD TEST field shows its screen
+           ((menu == IO_MENU) && (menuTab == kIoSdTestTab)) ||                     // the SD TEST field shows its screen
+           (fxViewNode() >= 0);                                                    // REVERB, and an EFFECT page while it is a DELAY (FxScreens.h)
 }
 
 void Controller::lcd_drawLaneView() {
@@ -24081,6 +24082,9 @@ void Controller::lcd_drawLaneView() {
     quantizeViewKey = 0;                                              // and no quantize screen
     perfViewKey = 0;                                                  // and no PERFORM page
     lfoViewKey = 0;                                                   // and no LFO overview
+    fxViewKey = 0;                                                    // and no REVERB or DELAY view
+    fxMeterDrawn[0] = fxMeterDrawn[1] = 0;
+    fxMeter[0] = fxMeter[1] = FvMeter();                              // (the meters start again on the page that opens)
     ccWindowDrawn = -1;                                               // and no marker of the controller's strips
     ccMonitorDrawnKey = 0;                                            // and no controller message
     fsDrawnSlot = -1;
@@ -24136,6 +24140,11 @@ void Controller::lcd_drawLaneViewData() {
             break;
         case IO_MENU:
             lcd_drawSdTestViewData();
+            break;
+        case REVERB_MENU:
+        case EFFECT_0_MENU:
+        case EFFECT_1_MENU:
+            lcd_drawFxViewData();
             break;
         default:
             break;
@@ -24263,6 +24272,7 @@ void Controller::lcd_updateLaneView() {
     if ((menu == RHYTHM_MENU) && (quantizeViewState() != quantizeViewStateDrawn)) viewDirty = true;
     if ((menu == SONG_MENU) && (songPage == 1) && (perfViewState() != perfViewStateDrawn)) viewDirty = true;
     if ((menu == LFO_MENU) && (lfoViewState() != lfoViewStateDrawn)) viewDirty = true;
+    if ((fxViewNode() >= 0) && (fxViewState() != fxViewStateDrawn)) viewDirty = true;
     if ((menu == CHAIN_MENU) && (chainViewState() != chainViewStateDrawn)) viewDirty = true;
     if ((menu == STAGE_MENU) && (stageViewState() != stageViewStateDrawn)) viewDirty = true;
     if ((laneViewShown != menu) || viewFull) {
@@ -26087,6 +26097,94 @@ void Controller::lcd_drawLfoViewPlay() {
     }
     if (column >= 0) lvDrawDot(g, LvLfoWave{lfoSineTable, lfo.type}, kLfoTableSize, lfo.invert, lfo.depth, static_cast<uint16_t>(column), (lfo.type == kLfoTypePulse) ? lfo.width : static_cast<uint8_t>(0));
     lfoDotDrawn = column;
+}
+
+/* REVERB and DELAY views: the full-area views of the REVERB page and of an EFFECT page while it is a DELAY (FxView.h, FxScreens.h) ---*/
+
+int8_t Controller::fxViewNode() const {
+    /// @brief Which effect node the open page's view shows: 0 EFFECT 1, 1 EFFECT 2 (while their type is DELAY), 2 REVERB (both pages); -1 none.
+    if (menu == REVERB_MENU) return 2;
+    if ((menu == EFFECT_0_MENU) && (effect[0].type == EF_DELAY)) return 0;
+    if ((menu == EFFECT_1_MENU) && (effect[1].type == EF_DELAY)) return 1;
+    return -1;
+}
+
+uint32_t Controller::fxViewState() const {
+    /// @brief A fingerprint of what the REVERB or DELAY view shows besides its live meters. Never 0.
+    uint32_t h = 2166136261u;
+    auto mix = [&h](uint32_t v) { h = (h ^ v) * 16777619u; };
+    const int8_t node = fxViewNode();
+    mix(static_cast<uint32_t>(node + 1));
+    mix(dubMix.on ? 1u : 0u);
+    if (node == 2) {
+        mix(reverb.active ? 1u : 0u);
+        mix(reverb.type);
+        mix((static_cast<uint32_t>(reverb.size) << 24) | (static_cast<uint32_t>(reverb.decay) << 16) | (static_cast<uint32_t>(reverb.damping) << 8) | reverb.preDelay);
+        mix((static_cast<uint32_t>(reverb.x[0]) << 24) | (static_cast<uint32_t>(reverb.x[1]) << 16) | (static_cast<uint32_t>(reverb.x[2]) << 8) | reverb.x[3]);
+        mix((static_cast<uint32_t>(reverb.lowCut) << 8) | reverb.wet);
+    } else if (node >= 0) {
+        const Effect& e = effect[node];
+        const Delay& d = e.delay;
+        mix(e.active ? 1u : 0u);
+        mix((static_cast<uint32_t>(d.aTime) << 24) | (static_cast<uint32_t>(d.bLevel) << 16) | (static_cast<uint32_t>(d.cFeedback) << 8) | d.dDamping);
+        mix((static_cast<uint32_t>(d.eDry) << 16) | (static_cast<uint32_t>(d.fWet) << 8) | ((node == 0) ? dubMix.echoWidth : 0u));
+        mix(rhythm.tempo);
+        mix(static_cast<uint32_t>(finiteOrZero(d.boost) * 50.0f));  // the X-Y pad's boost, in steps of 0.02
+    }
+    return h | 1u;
+}
+
+void Controller::lcd_drawFxViewData() {
+    /// @brief The REVERB or DELAY view from nothing (but the lane area's clear): title, line, plot, caption and the meters.
+    fxViewStateDrawn = fxViewState();
+    const int8_t node = fxViewNode();
+    if (node < 0) return;
+    GsLcd g{lcd};
+    char title[64], info[128];
+    if (node == 2) {
+        const uint8_t lowCut = (reverb.lowCut <= kReverbLowCutMax) ? reverb.lowCut : 0;
+        const float cutHz = (lowCut > 0) ? static_cast<float>(kFilterFrequencyDataLibrary[lowCut].data) : 0.0f;
+        const FvTail t = fvReverbTail(reverb.type, reverb.current(), kReverbPreDelayDataLibrary[reverb.preDelay].data, cutHz);
+        snprintf(title, sizeof title, "REVERB  %s%s", lfoTrimmed(reverbTypeName(reverb.type)), reverb.active ? "" : "  OFF");
+        fvReverbInfo(t, static_cast<uint16_t>(cutHz + 0.5f), reverb.wet, dubMix.on, info, sizeof info);
+        fvDrawReverbView(g, t, reverb.active, title, info, reverb.type == REVERB_SPRING);
+    } else {
+        const Effect& e = effect[node];
+        const Delay& d = e.delay;
+        const bool dub = dubMix.on;
+        const bool desk = dub && (node == 0);  // DUB mode: effect 1 takes all of the desk's send (DubMix.h, dubEchoLevel)
+        const uint8_t timeIndex = (d.aTime <= kMaxDelayTime) ? d.aTime : kInitialDelayTime;
+        FvDelayIn in;
+        in.beats = kDelayTimeDataLibrary[timeIndex].data;
+        in.tempo = rhythm.tempo;
+        in.level = dubEchoLevel(desk, d.level);
+        in.loopGain = d.feedback + d.boost;
+        in.dampingAlpha = d.dampingAlpha;
+        in.wet = static_cast<float>(d.fWet) * 0.01f;
+        in.dry = static_cast<float>(d.eDry) * 0.01f * dubDryScale(dub);
+        const FvRepeats r = fvDelayRepeats(in);
+        const uint8_t ping = ((node == 0) && (pingPongWidth(dubMix.echoWidth, d.lag, kDelaySize) > 0.0f)) ? dubMix.echoWidth : 0;
+        fvDelayTitle(static_cast<uint8_t>(node), r, lfoTrimmed(kDelayTimeDataLibrary[timeIndex].nameLongR), timeIndex, rhythm.tempo, title, sizeof title);
+        fvDelayInfo(d.cFeedback, d.boost > 0.0f, d.dDamping, desk ? 100 : d.bLevel, desk, d.fWet, d.eDry, dub, ping, info, sizeof info);
+        fvDrawDelayView(g, r, e.active, title, info);
+    }
+    fxViewKey = 1;
+    fxMeterDrawn[0] = fxMeterDrawn[1] = 0;
+    lcd_drawFxMeters();
+}
+
+void Controller::lcd_drawFxMeters() {
+    /// @brief The view's IN and OUT meters (25 times a second, with the lane meters), each redrawn only when what it shows changes.
+    const int8_t node = fxViewNode();
+    if ((node < 0) || (fxViewKey == 0)) return;
+    const bool on = (node == 2) ? reverb.active : effect[node].active;
+    GsLcd g{lcd};
+    for (uint8_t m = 0; m < 2; m++) {
+        const uint32_t key = fvMeterKey(fxMeter[m], on) | 1u;
+        if (key == fxMeterDrawn[m]) continue;
+        fxMeterDrawn[m] = key;
+        fvDrawMeter(g, m, fxMeter[m], on);
+    }
 }
 
 /* PERFORM: the second step of the SONG key (PerformView.h, PerformScreens.h) ------------------------*/
@@ -29531,6 +29629,7 @@ void Controller::lcd_drawLayerMeters() {
     if ((menu == INIT_MENU) || (menu == TEST_MENU)) return;
     const uint32_t now = HAL_GetTick();
     if ((now - meterTick) < 40) return;
+    const uint32_t elapsed = now - meterTick;
     meterTick = now;
     float peak[kLayerLibrarySize];
     __disable_irq();
@@ -29553,6 +29652,21 @@ void Controller::lcd_drawLayerMeters() {
         __enable_irq();
         returnShown[r] = meterHold(returnShown[r], meterPixels(p));
     }
+    {  // the REVERB and DELAY views: every node's peaks are read and cleared; the open view's node goes on its meters
+        float p[3][2];
+        __disable_irq();
+        for (uint8_t n = 0; n < 3; n++) {
+            p[n][0] = fxPeak[n][0];
+            p[n][1] = fxPeak[n][1];
+            fxPeak[n][0] = fxPeak[n][1] = 0.0f;
+        }
+        __enable_irq();
+        const int8_t node = fxViewNode();
+        if (node >= 0) {
+            fvMeterUpdate(fxMeter[0], p[node][0], now, elapsed);
+            fvMeterUpdate(fxMeter[1], p[node][1], now, elapsed);
+        }
+    }
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         meterShown[i] = meterHold(meterShown[i], meterPixels(peak[i]));
         if (meterClip(peak[i])) meterClipUntil[i] = now + 600;
@@ -29574,6 +29688,7 @@ void Controller::lcd_drawLayerMeters() {
         lcd.fillRect(x + kMeterBarWidth, y, kMeterWidth - kMeterBarWidth, kMeterHeight);
     }
     if ((menu == SONG_MENU) && (songPage == 1) && (laneViewShown == SONG_MENU) && (perfViewKey != 0)) lcd_drawPerformMeters();
+    if ((fxViewNode() >= 0) && (laneViewShown == menu)) lcd_drawFxMeters();
     if ((menu == DUB_MENU) && (laneViewShown == DUB_MENU)) {
         if (dubPage == kDubPageHiss) {
             lcd_drawHissLive();
@@ -30333,14 +30448,19 @@ void Controller::processAudioEffect(uint8_t effectNum_) {
         const float dryGain = effectDryGain(effectNum_);
         // Ping-pong of the echo: the left output is the effect's output, the right one differs by effectDelta.
         pingWidth = ((effectNum_ == 0) && (effect_.type == EF_DELAY) && !effect_.genTransition.active) ? pingPongWidth(dubMix.echoWidth, effect_.delay.lag, kDelaySize) : 0.0f;
+        float inPeak = 0.0f;  // the DELAY view's meters (FxView.h): what goes in, and the wet the delay gives back (fxWetRun)
+        fxWetRun = 0.0f;
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
             const float l = buffer[i], r = bufferR[i];
             const float mid = 0.5f * (l + r), side = (l - r) * 0.5f * dryGain;
+            inPeak = fmaxf(inPeak, fabsf(mid));
             effectDelta = 0.0f;
             const float out = processAudioEffectHelper(effectNum_, mid);
             buffer[i] = out + side;
             bufferR[i] = out - side + effectDelta;
         }
+        fxPeak[effectNum_][0] = fmaxf(fxPeak[effectNum_][0], finiteOrZero(inPeak));
+        fxPeak[effectNum_][1] = fmaxf(fxPeak[effectNum_][1], finiteOrZero(fxWetRun));
     }
 }
 
@@ -30371,7 +30491,11 @@ void Controller::processAudioReverb() {
         // The reverb's input, all types (ReverbInput.h, V1.23): the mid signal (L+R)/2 through LOW CUT (the dry keeps it as it was),
         // then the pre-delay, which crossfades to a new PREDELAY (20 ms; until V1.22 the whole reverb faded out and back, about a second).
         float monoIn[I2S_BLOCK_SIZE], revIn[I2S_BLOCK_SIZE];
-        for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) revIn[i] = monoIn[i] = 0.5f * (audioReverb_L[i] + audioReverb_R[i]);
+        float inPeak = 0.0f, wetPeak = 0.0f;  // the REVERB view's meters (FxView.h): what goes in, and the return without the dry
+        for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+            revIn[i] = monoIn[i] = 0.5f * (audioReverb_L[i] + audioReverb_R[i]);
+            inPeak = fmaxf(inPeak, fabsf(monoIn[i]));
+        }
         const uint8_t lowCut = (reverb.lowCut <= kReverbLowCutMax) ? reverb.lowCut : 0;
         reverbLowCutRun(reverb.lowCutDsp, (lowCut > 0) ? static_cast<float>(kFilterFrequencyDataLibrary[lowCut].data) : 0.0f, revIn, I2S_BLOCK_SIZE);
         reverbTapBlock(reverb.preTap, reverb.preDelay_lag, reverb.kPreDelayBufferSize);
@@ -30416,6 +30540,7 @@ void Controller::processAudioReverb() {
                 const float mid = 0.5f * (wetL[i] + wetR[i]);
                 const float sd = 0.5f * (wetL[i] - wetR[i]) * width;
                 const float wg = wetGain * nextFade();
+                wetPeak = fmaxf(wetPeak, (fabsf(mid) + fabsf(sd)) * wg);  // the louder of mid + sd and mid - sd
                 float outL = (mid + sd) * wg + dryIn[i] * dryGain;
                 float outR = (mid - sd) * wg + dryIn[i] * dryGain;
                 if (gt) {  // the fade of ACTIVE or PREDELAY: the same crossfade as the ROOM's (the dry of a transition is off in DUB too)
@@ -30426,6 +30551,8 @@ void Controller::processAudioReverb() {
                 audioReverb_R[i] = outR - side;
             }
             reverb.typeFade = fade;
+            fxPeak[2][0] = fmaxf(fxPeak[2][0], finiteOrZero(inPeak));
+            fxPeak[2][1] = fmaxf(fxPeak[2][1], finiteOrZero(wetPeak));
             return;
         }
         // The ROOM's comb coefficients glide to the ones set (SIZE, DECAY, DAMPING: 30 ms, V1.23), ramped through the block; the
@@ -30475,7 +30602,9 @@ void Controller::processAudioReverb() {
             float outL, outR;
 
             // Apply manual wet/dry mix
-            float mixedSignal = (processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on) * nextFade()) + (inputSample * reverb.dryFloat * fxDryScale);
+            const float wetSample = processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on) * nextFade();
+            wetPeak = fmaxf(wetPeak, fabsf(wetSample));
+            float mixedSignal = wetSample + (inputSample * reverb.dryFloat * fxDryScale);
 
             // Handle Parameter Transitions
             if (reverb.genTransition.active) {
@@ -30500,6 +30629,8 @@ void Controller::processAudioReverb() {
             audioReverb_R[i] = outR - side;
         }
         reverb.typeFade = fade;
+        fxPeak[2][0] = fmaxf(fxPeak[2][0], finiteOrZero(inPeak));
+        fxPeak[2][1] = fmaxf(fxPeak[2][1], finiteOrZero(wetPeak));
     } else {
         // Bypass mode: the reverb is off and leaves the pair it got unchanged (the router fills both
         // channels; copying the left into the right would undo every pan). LOW CUT starts again from rest.
@@ -30659,6 +30790,7 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
 
                 // Wet is the delayed sound, Dry is the pure input.
                 float mixData = (delayedSample * wetLevel) + (input * dryLevel);
+                fxWetRun = fmaxf(fxWetRun, fmaxf(fabsf(delayedSample), fabsf(rightSample)) * wetLevel);  // the DELAY view's OUT meter
 
                 // 4. TRANSITION & STORE
                 if (effect_.genTransition.active) {

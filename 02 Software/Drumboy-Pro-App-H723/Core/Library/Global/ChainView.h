@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "ChannelStrip.h"
+#include "FixedText.h"
 
 // Geometry (the lane area is x 20..939, y 131..439).
 const uint16_t kChvListX = 24, kChvListW = 232, kChvListY = 184, kChvListStep = 30, kChvListH = 26;
@@ -133,23 +134,45 @@ inline float chvMarker(ChBlock b_, const ChSettings& s_) {
 inline void chvSummary(ChBlock b_, const ChSettings& s_, char* out_, size_t size_) {
     char t[24];
     switch (b_) {
-        case CH_ENV: snprintf(t, sizeof t, "%.0fMS A%.0f", static_cast<double>(chDecayMs(s_.envDecay)), static_cast<double>(chAttackMs(s_.envAttack))); if (s_.envDecay >= kChMaxIndex) snprintf(t, sizeof t, "HOLD A%.0f", static_cast<double>(chAttackMs(s_.envAttack))); break;
+        case CH_ENV: {
+            char d[16], a[16];
+            fixedText(d, sizeof d, chDecayMs(s_.envDecay), 0);
+            fixedText(a, sizeof a, chAttackMs(s_.envAttack), 0);
+            if (s_.envDecay >= kChMaxIndex) snprintf(t, sizeof t, "HOLD A%.6s", a);
+            else snprintf(t, sizeof t, "%.6sMS A%.6s", d, a);
+            break;
+        }
         case CH_DRIVE: snprintf(t, sizeof t, "AMOUNT %u", static_cast<unsigned>(s_.driveAmount)); break;
         case CH_FILTER: {
             static const char* const kT[5] = {"-", "LP", "HP", "BP", "NOTCH"};
             static const char* const kS[3] = {"6", "12", "24"};
             const float hz = chHz(s_.filterCutoff);
-            if (hz < 1000.0f) snprintf(t, sizeof t, "%s%s %.0f", kT[s_.filterType <= 4 ? s_.filterType : 0], kS[s_.filterSlope <= 2 ? s_.filterSlope : 1], static_cast<double>(hz));
-            else snprintf(t, sizeof t, "%s%s %.1fK", kT[s_.filterType <= 4 ? s_.filterType : 0], kS[s_.filterSlope <= 2 ? s_.filterSlope : 1], static_cast<double>(hz) / 1000.0);
+            char n[16];
+            if (hz < 1000.0f) fixedText(n, sizeof n, hz, 0);
+            else fixedText(n, sizeof n, hz / 1000.0f, 1);
+            snprintf(t, sizeof t, (hz < 1000.0f) ? "%s%s %.6s" : "%s%s %.6sK", kT[s_.filterType <= 4 ? s_.filterType : 0], kS[s_.filterSlope <= 2 ? s_.filterSlope : 1], n);
             break;
         }
         case CH_EQ: {
             static const char* const kT[3] = {"BELL", "LOW", "HIGH"};
-            snprintf(t, sizeof t, "%s %+.0f", kT[s_.eqType <= 2 ? s_.eqType : 0], static_cast<double>(chEqDb(s_.eqGain)));
+            char n[16];
+            fixedText(n, sizeof n, chEqDb(s_.eqGain), 0, true);
+            snprintf(t, sizeof t, "%s %.6s", kT[s_.eqType <= 2 ? s_.eqType : 0], n);
             break;
         }
-        case CH_COMP: snprintf(t, sizeof t, "%.0f:1 %.0f", static_cast<double>(chRatio(s_.compRatio)), static_cast<double>(chThreshDb(s_.compThresh))); break;
-        default: snprintf(t, sizeof t, "W%u B%.0f", static_cast<unsigned>(s_.imgWidth * 2u), static_cast<double>(s_.imgBass > 0 ? chBassHz(s_.imgBass) : 0.0f)); break;
+        case CH_COMP: {
+            char r[16], th[16];
+            fixedText(r, sizeof r, chRatio(s_.compRatio), 0);
+            fixedText(th, sizeof th, chThreshDb(s_.compThresh), 0);
+            snprintf(t, sizeof t, "%.6s:1 %.6s", r, th);
+            break;
+        }
+        default: {
+            char b[16];
+            fixedText(b, sizeof b, (s_.imgBass > 0) ? chBassHz(s_.imgBass) : 0.0f, 0);
+            snprintf(t, sizeof t, "W%u B%.6s", static_cast<unsigned>(s_.imgWidth * 2u), b);
+            break;
+        }
     }
     snprintf(out_, size_, "%.14s", t);
 }

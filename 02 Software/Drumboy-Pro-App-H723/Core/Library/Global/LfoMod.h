@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <math.h>
 
+#include "FixedText.h"
 #include "DspMath.h"  // isFiniteBits: a float compare does not catch NaN in the firmware build
 
 const float kLfoFreqOctaves = 6.0f;           // total sweep at full depth: +-3 octaves
@@ -133,7 +134,7 @@ inline bool lfoFreqLabel(float hz_, char* out_, size_t size_) {
         snprintf(out_, size_, "%10ld", lroundf(hz_));
         return false;
     }
-    snprintf(out_, size_, "%10.1f", static_cast<double>(hz_) / 1000.0);
+    fixedText(out_, size_, hz_ / 1000.0f, 1, false, 10);
     return true;
 }
 // A number that changes exactly when the label above does (to redraw the field only then).

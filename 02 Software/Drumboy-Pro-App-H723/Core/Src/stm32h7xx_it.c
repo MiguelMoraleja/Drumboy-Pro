@@ -223,6 +223,26 @@ void PendSV_Handler(void)
    the program counter and link register of the code this interrupt interrupted are kept (every 50 ms), so that a
    watchdog restart can say where the loop was stuck. The loop clears it by running again. Start-up (loops == 0)
    is not watched, and a long load that feeds the watchdog itself only leaves a record that is cleared afterwards. */
+/* HAL_Delay as the HAL has it (stm32h7xx_hal.c, weak there), plus who called it: while it waits, the stall detector below records the
+   caller as the place the loop was stuck (pc) and the wait loop as lr. V1.24's two watchdog restarts (backlog, crash report of
+   2026-12-14) were caught inside this loop, which named none of the 34 places that call it. */
+static volatile uint32_t delayCaller = 0;
+void HAL_Delay(uint32_t Delay)
+{
+  const uint32_t caller = (uint32_t)__builtin_return_address(0);
+  uint32_t tickstart = HAL_GetTick();
+  uint32_t wait = Delay;
+  if (wait < HAL_MAX_DELAY)
+  {
+    wait += (uint32_t)(uwTickFreq);
+  }
+  delayCaller = caller;
+  while ((HAL_GetTick() - tickstart) < wait)
+  {
+  }
+  delayCaller = 0;
+}
+
 __attribute__((used)) void SysTick_Body(uint32_t* frame)
 {
   static uint32_t lastLoops = 0xFFFFFFFFu, lastChangeMs = 0, lastCaptureMs = 0;
@@ -244,8 +264,9 @@ __attribute__((used)) void SysTick_Body(uint32_t* frame)
     if ((f >= 0x24000000u) && (f <= (0x24050000u - 32u)) && ((f & 3u) == 0u))
     {
       lastCaptureMs = now;
-      s->pc = frame[6];
-      s->lr = frame[5];
+      const uint32_t caller = delayCaller;
+      s->pc = (caller != 0u) ? (caller & ~1u) : frame[6];  /* in a HAL_Delay: who called it */
+      s->lr = (caller != 0u) ? frame[6] : frame[5];
       s->sp = f;
       s->magic = STALL_MAGIC;
     }

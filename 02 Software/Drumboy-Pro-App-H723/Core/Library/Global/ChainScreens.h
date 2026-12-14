@@ -185,7 +185,9 @@ inline void chvDrawPlotValues(G& g, ChBlock b_, const ChSettings& s_, bool on_) 
         case CH_DRIVE: {
             const float gain = 20.0f * log10f(chDriveGain(s_.driveAmount));
             chvValue(CH_DRIVE, 0, s_, v, sizeof v);
-            snprintf(t, sizeof t, "AMOUNT %s  GAIN IN %+.1f DB", v, static_cast<double>(gain));
+            char gt[16];
+            fixedText(gt, sizeof gt, gain, 1, true);
+            snprintf(t, sizeof t, "AMOUNT %s  GAIN IN %s DB", v, gt);
             chvPlotLabel(g, t, 1.0f, static_cast<uint16_t>(kChvPlotY + kChvPlotH - 12), c);
             break;
         }
@@ -297,9 +299,12 @@ inline void chvDrawBig(G& g, ChBlock b_, const ChSettings& s_) {
     g.setForeColor(kGsGray50);
     char t[96];
     switch (axis) {
-        case CHV_TIME:
-            snprintf(t, sizeof t, "TIME FROM 0 TO %.0f MS ACROSS, THE LEVEL OF THE NOTE UP", static_cast<double>(chvEnvSpanMs(s_)));
+        case CHV_TIME: {
+            char ms[16];
+            fixedText(ms, sizeof ms, chvEnvSpanMs(s_), 0);
+            snprintf(t, sizeof t, "TIME FROM 0 TO %s MS ACROSS, THE LEVEL OF THE NOTE UP", ms);
             break;
+        }
         case CHV_SIGNAL: snprintf(t, sizeof t, "LEVEL IN FROM -1 TO +1 ACROSS, LEVEL OUT UP"); break;
         case CHV_LEVEL_IN: snprintf(t, sizeof t, "LEVEL IN FROM -60 TO 0 DB ACROSS, LEVEL OUT UP, THRESHOLD MARKED"); break;
         default: snprintf(t, sizeof t, (b_ == CH_IMAGE) ? "SIDE IN CYAN AND MID IN WHITE, DB, BASS MONO CORNER MARKED" : "RESPONSE IN DB, THE MAIN FREQUENCY MARKED"); break;

@@ -18587,6 +18587,7 @@ void Controller::filter_setFrequency(uint8_t filterNum_, uint8_t freq_) {
         // 2. DATA & COEFFICIENT UPDATE
         // Store frequency and regenerate coefficients.
         filter[filterNum_].frequency = freq_;
+        filter[filterNum_].fineHz = 0.0f;  // a step of the table: the jog wheel's in-between cutoff is gone
         filter[filterNum_].calculateCoef();
 
         // 3. UI & GLOBAL REFRESH
@@ -18597,6 +18598,24 @@ void Controller::filter_setFrequency(uint8_t filterNum_, uint8_t freq_) {
         (filterNum_ == 0) ? function = ENC_FILTER_0_FREQ : function = ENC_FILTER_1_FREQ;
         lcd_updateGlobalMenuData(function);
     }
+}
+
+void Controller::filter_setFrequencyHz(uint8_t filterNum_, float hz_) {
+    /// @brief The jog wheel (V1.25): the cutoff in Hz, between the table's steps. FREQ becomes the nearest step (what
+    ///        the page shows and the song saves); the page and the summary are drawn only when that step changes.
+    const float minHz = static_cast<float>(kFilterFrequencyDataLibrary[kMinFilterFrequency].data);
+    const float maxHz = static_cast<float>(kFilterFrequencyDataLibrary[kMaxFilterFrequency].data);
+    const float hz = (hz_ < minHz) ? minHz : ((hz_ > maxHz) ? maxHz : hz_);
+    Filter& f = filter[filterNum_];
+    const uint8_t step = ccNearestStep(kFilterFrequencyDataLibrary, kMaxFilterFrequency + 1, hz);
+    const bool stepChanged = (step != f.frequency);
+    f.frequency = step;
+    f.fineHz = hz;
+    f.calculateCoef();
+    if (!stepChanged) return;
+    if (((menu == FILTER_0_MENU) && (filterNum_ == 0)) || ((menu == FILTER_1_MENU) && (filterNum_ == 1)))
+        lcd_drawFilter_FrequencyData(filterNum_);
+    lcd_updateGlobalMenuData((filterNum_ == 0) ? ENC_FILTER_0_FREQ : ENC_FILTER_1_FREQ);
 }
 
 void Controller::filter_setResonance(uint8_t filterNum_, uint8_t res_) {
@@ -24689,7 +24708,7 @@ void Controller::lcd_drawFilterViewData() {
     }
     lcd.setForeColor(filter[cur].active ? CYAN : GRAY_75);
     lcd_drawFilterCurve(store, true);
-    filterViewMarkX = curveXOfHz(static_cast<float>(kFilterFrequencyDataLibrary[filter[cur].frequency].data));
+    filterViewMarkX = curveXOfHz(filter[cur].baseHz());
     for (uint16_t y = kCurveY; y <= bottom; y += 3) lcd.drawPixel(filterViewMarkX, y);
     filterViewDrawn = true;
 
@@ -25384,14 +25403,25 @@ void Controller::lcd_drawDubViewData() {
     // The last message of the MIDI controller, in the corner under the foot plates (3 s): to read a control's CC number.
     {
         const bool show = (ccLastMs != 0) && ((HAL_GetTick() - ccLastMs) < 3000);
-        const uint32_t monitorKey = show ? (1u | (static_cast<uint32_t>(ccLastCc) << 8) | (static_cast<uint32_t>(ccLastValue) << 16)) : 0u;
+        const bool jog = (ccLastCc == kCcJog);
+        const uint8_t jogMode = io.midi.rxCc.jogMode;
+        const bool filterOff = !filter[0].active;
+        const uint32_t monitorKey = show ? (1u | (static_cast<uint32_t>(ccLastCc) << 8) | (static_cast<uint32_t>(ccLastValue) << 16) |
+                                            (jog ? ((static_cast<uint32_t>(jogMode) << 24) | (filterOff ? (1u << 28) : 0u) | (1u << 29)) : 0u))
+                                         : 0u;
         if (monitorKey != ccMonitorDrawnKey) {
             ccMonitorDrawnKey = monitorKey;
             lcd.setBackColor(BLACK);
             lcd.clearRect(kDeskX, kDeskMonitorY, 160, 7);
             if (show) {
-                char text[24];
-                snprintf(text, sizeof text, "CC %u = %u", static_cast<unsigned>(ccLastCc), static_cast<unsigned>(ccLastValue));
+                char text[32];
+                // The jog wheel adds the encoding it was found to send (MidiCc.h) and whether Filter 1, which it moves, is off.
+                if (jog) {
+                    snprintf(text, sizeof text, "CC %u = %u %s%s", static_cast<unsigned>(ccLastCc), static_cast<unsigned>(ccLastValue),
+                             jogModeName(jogMode), filterOff ? " F1 OFF" : "");
+                } else {
+                    snprintf(text, sizeof text, "CC %u = %u", static_cast<unsigned>(ccLastCc), static_cast<unsigned>(ccLastValue));
+                }
                 lcd.setFont(FONT_05x07);
                 lcd.setAlignment(LEFT);
                 lcd.setForeColor(GRAY_75);
@@ -26875,7 +26905,7 @@ void Controller::lfo_updateModules() {
             }
             continue;
         }
-        float hz = static_cast<float>(kFilterFrequencyDataLibrary[f.frequency].data), d, dep;
+        float hz = f.baseHz(), d, dep;
         uint8_t res = f.resonance;
         if (lfoOf(f.lfoFreq, d, dep)) hz = lfoModFreq(hz, d, dep, static_cast<float>(kFilterFrequencyDataLibrary[kMinFilterFrequency].data), static_cast<float>(kFilterFrequencyDataLibrary[kMaxFilterFrequency].data));
         if (lfoOf(f.lfoReson, d, dep)) res = static_cast<uint8_t>(lfoModIndex(f.resonance, kMinFilterResonance, kMaxFilterResonance, d, dep));
@@ -27027,15 +27057,18 @@ void Controller::midi_serviceCc() {
         for (uint8_t i = 0; i < kDubStrips; i++) dubThrow[i] = want[i];
     }
 
-    // 4c. THE JOG WHEEL: the cutoff of Filter 1, the dub filter (MidiCc.h: a step of the cutoff table per click, more when turned fast).
-    // It sets the FREQ of the FILTER 1 page whether the filter is on or not; the sound follows when the filter is on.
+    // 4c. THE JOG WHEEL: the cutoff of Filter 1, the dub filter (MidiCc.h: the receive interrupt decodes the wheel whatever
+    // its encoding; a click is 1/24 octave, more when turned fast). It sets the FREQ of the FILTER 1 page whether the filter
+    // is on or not; the sound follows when the filter is on (the DUB desk's monitor says F1 OFF otherwise).
     {
-        const int16_t clicks = t.takeRelative(kCcJog);
+        const int32_t clicks = t.takeJog();
         if (clicks != 0) {
             const uint32_t now = HAL_GetTick();
-            const int next = ccJogTarget(filter[0].frequency, clicks, now - ccJogMs, kMinFilterFrequency, kMaxFilterFrequency);
+            const float hz = ccJogHz(filter[0].baseHz(), clicks, now - ccJogMs,
+                                     static_cast<float>(kFilterFrequencyDataLibrary[kMinFilterFrequency].data),
+                                     static_cast<float>(kFilterFrequencyDataLibrary[kMaxFilterFrequency].data));
             ccJogMs = now;
-            if (next != filter[0].frequency) filter_setFrequency(0, static_cast<uint8_t>(next));
+            if (hz != filter[0].baseHz()) filter_setFrequencyHz(0, hz);
         }
     }
 

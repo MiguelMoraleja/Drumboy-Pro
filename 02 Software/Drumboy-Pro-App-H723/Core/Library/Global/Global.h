@@ -2989,11 +2989,18 @@ struct Filter {
     float audioQ                                    = 0.70f;
     FilterGlide glide;
 
+    // The cutoff between two steps of the FREQ table, set by the jog wheel (V1.25, MidiCc.h); 0 = the step itself.
+    // `frequency` is then the nearest step (what the page shows and the song saves); any other change of the cutoff
+    // goes through Controller::filter_setFrequency, which clears it.
+    float fineHz                                    = 0.0f;
+    float baseHz() const { return (fineHz > 0.0f) ? fineHz : static_cast<float>(kFilterFrequencyDataLibrary[frequency].data); }
+
     void initialize() {
         active = kInitialFilterActive;
         type = kInitialFilterType[num];
         slope = kInitialFilterSlope;
         frequency = kInitialFilterFrequency;
+        fineHz = 0.0f;
         resonance = kInitialFilterResonance;
         drive = kInitialFilterDrive;
         dry = kInitialFilterDry;
@@ -3021,7 +3028,7 @@ struct Filter {
 
     // The set values.
     void calculateCoef() {
-        designAt(static_cast<float>(kFilterFrequencyDataLibrary[frequency].data), resonance);
+        designAt(baseHz(), resonance);
         modActive = false;  // the coefficients are the set values: the next LFO pass designs again at once
     }
 

@@ -25,6 +25,7 @@
 #ifndef __MIDICC_H
 #define __MIDICC_H
 
+#include <math.h>
 #include <stdint.h>
 
 const uint8_t kCcStrips = 8;        // the controller's strips
@@ -77,6 +78,96 @@ inline uint8_t ccFromRange(uint8_t value_, uint8_t min_, uint8_t max_) {
     return static_cast<uint8_t>(((static_cast<uint32_t>(v - min_) * 100u) + (max_ - min_) / 2u) / (max_ - min_));
 }
 
+// The jog wheel's encoding (V1.25). The nanoKONTROL Studio's wheel can be set (KORG KONTROL Editor) to send a relative
+// value or a running count, and what the owner's unit sends was never read: V1.22 took 1..63 as one click one way and
+// 65..127 as one click the other, which is right for a relative wheel and wrong for a count (then the direction depends
+// on where the count stands, not on the turn). So the decoder finds the encoding from the messages themselves:
+//   JOG_REL     1..63 one way, 65..127 the other: 1 = +1, and 127 = -1 (two's complement) or 65 = -1 (sign and
+//               magnitude); a larger size is a faster turn, read on the down side as min(v - 64, 128 - v), so that both
+//               forms give the same clicks
+//   JOG_OFFSET  64 + n: 65 = +1, 63 = -1
+//   JOG_ABS     a count 0..127 that rises one way, falls the other and stops at the ends: the clicks are the difference
+// Evidence, at every message:
+//   - 0, 64, 16..48 or 80..112: only a count sends these (a relative wheel's step is never 16 or more) -> JOG_ABS;
+//   - the same value twice in a row (but 127, where a count stops), or a jump of 40 or more: only a relative wheel ->
+//     JOG_OFFSET when values 49..63 came and none of 1..15, JOG_REL otherwise (65..79 alone cannot tell sign and
+//     magnitude from offset: sign and magnitude is taken, the KONTROL Editor's name for its relative mode);
+//   - before anything is known: three steps of 1 to 6 the same way with no repeat -> JOG_ABS.
+// A later message that proves another encoding switches to it (the wheel set again in the editor, another scene).
+// Until the encoding is known a message moves nothing; the second message of a turn usually settles it.
+enum JogMode : uint8_t { JOG_UNKNOWN = 0, JOG_REL, JOG_OFFSET, JOG_ABS };
+
+const int16_t kJogMaxStep = 8;  // the most clicks one message counts for (a count that skipped values, a fast relative step)
+
+inline bool jogCountOnly(uint8_t v_) { return (v_ == 0) || (v_ == 64) || ((v_ >= 16) && (v_ <= 48)) || ((v_ >= 80) && (v_ <= 112)); }
+
+struct JogDecoder {
+    uint8_t mode = JOG_UNKNOWN;
+    bool hasPrev = false;
+    uint8_t prev = 0;
+    bool lowSeen = false;     // 1..15 came (a relative wheel's small steps)
+    bool midLowSeen = false;  // 49..63 came (an offset wheel's down side)
+    int8_t runDir = 0;        // while unknown: the run of small steps one way
+    uint8_t runLen = 0;
+
+    // One message of the wheel: its clicks (+ = clockwise in every encoding; 0 while the encoding is unknown).
+    int16_t feed(uint8_t v_) {
+        if (v_ > 127) return 0;
+        if ((v_ >= 1) && (v_ <= 15)) lowSeen = true;
+        if ((v_ >= 49) && (v_ <= 63)) midLowSeen = true;
+        const int16_t d = hasPrev ? static_cast<int16_t>(static_cast<int16_t>(v_) - static_cast<int16_t>(prev)) : 0;
+        const int16_t ad = (d < 0) ? static_cast<int16_t>(-d) : d;
+        bool relative = false;
+        if (jogCountOnly(v_)) {
+            mode = JOG_ABS;
+        } else if (hasPrev && (((d == 0) && (v_ != 127)) || (ad >= 40))) {
+            relative = true;
+        } else if ((mode == JOG_UNKNOWN) && hasPrev && (ad >= 1) && (ad <= 6)) {
+            const int8_t dir = (d > 0) ? 1 : -1;
+            runLen = (dir == runDir) ? static_cast<uint8_t>(runLen + 1) : 1;
+            runDir = dir;
+            if (runLen >= 3) mode = JOG_ABS;
+        }
+        if (relative) {
+            if (mode == JOG_ABS) lowSeen = midLowSeen = false;  // a new encoding: forget what the count went through
+            if ((v_ >= 1) && (v_ <= 15)) lowSeen = true;
+            if ((v_ >= 49) && (v_ <= 63)) midLowSeen = true;
+            mode = (midLowSeen && !lowSeen) ? JOG_OFFSET : JOG_REL;
+        }
+        if (mode != JOG_UNKNOWN) runLen = 0;
+        int16_t clicks = 0;
+        switch (mode) {
+            case JOG_REL:
+                if ((v_ >= 1) && (v_ <= 63)) clicks = static_cast<int16_t>(v_);
+                else if (v_ >= 65) clicks = static_cast<int16_t>(-(((v_ - 64) < (128 - v_)) ? (v_ - 64) : (128 - v_)));
+                break;
+            case JOG_OFFSET:
+                clicks = static_cast<int16_t>(static_cast<int16_t>(v_) - 64);
+                break;
+            case JOG_ABS:
+                clicks = d;
+                break;
+            default:
+                break;
+        }
+        if (clicks > kJogMaxStep) clicks = kJogMaxStep;
+        if (clicks < -kJogMaxStep) clicks = -kJogMaxStep;
+        prev = v_;
+        hasPrev = true;
+        return clicks;
+    }
+};
+
+// Three letters for the DUB desk's controller monitor.
+inline const char* jogModeName(uint8_t mode_) {
+    switch (mode_) {
+        case JOG_REL: return "REL";
+        case JOG_OFFSET: return "OFS";
+        case JOG_ABS: return "ABS";
+        default: return "???";
+    }
+}
+
 // The latest value of each controller, and how many times each was pressed (value 64 or more). The receive
 // interrupt is the only writer of value, seq and presses; the main loop only reads them and keeps its own
 // copies (seen), so nothing is shared for writing and no lock is needed. A value read together with a newer
@@ -87,25 +178,24 @@ struct CcTable {
     volatile uint8_t value[128];
     volatile uint16_t seq[128];
     volatile uint8_t presses[128];
-    volatile uint16_t ups[128];    // messages of 1 to 63: a relative control (the jog wheel) turned one way
-    volatile uint16_t downs[128];  // messages of 65 to 127: the other way
+    volatile int32_t jogTotal;  // the jog wheel's clicks so far (JogDecoder, in the receive interrupt); wraps harmlessly
+    volatile uint8_t jogMode;   // its encoding as found (JogMode), for the monitor
+    JogDecoder jog;             // the receive interrupt's only
     uint16_t seen[128];
     uint8_t pressSeen[128];
-    uint16_t upSeen[128];
-    uint16_t downSeen[128];
+    int32_t jogSeen;
 
     CcTable() {
         for (uint8_t i = 0; i < 128; i++) {
             value[i] = 0;
             seq[i] = 0;
             presses[i] = 0;
-            ups[i] = 0;
-            downs[i] = 0;
             seen[i] = 0;
             pressSeen[i] = 0;
-            upSeen[i] = 0;
-            downSeen[i] = 0;
         }
+        jogTotal = 0;
+        jogMode = JOG_UNKNOWN;
+        jogSeen = 0;
     }
 
     // From the receive interrupt.
@@ -114,8 +204,10 @@ struct CcTable {
         value[cc_] = value_;
         seq[cc_] = static_cast<uint16_t>(seq[cc_] + 1);
         if (value_ >= 64) presses[cc_] = static_cast<uint8_t>(presses[cc_] + 1);
-        if ((value_ >= 1) && (value_ <= 63)) ups[cc_] = static_cast<uint16_t>(ups[cc_] + 1);
-        if ((value_ >= 65) && (value_ <= 127)) downs[cc_] = static_cast<uint16_t>(downs[cc_] + 1);
+        if (cc_ == kCcJog) {
+            jogTotal = static_cast<int32_t>(static_cast<uint32_t>(jogTotal) + static_cast<uint32_t>(static_cast<int32_t>(jog.feed(value_))));
+            jogMode = jog.mode;
+        }
     }
 
     // From the main loop: true when the controller sent something since the last call, with its latest value.
@@ -128,14 +220,12 @@ struct CcTable {
         return true;
     }
 
-    // From the main loop: the clicks of a relative control since the last call, one per message (up minus down).
-    int16_t takeRelative(uint8_t cc_) {
-        const uint16_t u = ups[cc_ & 127], d = downs[cc_ & 127];
-        const int32_t n32 = static_cast<int32_t>(static_cast<uint16_t>(u - upSeen[cc_ & 127])) - static_cast<int32_t>(static_cast<uint16_t>(d - downSeen[cc_ & 127]));
-        const int16_t n = static_cast<int16_t>((n32 > 32000) ? 32000 : ((n32 < -32000) ? -32000 : n32));
-        upSeen[cc_ & 127] = u;
-        downSeen[cc_ & 127] = d;
-        return n;
+    // From the main loop: the jog wheel's clicks since the last call (+ = clockwise), held to +-32000.
+    int32_t takeJog() {
+        const int32_t total = jogTotal;
+        const int32_t n = static_cast<int32_t>(static_cast<uint32_t>(total) - static_cast<uint32_t>(jogSeen));
+        jogSeen = total;
+        return (n > 32000) ? 32000 : ((n < -32000) ? -32000 : n);
     }
 
     // Is a button held now (its last value is 64 or more)?
@@ -151,12 +241,15 @@ struct CcTable {
     }
 };
 
-// The jog wheel: the cutoff of Filter 1, the dub filter (V1.22). A click moves the cutoff one step of its table (200 steps: 10 Hz
-// apart up to 1 kHz, 100 Hz apart up to 10 kHz, then 1 kHz apart to 20 kHz), and the faster the wheel is turned the more steps a
-// click is worth, so a sweep from the bottom to the top is a flick of the wrist and a slow turn is still fine. The time since the
-// previous click pass, shared among the clicks of this one, tells the speed: a pause longer than kCcJogFirstMs starts again at one
-// step. The numbers are a first guess to be tuned on the unit (the wheel's clicks per turn are not known yet).
-const uint32_t kCcJogFirstMs = 250;  // a gap this long or longer is a new turn: one step per click
+// The jog wheel: the cutoff of Filter 1, the dub filter (V1.22; in octaves since V1.25). A slow click moves the cutoff
+// half a semitone (1/24 octave), and the faster the wheel turns the more a click is worth (x 2, 4 or 8 below 60, 30 and
+// 15 ms a click), so a flick sweeps the whole range and a slow turn is fine. Until V1.24 a click was one step of the FREQ
+// table, whose steps are 10 Hz up to 1 kHz, 100 Hz up to 10 kHz and 1 kHz above: one click was a whole octave at 10 Hz,
+// a fiftieth of one just under 1 kHz and a seventh just above it, x 8 when fast. The cutoff is kept in Hz between the
+// table's steps (Filter::fineHz); FREQ shows the nearest step. The time since the previous pass with clicks, shared among
+// that pass's clicks, tells the speed; a pause of kCcJogFirstMs or more starts again at one.
+const uint32_t kCcJogFirstMs = 250;      // a gap this long or longer is a new turn: the slow step
+const float kCcJogOctave = 1.0f / 24.0f;  // the slow step
 
 inline uint8_t ccJogMultiplier(uint32_t msPerClick_) {
     if (msPerClick_ >= 60) return 1;
@@ -165,14 +258,29 @@ inline uint8_t ccJogMultiplier(uint32_t msPerClick_) {
     return 8;
 }
 
-// current_: the cutoff's step now; clicks_: up minus down since the last pass (not 0); gapMs_: the time since the last pass that had
-// clicks. Returns the new step, held inside min_ and max_.
-inline int ccJogTarget(int current_, int16_t clicks_, uint32_t gapMs_, int min_, int max_) {
-    if (clicks_ == 0) return current_;
-    const int n = (clicks_ < 0) ? -static_cast<int>(clicks_) : static_cast<int>(clicks_);
-    const uint32_t perClick = (gapMs_ >= kCcJogFirstMs) ? kCcJogFirstMs : (gapMs_ / static_cast<uint32_t>(n));
-    const int target = current_ + static_cast<int>(clicks_) * static_cast<int>(ccJogMultiplier(perClick));
-    return (target < min_) ? min_ : ((target > max_) ? max_ : target);
+// hz_: the cutoff now; clicks_: the clicks since the last pass (+ = up); gapMs_: the time since the last pass that had
+// clicks. Returns the new cutoff, held inside minHz_ and maxHz_.
+inline float ccJogHz(float hz_, int32_t clicks_, uint32_t gapMs_, float minHz_, float maxHz_) {
+    float hz = (hz_ < minHz_) ? minHz_ : ((hz_ > maxHz_) ? maxHz_ : hz_);
+    if (clicks_ == 0) return hz;
+    const int32_t c = (clicks_ > 4000) ? 4000 : ((clicks_ < -4000) ? -4000 : clicks_);
+    const uint32_t n = static_cast<uint32_t>((c < 0) ? -c : c);
+    const uint32_t perClick = (gapMs_ >= kCcJogFirstMs) ? kCcJogFirstMs : (gapMs_ / n);
+    float octaves = static_cast<float>(c) * kCcJogOctave * static_cast<float>(ccJogMultiplier(perClick));
+    if (octaves > 16.0f) octaves = 16.0f;
+    if (octaves < -16.0f) octaves = -16.0f;
+    hz *= exp2f(octaves);
+    return (hz < minHz_) ? minHz_ : ((hz > maxHz_) ? maxHz_ : hz);
+}
+
+// The step of a rising table (entries with a .data in Hz) nearest to hz_ on a log scale.
+template <typename T>
+inline uint8_t ccNearestStep(const T* table_, uint8_t count_, float hz_) {
+    uint8_t i = 0;
+    while ((i + 1 < count_) && (static_cast<float>(table_[i].data) < hz_)) i++;
+    if (i == 0) return 0;
+    const float above = static_cast<float>(table_[i].data), below = static_cast<float>(table_[i - 1].data);
+    return (above * below <= hz_ * hz_) ? i : static_cast<uint8_t>(i - 1);  // above / hz <= hz / below
 }
 
 // Take-over of one fader or knob: it applies only once it has reached the value the screen shows (within 2

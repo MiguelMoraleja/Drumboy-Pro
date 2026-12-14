@@ -1327,6 +1327,7 @@ class Controller {
     void filter_setType(uint8_t filterNum_, uint8_t type_);
     void filter_setSlope(uint8_t filterNum_, uint8_t slope_);
     void filter_setFrequency(uint8_t filterNum_, uint8_t freq_);
+    void filter_setFrequencyHz(uint8_t filterNum_, float hz_);
     void filter_setResonance(uint8_t filterNum_, uint8_t res_);
     void filter_setDrive(uint8_t filterNum_, uint8_t drive_);
     void filter_setDry(uint8_t filterNum_, uint8_t dry_);

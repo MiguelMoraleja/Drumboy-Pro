@@ -41,6 +41,7 @@
 #include "ReverbTypes.h"
 #include "ReverbInput.h"
 #include "FxScreens.h"
+#include "Groove.h"
 #include "OutputTone.h"
 #include "NoteView.h"
 #include "Pan.h"
@@ -1395,6 +1396,12 @@ typedef enum {
     ENC_IO_OUTTONE                                  = 0xB2,  // I/O page: OUT TONE, the master low-pass (OutputTone.h, V1.23) ...
     ENC_IO_INTONE                                   = 0xB3,  // ... and IN TONE, the line-in's low-pass
     ENC_IO_SDTEST                                   = 0xB4,  // I/O page: SD TEST, the card speed test (SdTest.h): turning it asks to start
+    ENC_GROOVE_SWING                                = 0xB5,  // RHYTHM page 2, GROOVE (tap the RHYTHM key again, Groove.h): SWING 50 to 75 % ...
+    ENC_GROOVE_GRID                                 = 0xB6,  // ... SWING GRID, 8TH or 16TH ...
+    ENC_GROOVE_LOOPSTART                            = 0xB7,  // ... LOOP START and LOOP END in bars ...
+    ENC_GROOVE_LOOPEND                              = 0xB8,
+    ENC_GROOVE_LAYER                                = 0xB9,  // ... the layer whose HUMANIZE is shown ...
+    ENC_GROOVE_HUMANIZE                             = 0xBA,  // ... and its HUMANIZE, 0 to 100 % of 25 ms
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1475,6 +1482,9 @@ const uint8_t kDubPageHiss = 2;  // dubPage of the HISS page (0 and 1 are the de
 const EncoderFunc kReverbPage2Function[8] = {ENC_REVERB_TYPE, ENC_REVERB_X1, ENC_REVERB_X2, ENC_REVERB_X3, ENC_REVERB_X4, ENC_REVERB_LOWCUT, ENC_FNC_NONE, ENC_FNC_NONE};
 const uint8_t kReverbPage2LowCut = 5;    // the field of LOW CUT on REVERB page 2 (the type, its four settings, then LOW CUT for every type)
 const uint8_t kReverbPage2LastTab = 5;
+// RHYTHM page 2, GROOVE (the RHYTHM key tapped again, Groove.h): SWING and its grid, the loop, then HUMANIZE of one layer.
+const EncoderFunc kRhythmPage2Function[8] = {ENC_GROOVE_SWING, ENC_GROOVE_GRID, ENC_GROOVE_LOOPSTART, ENC_GROOVE_LOOPEND, ENC_GROOVE_LAYER, ENC_GROOVE_HUMANIZE, ENC_FNC_NONE, ENC_FNC_NONE};
+const uint8_t kRhythmPage2LastTab = 5;
 
 struct EncoderFuncData {
     EncoderFunc function;
@@ -1695,7 +1705,13 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_REVERB_LOWCUT,       ENC_RES_F, "LOW CUT   ", "REVERB", " HZ", false},
     {ENC_IO_OUTTONE,          ENC_RES_S, "OUT TONE  ", "I/O   ", "KHZ", false},
     {ENC_IO_INTONE,           ENC_RES_S, "IN TONE   ", "I/O   ", "KHZ", false},
-    {ENC_IO_SDTEST,           ENC_RES_S, "SD TEST   ", "I/O   ", "   ", false}
+    {ENC_IO_SDTEST,           ENC_RES_S, "SD TEST   ", "I/O   ", "   ", false},
+    {ENC_GROOVE_SWING,        ENC_RES_M, "SWING     ", "RHY   ", "  %", false},
+    {ENC_GROOVE_GRID,         ENC_RES_S, "SWING GRID", "RHY   ", "   ", false},
+    {ENC_GROOVE_LOOPSTART,    ENC_RES_S, "LOOP START", "RHY   ", "BAR", false},
+    {ENC_GROOVE_LOOPEND,      ENC_RES_S, "LOOP END  ", "RHY   ", "BAR", false},
+    {ENC_GROOVE_LAYER,        ENC_RES_S, "LAYER     ", "RHY   ", "   ", false},
+    {ENC_GROOVE_HUMANIZE,     ENC_RES_M, "HUMANIZE  ", "RHY   ", "  %", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -2652,6 +2668,7 @@ struct Midi {
 
     volatile uint8_t rxClockTickPhase               = 0;                // 0 = beat boundary, 1-23 = in-between MIDI clocks
     volatile uint16_t rxClockBpm                    = 0;                // measured tempo, rounded, for the display and effects
+    volatile float rxClockBpmFine                   = 0.0f;             // the same, unrounded (TempoShown steadies the display)
     uint8_t rxClockBpmCount                         = 0;                // clocks since the last tempo report
 
     // Clock slave lock (MidiClock.h): while clockLocked, the sequencer only plays as far as the
@@ -2688,6 +2705,7 @@ struct Sync {
     volatile uint32_t rxPulseLastTick               = 0;            // HAL_GetTick() of last STD pulse (0 = no pulse yet)
     volatile uint32_t rxPulseInterval               = 0;            // ms between last two pulses
     volatile uint16_t rxPulseBpm                    = 0;            // BPM derived from last pulse interval
+    volatile float rxPulseBpmFine                   = 0.0f;         // the same, unrounded (TempoShown steadies the display)
     volatile bool rxPulseFlag                       = false;        // New BPM value ready for the main loop
     volatile bool rxPlayFlag                        = false;        // TRS/MONO: start request in main loop context
     volatile bool rxRecordFlag                      = false;

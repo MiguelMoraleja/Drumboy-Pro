@@ -556,7 +556,30 @@ static void testTripletGrids() {
     }
 }
 
+// The sequencer's play pointer: through the beats, onto a fill's first hit, and after the last beat back to the
+// first with the pass done.
+static void testStepPlay() {
+    Bank bank;
+    beatListStepPlay(bank);
+    CHECK(bank.playBeatNum == -1 && bank.playBeatMicroNum == -1 && !bank.playPassDone, "an empty bank has no pointer");
+    for (uint16_t s : {0, 800, 1600}) beatListAdd(bank, s, 3200);
+    beatListRebuild(bank, 3200);
+    bank.beatLibrary[1].setFillType(1);  // a fill on the second beat
+    bank.playBeatNum = 0;
+    bank.playBeatMicroNum = -1;
+    bank.playPassDone = false;
+    beatListStepPlay(bank);
+    CHECK(bank.playBeatNum == 1 && bank.playBeatMicroNum == 0 && !bank.playPassDone, "onto the fill's first hit");
+    beatListStepPlay(bank);
+    CHECK(bank.playBeatNum == 2 && bank.playBeatMicroNum == -1 && !bank.playPassDone, "a plain beat");
+    beatListStepPlay(bank);
+    CHECK(bank.playBeatNum == 0 && bank.playBeatMicroNum == -1 && bank.playPassDone, "after the last: the first, pass done");
+    beatListClear(bank);
+    CHECK(bank.playBeatNum == -1 && !bank.playPassDone, "cleared");
+}
+
 int main() {
+    testStepPlay();
     testRebuild();
     testMove();
     testRotate();

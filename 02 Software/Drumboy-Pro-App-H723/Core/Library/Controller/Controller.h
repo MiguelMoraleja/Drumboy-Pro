@@ -350,6 +350,13 @@ class Controller {
     uint8_t chBlockSel = 0;                     // the block the chain page edits
     uint8_t songPage = 0;                       // the SONG key's pages: 0 the chain, 1 PERFORM (PerformView.h)
     uint8_t reverbPage = 0;                     // the REVERB key's pages: 0 as it always was, 1 the TYPE and the type's extra settings (ReverbTypes.h)
+    uint8_t rhythmPage = 0;                     // the RHYTHM key's pages: 0 as it always was, 1 GROOVE (SWING, LOOP, HUMANIZE; Groove.h)
+    uint8_t grooveLayer = 0;                    // the layer whose HUMANIZE the GROOVE page shows
+    GrooveSettings groove;                      // SWING, LOOP START / END, HUMANIZE per layer: the song's, saved in the GRV block (Groove.h)
+    GrooveSwing grooveSwing;                    // what interruptPlay reads of SWING (published in an IrqGuard scope)
+    GrooveLoop grooveLoop = {0, static_cast<uint16_t>(kMeasureInterval * kInitialMeasure * kInitialBar)};  // LOOP START / END in ticks (published in an IrqGuard scope; groove_apply)
+    TempoShown tempoShown;                      // the shown tempo in slave mode (Groove.h)
+    volatile uint16_t recordWrapSkip = 0;  // layers whose hit, recorded just before the wrap, waits at LOOP START: not played again (bit per layer)
     bool perfFillLatch = false;                 // PERFORM's FILL field: the FILL condition holds as if the F key were held
     uint32_t perfViewKey = 0;                   // 0 = the PERFORM view is not drawn
     uint32_t perfViewStateDrawn = 0;
@@ -586,8 +593,11 @@ class Controller {
     uint32_t genSeedCount = 0;                              // a new seed for every generator note
     bool layer_canPlay(uint8_t layerNum_) const;            // a sample is loaded, or GEN is on
     bool layerGenOn(uint8_t layerNum_) const;
-    void layer_playGen(uint8_t layerNum_, float fillVolMultiplier_);
-    void layer_publishBeat(uint8_t layerNum_, const BeatPlayData& built_, bool timed_, uint16_t timingMax_);
+    void layer_playGen(uint8_t layerNum_, float fillVolMultiplier_, uint16_t humanizeGap_ = 0);
+    void layer_publishBeat(uint8_t layerNum_, const BeatPlayData& built_, bool timed_, uint16_t timingMax_, uint16_t humanizeGap_ = 0);
+    uint16_t layer_dueOf(const Bank& bank_, int8_t beatNum_, int8_t microNum_) const;  // when a beat or fill hit plays (SWING, NUDGE)
+    uint16_t layer_humanizeGap(uint8_t layerNum_);  // for HUMANIZE: the ticks to the layer's next hit (0 = HUMANIZE off)
+    void layer_recordBeat(uint8_t layerNum_, uint8_t velocity_, bool draw_);  // a hit recorded at the play position (SWING, QUANTIZE, LOOP)
     void processAudioGenLayer(uint8_t layerNum_);
     void layerInst_setGen(uint8_t layerNum_, uint8_t type_);
     void layerInst_stepGenLength(uint8_t layerNum_, bool up_);
@@ -1021,6 +1031,8 @@ class Controller {
     void lcd_drawRhythm_BarData();
     void lcd_drawRhythm_QuantizeData();
     void lcd_drawRhythm_StrengthData();
+    void lcd_drawRhythmPage2();
+    void lcd_drawRhythm_GrooveData(uint8_t field_);
     void lcd_drawRhythm_NowData();
     void quantizeNow_step(EncoderFunc function_, bool up_);
     void quantizeNow_apply();
@@ -1209,6 +1221,18 @@ class Controller {
     /* Rhythm Functions ------------------------------------------ */
 
     void rhythm_select();
+    void rhythm_togglePage();
+    void rhythm_pageStep(EncoderFunc f_, bool up_);
+    void groove_apply();                        // SWING and LOOP into ticks for interruptPlay (after a change, BAR or MEASURE)
+    void groove_setSwing(uint8_t swing_);
+    void groove_setGrid(uint8_t grid_);
+    void groove_setLoop(uint8_t start_, uint8_t end_);
+    void groove_setHumanize(uint8_t layerNum_, uint8_t amount_);
+    void groove_reset();
+    void groove_resyncPointers();
+    void transport_enterLoop();                 // a start outside LOOP START / END moves to LOOP START
+    void transport_sendStart();                 // MIDI Start, or Song Position Pointer and Continue from the middle
+    void lcd_drawPlayLoopDim();                 // the play line outside the loop, dim
     void rhythm_reset();
 
     void rhythm_menuRight();
@@ -1419,7 +1443,7 @@ class Controller {
 
     /* Layer Functions ------------------------------------------- */
 
-    void layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_);
+    void layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_, uint16_t humanizeGap_ = 0);
 
     /* Layer Inst Functions -------------------------------------- */
 

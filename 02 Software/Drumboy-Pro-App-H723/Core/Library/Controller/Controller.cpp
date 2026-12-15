@@ -706,7 +706,7 @@ void Controller::update() {
                 if (recordActive) {
                     undo_captureRecord(layerNum, activeSongBank);
                     if (!metronome.precountState) {
-                        layerSong_setBeat(layerNum, activeSongBank, playInterval, 0, 0, 0, 0, true, noteEvent.data2, true, rhythm.quantizeStrength);
+                        layer_recordBeat(layerNum, noteEvent.data2, true);
                     } else {
                         // Note landed during precount; commit it to position 0 once playback starts.
                         precountPendingBeat[layerNum] = static_cast<uint8_t>(noteEvent.data2 + 1);
@@ -836,12 +836,13 @@ void Controller::update() {
 
         if (io.midi.rxClockFlag) {
             if (io.syncIn == 0) {
-                // Clamp measured BPM to the supported tempo range before applying.
-                uint16_t newTempo = io.midi.rxClockBpm;
-                if (newTempo < kMinTempo) newTempo = kMinTempo;
-                if (newTempo > kMaxTempo) newTempo = kMaxTempo;
-                if ((uint8_t)newTempo != rhythm.tempo) {
-                    rhythm_setTempo((uint8_t)newTempo);
+                // The shown whole BPM (Groove.h TempoShown): smoothed over about a second, and it
+                // moves only 0.075 BPM past the half-way point, so a clock at 129.5 BPM no longer
+                // flips the display, the delays and the LFOs between 129 and 130 every beat. A
+                // jump of more than 1 BPM is shown at once. The sequencer follows the clock itself.
+                const uint8_t newTempo = tempoShownFeed(tempoShown, io.midi.rxClockBpmFine, HAL_GetTick(), kMinTempo, kMaxTempo);
+                if ((newTempo != 0) && (newTempo != rhythm.tempo)) {
+                    rhythm_setTempo(newTempo);
                 } else if (io.midi.clockLocked) {
                     updatePlayTimerPeriod();  // the fractional tempo moved: clock/sync outputs follow
                 }
@@ -909,11 +910,13 @@ void Controller::update() {
 
         if (io.sync.rxPulseFlag) {
             io.sync.rxPulseFlag = false;
-            uint16_t newTempo = io.sync.rxPulseBpm;
-            if (newTempo < kMinTempo) newTempo = kMinTempo;
-            if (newTempo > kMaxTempo) newTempo = kMaxTempo;
-            if ((uint8_t)newTempo != rhythm.tempo) {
-                rhythm_setTempo((uint8_t)newTempo);
+            // TEMPO shows the measured tempo steadied like the MIDI clock above; the timers run at it with
+            // its fraction (updatePlayTimerPeriod), every pulse.
+            const uint8_t newTempo = tempoShownFeed(tempoShown, io.sync.rxPulseBpmFine, HAL_GetTick(), kMinTempo, kMaxTempo);
+            if ((newTempo != 0) && (newTempo != rhythm.tempo)) {
+                rhythm_setTempo(newTempo);
+            } else {
+                updatePlayTimerPeriod();
             }
         }
 
@@ -1439,6 +1442,7 @@ void Controller::midi_receiveClock(uint32_t nowCycles_) {
         const float bpm = clockLockBpm(lock);
         if ((bpm > 0.0f) && (bpm < 400.0f)) {
             io.midi.rxClockBpm = static_cast<uint16_t>(bpm + 0.5f);
+            io.midi.rxClockBpmFine = bpm;
             io.midi.rxClockFlag = true;
         }
     }
@@ -1525,13 +1529,16 @@ void Controller::calculateSongInterval() {
         // Keep each LFO cycle locked to the current bar duration.
         lfoLibrary[i].sampleInc = (kLfoSampleSize * kLfoRateDataLibrary[lfoLibrary[i].rate].rate) / barInterval;
     }
+
+    // 4. GROOVE: SWING's pairs start at every bar line, LOOP START / END are in bars (Groove.h)
+    groove_apply();
 }
 
 uint16_t Controller::calculateTriggerInterval() {
     /// @brief Calculates the target sample index for the next synchronized trigger event.
     /// This ensures that transport changes (like Stop or Reset) occur exactly on a musical boundary.
 
-    uint16_t interval = songInterval - 1;  // TRIG_SONG behaviour if the mode is unknown
+    uint16_t interval = static_cast<uint16_t>(grooveLoop.end - 1);  // TRIG_SONG behaviour if the mode is unknown
 
     // 1. BOUNDARY CALCULATION DISPATCHER
     // Select snap boundary according to the active trigger mode.
@@ -1550,11 +1557,13 @@ uint16_t Controller::calculateTriggerInterval() {
 
         case TRIG_SONG:
 
-            // Snap trigger to the end of the full song loop.
-            interval = songInterval - 1;
+            // Snap trigger to the end of the loop (LOOP END; the song end by default, Groove.h).
+            interval = static_cast<uint16_t>(grooveLoop.end - 1);
             break;
     }
 
+    // A bar or beat end past LOOP END is never reached: the loop's end instead.
+    if (interval >= grooveLoop.end) interval = static_cast<uint16_t>(grooveLoop.end - 1);
     return interval;
 }
 
@@ -1602,6 +1611,17 @@ void Controller::updatePlayTimerPeriod() {
         midiClockPeriod = clockLockIntervalUs(io.midi.clockLock);
         if (midiClockPeriod < 1) midiClockPeriod = 1;
         if (midiClockPeriod > 65535) midiClockPeriod = 65535;
+    }
+
+    // Following a sync input: the timers run at the measured tempo with its fraction (TEMPO shows it steadied as a
+    // whole BPM, Groove.h). Until V1.24 they ran at the whole BPM, and a master at 129.5 drifted about half a beat a
+    // minute (less while the shown BPM flipped between 129 and 130). Each period starts at the next update
+    // (auto-reload preload, main.cpp), so a pulse may change it at any time.
+    const float follow = (io.syncIn != 0) ? finiteOrZero(io.sync.rxPulseBpmFine) : 0.0f;
+    if ((follow >= static_cast<float>(kMinTempo)) && (follow <= static_cast<float>(kMaxTempo))) {
+        playTimerPeriod = static_cast<uint32_t>(static_cast<float>(kMicroSecondsinOneMinute) / (follow * static_cast<float>(kMeasureInterval)) + 0.5f);
+        measureTimerPeriod = static_cast<uint32_t>(2646000.0f / follow + 0.5f);
+        midiClockPeriod = static_cast<uint32_t>(2500000.0f / follow + 0.5f);
     }
 
     // 4. HARDWARE REGISTER UPDATES
@@ -1872,7 +1892,7 @@ void Controller::keyboard_action() {
                             if (recordActive) {
                                 undo_captureRecord(layerNum, activeSongBank);
                                 if (!metronome.precountState) {
-                                    layerSong_setBeat(layerNum, activeSongBank, playInterval, 0, 0, 0, 0, true, 0, true, rhythm.quantizeStrength);
+                                    layer_recordBeat(layerNum, 0, true);
                                 } else {
                                     // Hit landed during precount; commit it to position 0 once playback starts.
                                     precountPendingBeat[layerNum] = 1;  // pads: velocity from the pattern
@@ -2873,7 +2893,8 @@ void Controller::keyboard_action() {
                                 break;
 
                             case KEY_RHYTHM:
-                                if (!alertFlag) rhythm_select();
+                                // RHYTHM, then its second page GROOVE (SWING, LOOP, HUMANIZE), then back
+                                if (!alertFlag) (menu == RHYTHM_MENU) ? rhythm_togglePage() : rhythm_select();
                                 break;
 
                             case KEY_METRONOME:
@@ -3620,6 +3641,7 @@ void Controller::encoder_update() {
             if ((menuSafe == DUB_MENU) && (dubPage == kDubPageHiss)) enc.function = kDubPage3Function[i];
             if ((menuSafe == SONG_MENU) && (songPage == 1)) enc.function = kPerfFunction[i];
             if ((menuSafe == REVERB_MENU) && (reverbPage == 1)) enc.function = kReverbPage2Function[i];
+            if ((menuSafe == RHYTHM_MENU) && (rhythmPage == 1)) enc.function = kRhythmPage2Function[i];
         }
 
         // 2. COUNTER STATE RESET
@@ -3863,6 +3885,15 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
         case ENC_RHYTHM_QNSCOPE:
         case ENC_RHYTHM_QNAPPLY:
             quantizeNow_step(encoder[encoderNum_].function, true);
+            break;
+
+        case ENC_GROOVE_SWING:
+        case ENC_GROOVE_GRID:
+        case ENC_GROOVE_LOOPSTART:
+        case ENC_GROOVE_LOOPEND:
+        case ENC_GROOVE_LAYER:
+        case ENC_GROOVE_HUMANIZE:
+            rhythm_pageStep(encoder[encoderNum_].function, true);
             break;
 
             // Io functions
@@ -4608,6 +4639,15 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
         case ENC_RHYTHM_QNSCOPE:
         case ENC_RHYTHM_QNAPPLY:
             quantizeNow_step(encoder[encoderNum_].function, false);
+            break;
+
+        case ENC_GROOVE_SWING:
+        case ENC_GROOVE_GRID:
+        case ENC_GROOVE_LOOPSTART:
+        case ENC_GROOVE_LOOPEND:
+        case ENC_GROOVE_LAYER:
+        case ENC_GROOVE_HUMANIZE:
+            rhythm_pageStep(encoder[encoderNum_].function, false);
             break;
 
             // Io functions
@@ -7308,6 +7348,7 @@ void Controller::file_readNotes(const char* fileName_) {
     uint8_t rvbType = REVERB_ROOM;
     ReverbSet rvbSets[kReverbTypeCount];
     uint8_t rvxLowCut = 0;  // the RVX block follows the RVB block (ReverbInput.h): LOW CUT; OFF without it
+    GrooveSettings grvLoaded;  // the GRV block follows the RVX block (Groove.h): SWING, LOOP, HUMANIZE; straight without it
     if ((f_lseek(&sd.file, strlen(kFileRef) + kFileByteSize + 3 + kChainFileSize) == FR_OK) &&
         (f_read(&sd.file, buffer, kNoteHeaderSize, &got) == FR_OK)) {
         int32_t remaining = noteReadHeader(buffer, static_cast<uint16_t>(got));
@@ -7411,6 +7452,11 @@ void Controller::file_readNotes(const char* fileName_) {
                                                                     uint8_t rvxData[kReverbInputFileSize] = {0};
                                                                     UINT rvxGot = 0;
                                                                     if (f_read(&sd.file, rvxData, kReverbInputFileSize, &rvxGot) == FR_OK) reverbInputReadBlock(rvxLowCut, rvxData, static_cast<uint16_t>(rvxGot));
+                                                                    if (rvxGot == kReverbInputFileSize) {
+                                                                        uint8_t grvData[kGrooveFileSize] = {0};
+                                                                        UINT grvGot = 0;
+                                                                        if (f_read(&sd.file, grvData, kGrooveFileSize, &grvGot) == FR_OK) grooveReadBlock(grvLoaded, grvData, static_cast<uint16_t>(grvGot));
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -7429,6 +7475,10 @@ void Controller::file_readNotes(const char* fileName_) {
     }
     f_close(&sd.file);
     reverb_endLoad(rvbRead, rvbType, rvbSets, rvxLowCut);  // a song without the block has the ROOM of its body
+    groove = grvLoaded;  // (the song's BAR is known now: LOOP is clamped to it in groove_apply)
+    groove_apply();
+    if (menu == RHYTHM_MENU) lcd_drawRhythmMenu();
+    lcd_drawPlayLoopDim();
 }
 
 uint32_t Controller::file_dubCrc(uint32_t crc_) {
@@ -7561,6 +7611,10 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t rvxData[kReverbInputFileSize];
             reverbInputWriteBlock(reverb.lowCut, rvxData);
             out.write(rvxData, kReverbInputFileSize);
+            // and the GRV block after the RVX block (Groove.h): SWING, LOOP START / END, HUMANIZE
+            uint8_t grvData[kGrooveFileSize];
+            grooveWriteBlock(groove, grvData);
+            out.write(grvData, kGrooveFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -11465,6 +11519,10 @@ void Controller::lcd_drawMixer_NormalizeData() {
 
 void Controller::lcd_drawRhythmMenu() {
     /// @brief Draws Rhythm menu layout and timing parameter fields.
+    if (rhythmPage == 1) {
+        lcd_drawRhythmPage2();
+        return;
+    }
 
     // 1. MENU ICON DRAW
     // Draw rhythm menu icon area.
@@ -11504,6 +11562,10 @@ void Controller::lcd_drawRhythmMenu() {
         lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[5 + f], kMenuSignBoxY[5 + f]);
     }
 
+    // the text boxes this page leaves empty (GROOVE shows the layer's name in the fifth)
+    lcd_setMenuTextState(BLACK);
+    for (uint8_t f = 4; f < 8; f++) lcd.drawText("        ", kMenuTextBoxTextSize, kMenuTextBoxX[f], kMenuTextBoxY[f]);
+
     // 5. DATA DRAW
     // Draw rhythm parameter values.
     lcd_drawRhythm_NowData();
@@ -11516,6 +11578,7 @@ void Controller::lcd_drawRhythmMenu() {
 
 void Controller::lcd_drawRhythm_TempoData() {
     /// @brief Draws tempo value and sync role indicator.
+    if (rhythmPage != 0) return;  // GROOVE (page 2) is shown: these fields are not on it
 
     // 1. STYLE SETUP
     // Configure data style for tempo field.
@@ -11554,6 +11617,7 @@ void Controller::lcd_drawRhythm_TempoData() {
 
 void Controller::lcd_drawRhythm_MeasureData() {
     /// @brief Draws measure value and lock indicator.
+    if (rhythmPage != 0) return;  // GROOVE (page 2) is shown: these fields are not on it
 
     // 1. STYLE SETUP
     // Configure data style for measure field.
@@ -11571,6 +11635,7 @@ void Controller::lcd_drawRhythm_MeasureData() {
 
 void Controller::lcd_drawRhythm_BarData() {
     /// @brief Draws bar value and lock indicator.
+    if (rhythmPage != 0) return;  // GROOVE (page 2) is shown: these fields are not on it
 
     // 1. STYLE SETUP
     // Configure data style for bar field.
@@ -11588,6 +11653,7 @@ void Controller::lcd_drawRhythm_BarData() {
 
 void Controller::lcd_drawRhythm_NowData() {
     /// @brief The three QUANTIZE NOW fields: its grid, its scope and the apply step.
+    if (rhythmPage != 0) return;  // GROOVE (page 2) is shown: these fields are not on it
     char text[3][16];
     snprintf(text[0], sizeof text[0], "%s", quantizeGrid(qnGrid).nameLongR);
     static const char* const kScope[kQnScopes] = {"     LAYER", "      BANK", "       ALL"};
@@ -11602,6 +11668,7 @@ void Controller::lcd_drawRhythm_NowData() {
 
 void Controller::lcd_drawRhythm_StrengthData() {
     /// @brief Draws the quantize strength (0 to 100 %).
+    if (rhythmPage != 0) return;  // GROOVE (page 2) is shown: these fields are not on it
     lcd_setMenuDataState(WHITE);
     char kData[kMenuDataTextSize + 12];
     sprintf(kData, "       %03d", rhythm.quantizeStrength);
@@ -11610,6 +11677,7 @@ void Controller::lcd_drawRhythm_StrengthData() {
 
 void Controller::lcd_drawRhythm_QuantizeData() {
     /// @brief Draws quantize value and lock indicator.
+    if (rhythmPage != 0) return;  // GROOVE (page 2) is shown: these fields are not on it
 
     // 1. STYLE SETUP
     // Configure data style for quantize field.
@@ -11623,6 +11691,65 @@ void Controller::lcd_drawRhythm_QuantizeData() {
     // Draw LOCK status with active/inactive color.
     (rhythm.quantizeLock) ? lcd_setMenuTextState(MAGENTA) : lcd_setMenuTextState(BLACK);
     lcd.drawText("    LOCK", kMenuTextBoxTextSize, kMenuTextBoxX[3], kMenuTextBoxY[3]);
+}
+
+void Controller::lcd_drawRhythmPage2() {
+    /// @brief Draws RHYTHM page 2, GROOVE (Groove.h): SWING, SWING GRID, LOOP START, LOOP END, then a layer and its
+    /// HUMANIZE. The text boxes of page 1 (SLAVE, LOCK) are cleared.
+    lcd_drawMenuIcon(RHYTHM_MENU);
+    lcd_setMenuHeaderState(CYAN);
+    lcd.clearRect(kMenuNumX, kMenuNumY, 7, 9);
+    lcd.drawText("2", 1, kMenuNumX, kMenuNumY);  // the page, where a layer menu shows its layer
+    for (uint8_t f = 0; f < 8; f++) {
+        const EncoderFunc fn = kRhythmPage2Function[f];
+        lcd_setMenuHeaderState(CYAN);
+        lcd.drawText((fn != ENC_FNC_NONE) ? kEncoderFuncDataLibrary[fn].funcHeader : "          ", kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
+        lcd_setMenuSignState(CYAN);
+        lcd.drawText((fn != ENC_FNC_NONE) ? kEncoderFuncDataLibrary[fn].sign : "   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+        lcd_setMenuTextState(BLACK);
+        lcd.drawText("        ", kMenuTextBoxTextSize, kMenuTextBoxX[f], kMenuTextBoxY[f]);
+        lcd_drawRhythm_GrooveData(f);
+    }
+}
+
+void Controller::lcd_drawRhythm_GrooveData(uint8_t field_) {
+    /// @brief One value of the GROOVE page (0 SWING, 1 SWING GRID, 2 LOOP START, 3 LOOP END, 4 the layer, 5 its HUMANIZE).
+    if ((menu != RHYTHM_MENU) || (rhythmPage != 1) || (field_ >= 8)) return;
+    char text[kMenuDataTextSize + 1];
+    switch (field_) {
+        case 0:
+            snprintf(text, sizeof text, "%10u", static_cast<unsigned>(grooveSwingClamp(groove.swing)));
+            break;
+        case 1:
+            snprintf(text, sizeof text, "%10s", kGrooveGridName[(groove.grid < kGrooveGridCount) ? groove.grid : kGrooveGridInit]);
+            break;
+        case 2:
+            snprintf(text, sizeof text, "%10u", static_cast<unsigned>(grooveLoopStartBar(groove.loopStart, groove.loopEnd, rhythm.bar)));
+            break;
+        case 3:
+            snprintf(text, sizeof text, "%10u", static_cast<unsigned>(grooveLoopEndBar(groove.loopEnd, rhythm.bar)));
+            break;
+        case 4:
+            snprintf(text, sizeof text, "%10u", static_cast<unsigned>(grooveLayer + 1));
+            break;
+        case 5:
+            snprintf(text, sizeof text, "%10u", static_cast<unsigned>(groove.humanize[(grooveLayer < kGrooveLayers) ? grooveLayer : 0]));
+            break;
+        default:
+            snprintf(text, sizeof text, "%10s", "");
+            break;
+    }
+    lcd_setMenuDataState(WHITE);
+    lcd.drawText(text, kMenuDataTextSize, kMenuDataX[field_], kMenuDataY[field_]);
+    // the layer's instrument under its number
+    if (field_ == 4) {
+        char name[16];
+        layerShortName(grooveLayer, name, sizeof name);
+        char shown[kMenuTextBoxTextSize + 1];
+        snprintf(shown, sizeof shown, "%8.8s", name);
+        lcd_setMenuTextState(YELLOW);
+        lcd.drawText(shown, kMenuTextBoxTextSize, kMenuTextBoxX[4], kMenuTextBoxY[4]);
+    }
 }
 
 /* Lcd Metronome Menu Functions ----------------------------------------------*/
@@ -14450,8 +14577,8 @@ void Controller::lcd_restartPlay() {
     lcd_invertPlayColor();
 
     // 2. POSITION RESET
-    // Move playhead position back to zero.
-    playX = 0;
+    // Move playhead position back to the loop start (0 by default).
+    playX = (playXRatio > 0.0f) ? static_cast<uint16_t>(grooveLoop.start / playXRatio) : 0;
 }
 
 void Controller::lcd_resetPlay() {
@@ -14474,6 +14601,44 @@ void Controller::lcd_resetPlay() {
     // Restore deterministic color state for subsequent updates.
     lcd_resetPlayColor();
     lcd_invertPlayColor();
+
+    // 5. LOOP: the line outside LOOP START / END is dim
+    lcd_drawPlayLoopDim();
+}
+
+void Controller::lcd_drawPlayLoopDim() {
+    /// @brief LOOP START / END (Groove.h): the play line outside the loop is drawn GRAY_35 (those bars are not played).
+    /// For the whole song the same parts get the line's own colors back (the current pass up to the play position,
+    /// the last pass after it); the next pass draws over them anyway.
+    if (playXRatio <= 0.0f) return;
+    const bool whole = grooveLoopIsWhole(grooveLoop, songInterval);
+    uint16_t x0 = static_cast<uint16_t>(grooveLoop.start / playXRatio);
+    uint16_t x1 = static_cast<uint16_t>(grooveLoop.end / playXRatio);
+    if (x0 > kPlayWidth) x0 = kPlayWidth;
+    if (x1 > kPlayWidth) x1 = kPlayWidth;
+    if (x1 < x0) x1 = x0;
+    const RGB16Color callerColor = lcd.getForeColor();
+    const RGB16Color lastPass = (playColor == kPlayColor0) ? kPlayColor1 : kPlayColor0;
+    auto paint = [&](uint16_t a_, uint16_t b_) {
+        if (b_ <= a_) return;
+        if (!whole) {
+            lcd.setForeColor(GRAY_35);
+            lcd.drawHLine(kPlayX + a_, kPlayY, b_ - a_);
+            return;
+        }
+        const uint16_t m = (playX < a_) ? a_ : ((playX > b_) ? b_ : playX);
+        if (m > a_) {
+            lcd.setForeColor(playColor);
+            lcd.drawHLine(kPlayX + a_, kPlayY, m - a_);
+        }
+        if (b_ > m) {
+            lcd.setForeColor(lastPass);
+            lcd.drawHLine(kPlayX + m, kPlayY, b_ - m);
+        }
+    };
+    paint(0, x0);
+    paint(x1, kPlayWidth);
+    lcd.setForeColor(callerColor);
 }
 
 void Controller::lcd_redrawPlay() {
@@ -16319,6 +16484,7 @@ void Controller::rhythm_select() {
         menu = RHYTHM_MENU;
         preMenuTab = menuTab;
         menuTab = 0;
+        rhythmPage = 0;  // the first page; the RHYTHM key tapped again is GROOVE
 
         // 2. CONTEXT CLEANUP
         // Clear layer/LFO selection artifacts from previously active menu.
@@ -16346,6 +16512,7 @@ void Controller::rhythm_reset() {
     rhythm_setBar(kInitialBar);
     rhythm_setQuantize(kInitialQuantize);
     rhythm_setQuantizeStrength(kQuantizeStrengthDefault);
+    groove_reset();  // straight, the whole song, no HUMANIZE
 }
 
 void Controller::rhythm_menuRight() {
@@ -16353,8 +16520,9 @@ void Controller::rhythm_menuRight() {
 
     // 1. TAB STATE UPDATE
     // Advance tab index and wrap to first tab at upper boundary.
+    const uint8_t lastTab = (rhythmPage == 1) ? kRhythmPage2LastTab : kMaxRhythmTab;
     preMenuTab = menuTab;
-    (menuTab < kMaxRhythmTab) ? menuTab += 1 : menuTab = kMinMenu4Tab;
+    (menuTab < lastTab) ? menuTab += 1 : menuTab = kMinMenu4Tab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -16366,8 +16534,9 @@ void Controller::rhythm_menuLeft() {
 
     // 1. TAB STATE UPDATE
     // Decrement tab index and wrap to last tab at lower boundary.
+    const uint8_t lastTab = (rhythmPage == 1) ? kRhythmPage2LastTab : kMaxRhythmTab;
     preMenuTab = menuTab;
-    (menuTab > kMinMenu4Tab) ? menuTab -= 1 : menuTab = kMaxRhythmTab;
+    (menuTab > kMinMenu4Tab) ? menuTab -= 1 : menuTab = lastTab;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -16376,6 +16545,10 @@ void Controller::rhythm_menuLeft() {
 
 void Controller::rhythm_menuUp() {
     /// @brief Increments the parameter mapped to the active Rhythm tab.
+    if (rhythmPage == 1) {
+        rhythm_pageStep(kRhythmPage2Function[(menuTab < 8) ? menuTab : 0], true);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     // Route encoder-up action to tab-specific rhythm parameter with guards.
@@ -16449,6 +16622,10 @@ void Controller::rhythm_menuUp() {
 
 void Controller::rhythm_menuDown() {
     /// @brief Decrements the parameter mapped to the active Rhythm tab.
+    if (rhythmPage == 1) {
+        rhythm_pageStep(kRhythmPage2Function[(menuTab < 8) ? menuTab : 0], false);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     // Route encoder-down action to tab-specific rhythm parameter with guards.
@@ -16517,6 +16694,140 @@ void Controller::rhythm_menuDown() {
             rhythm_setQuantizeStrength((rhythm.quantizeStrength > kQuantizeStrengthStep) ? static_cast<uint8_t>(rhythm.quantizeStrength - kQuantizeStrengthStep) : kMinQuantizeStrength);
             break;
     }
+}
+
+void Controller::rhythm_togglePage() {
+    /// @brief The RHYTHM key tapped again on the RHYTHM page: its second page GROOVE (SWING, LOOP, HUMANIZE), and back.
+    rhythmPage = rhythmPage ? 0 : 1;
+    if ((rhythmPage == 1) && (selectedLayerNum >= 0) && (selectedLayerNum < static_cast<int8_t>(kGrooveLayers))) grooveLayer = static_cast<uint8_t>(selectedLayerNum);
+    preMenuTab = menuTab;
+    menuTab = 0;
+    lcd_drawRhythmMenu();
+    lcd_transitionSelect();
+    encoder_update();
+}
+
+void Controller::rhythm_pageStep(EncoderFunc f_, bool up_) {
+    /// @brief One step of a GROOVE field (an encoder or the up/down keys).
+    const int8_t d = up_ ? 1 : -1;
+    switch (f_) {
+        case ENC_GROOVE_SWING: {
+            const int16_t v = static_cast<int16_t>(grooveSwingClamp(groove.swing) + d);
+            if ((v >= kGrooveSwingMin) && (v <= kGrooveSwingMax)) groove_setSwing(static_cast<uint8_t>(v));
+            break;
+        }
+        case ENC_GROOVE_GRID:
+            groove_setGrid(up_ ? kGrooveGrid16th : kGrooveGrid8th);
+            break;
+        case ENC_GROOVE_LOOPSTART: {
+            const uint8_t start = grooveLoopStartBar(groove.loopStart, groove.loopEnd, rhythm.bar);
+            const uint8_t end = grooveLoopEndBar(groove.loopEnd, rhythm.bar);
+            if (up_ && (start < end)) groove_setLoop(static_cast<uint8_t>(start + 1), groove.loopEnd);
+            if (!up_ && (start > 1)) groove_setLoop(static_cast<uint8_t>(start - 1), groove.loopEnd);
+            break;
+        }
+        case ENC_GROOVE_LOOPEND: {
+            const uint8_t start = grooveLoopStartBar(groove.loopStart, groove.loopEnd, rhythm.bar);
+            const uint8_t end = grooveLoopEndBar(groove.loopEnd, rhythm.bar);
+            // the last bar is stored as 0: the loop then follows the song when BAR changes
+            if (up_ && (end < rhythm.bar)) groove_setLoop(start, (end + 1 >= rhythm.bar) ? 0 : static_cast<uint8_t>(end + 1));
+            if (!up_ && (end > start)) groove_setLoop(start, static_cast<uint8_t>(end - 1));
+            break;
+        }
+        case ENC_GROOVE_LAYER: {
+            const int16_t v = static_cast<int16_t>(grooveLayer + d);
+            if ((v >= 0) && (v < static_cast<int16_t>(kGrooveLayers))) {
+                grooveLayer = static_cast<uint8_t>(v);
+                lcd_drawRhythm_GrooveData(4);
+                lcd_drawRhythm_GrooveData(5);
+            }
+            break;
+        }
+        case ENC_GROOVE_HUMANIZE: {
+            const uint8_t l = (grooveLayer < kGrooveLayers) ? grooveLayer : 0;
+            const int16_t v = static_cast<int16_t>(groove.humanize[l] + d);
+            if ((v >= 0) && (v <= kGrooveHumanizeMax)) groove_setHumanize(l, static_cast<uint8_t>(v));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Controller::groove_apply() {
+    /// @brief SWING and LOOP START / END into ticks for interruptPlay, each published in one step (a new grid with an
+    /// old offset, or a new start with an old end, must not be seen). Called after any change of them, of BAR or of
+    /// MEASURE. A STOP or RESET armed past the new LOOP END moves to it (it would never be reached).
+    const GrooveSwing sw = grooveSwingOf(groove.swing, groove.grid, barInterval);
+    const GrooveLoop loop = grooveLoopOf(groove.loopStart, groove.loopEnd, rhythm.bar, barInterval);
+    {
+        IrqGuard guard;
+        grooveSwing = sw;
+        grooveLoop = loop;
+        if (stopFlag && ((triggerMode == TRIG_SONG) || (stopInterval >= loop.end))) stopInterval = static_cast<uint16_t>(loop.end - 1);
+        if (resetFlag && ((triggerMode == TRIG_SONG) || (resetInterval >= loop.end))) resetInterval = static_cast<uint16_t>(loop.end - 1);
+    }
+}
+
+void Controller::groove_resyncPointers() {
+    /// @brief After SWING moved while playing: a layer whose next hit now lies behind the play position by more than
+    /// the due window (several steps of the knob between two ticks) looks for its next hit again instead of waiting for
+    /// the loop to come round. Hits already played this pass stay played.
+    if (!playActive) return;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        Bank& bank = layerLibrary[i].bankLibrary[activeSongBank];
+        IrqGuard guard;
+        if ((bank.playBeatNum < 0) || bank.playPassDone) continue;
+        const uint16_t due = layer_dueOf(bank, bank.playBeatNum, bank.playBeatMicroNum);
+        if ((due < playInterval) && !grooveDueNow(due, playInterval)) layerSong_calculatePlayBeatNum(i, activeSongBank, playInterval);
+    }
+}
+
+void Controller::groove_setSwing(uint8_t swing_) {
+    /// @brief SWING, 50 (straight) to 75 %: the song swings from the next tick on; the stored notes do not move.
+    groove.swing = grooveSwingClamp(swing_);
+    groove_apply();
+    groove_resyncPointers();
+    lcd_drawRhythm_GrooveData(0);
+}
+
+void Controller::groove_setGrid(uint8_t grid_) {
+    /// @brief SWING GRID: 8ths or 16ths swing.
+    if ((grid_ >= kGrooveGridCount) || (grid_ == groove.grid)) return;
+    groove.grid = grid_;
+    groove_apply();
+    groove_resyncPointers();
+    lcd_drawRhythm_GrooveData(1);
+}
+
+void Controller::groove_setLoop(uint8_t start_, uint8_t end_) {
+    /// @brief LOOP START and LOOP END in bars (end_ 0: the song's last bar). Playback loops over them from the next wrap;
+    /// playing past a new LOOP END, it goes back to LOOP START at once.
+    groove.loopEnd = (end_ >= rhythm.bar) ? 0 : end_;
+    groove.loopStart = grooveLoopStartBar(start_, groove.loopEnd, rhythm.bar);
+    groove_apply();
+    if (playActive && !metronome.precountState && (playInterval >= grooveLoop.end)) {
+        IrqGuard guard;
+        playInterval = static_cast<uint16_t>(grooveLoop.end - 1);  // the next tick wraps to LOOP START
+    }
+    lcd_drawRhythm_GrooveData(2);
+    lcd_drawRhythm_GrooveData(3);
+    lcd_drawPlayLoopDim();
+}
+
+void Controller::groove_setHumanize(uint8_t layerNum_, uint8_t amount_) {
+    /// @brief HUMANIZE of a layer, 0 to 100 % of a 25 ms random delay of each hit the sequencer plays.
+    if (layerNum_ >= kGrooveLayers) return;
+    groove.humanize[layerNum_] = (amount_ <= kGrooveHumanizeMax) ? amount_ : kGrooveHumanizeMax;
+    if (layerNum_ == grooveLayer) lcd_drawRhythm_GrooveData(5);
+}
+
+void Controller::groove_reset() {
+    /// @brief NEW, and a song without a GRV block: straight, 16ths, the whole song, no HUMANIZE.
+    groove = GrooveSettings();
+    groove_apply();
+    if (menu == RHYTHM_MENU) lcd_drawRhythmMenu();
+    lcd_drawPlayLoopDim();
 }
 
 void Controller::rhythm_setTempo(uint8_t tempo_) {
@@ -17206,6 +17517,8 @@ void Controller::io_setSyncIn(uint8_t mode_) {
         io.sync.rxPulseLastTick = 0;
         io.sync.rxPulseInterval = 0;
         io.sync.rxPulseBpm = 0;
+        io.sync.rxPulseBpmFine = 0.0f;
+        tempoShownReset(tempoShown);
         io.sync.rxPulseFlag = false;
         io.sync.rxPlayFlag = false;
         io.sync.rxRecordFlag = false;
@@ -17261,6 +17574,8 @@ void Controller::io_setSyncInPpqn(uint8_t ppqnIdx_) {
         io.sync.rxPulseLastTick = 0;
         io.sync.rxPulseInterval = 0;
         io.sync.rxPulseBpm = 0;
+        io.sync.rxPulseBpmFine = 0.0f;
+        tempoShownReset(tempoShown);
         if (menu == IO_MENU) lcd_drawIo_SyncInPpqnData();
         if (systemPresetSaveActive) {
             stopSystemPresetTimer();
@@ -17398,6 +17713,8 @@ void Controller::io_setMidiIn(uint8_t mode_) {
         io.midi.rxClockTickPhase = 0;
         io.midi.rxClockBpm = 0;
         io.midi.rxClockBpmCount = 0;
+        io.midi.rxClockBpmFine = 0.0f;
+        tempoShownReset(tempoShown);
         io.midi.rxParser = MidiParser();
         io.midi.rxNoteQueue.clear();
         midi_clockRelease();
@@ -21167,7 +21484,7 @@ void Controller::lfo_paste() {
 /* Layer Functions -----------------------------------------------------------*/
 ////////////////////////////////////////////////////////////////////////////////
 
-void Controller::layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_) {
+void Controller::layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_, uint16_t humanizeGap_) {
     /// @brief Prepares and triggers layer beat playback with LFO/style-dependent modulation.
 
     // 1. CONTEXT LOAD
@@ -21184,7 +21501,7 @@ void Controller::layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_) {
 
     // A layer with GEN on plays its generator instead of the sample (Generator.h).
     if (layerGenOn(layerNum_)) {
-        layer_playGen(layerNum_, fillVolMultiplier_);
+        layer_playGen(layerNum_, fillVolMultiplier_, humanizeGap_);
         return;
     }
 
@@ -21382,7 +21699,7 @@ void Controller::layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_) {
                 tBD.newBeatFlag = false;
 
                 // publish the finished beat, its timing offset and (when it plays at once) the hand-off to the active note, in one step
-                layer_publishBeat(layerNum_, built, timed, timingMax);
+                layer_publishBeat(layerNum_, built, timed, timingMax, humanizeGap_);
             }
         }
     }
@@ -21410,7 +21727,7 @@ bool Controller::layer_canPlay(uint8_t layerNum_) const {
     return (layerNum_ < kLayerLibrarySize) && (layerLibrary[layerNum_].samplePlay || layerGenOn(layerNum_));
 }
 
-void Controller::layer_playGen(uint8_t layerNum_, float fillVolMultiplier_) {
+void Controller::layer_playGen(uint8_t layerNum_, float fillVolMultiplier_, uint16_t humanizeGap_) {
     /// @brief The generator version of layer_playBeat: the same probability, LFOs, timing and
     /// publication, with PITCH as the generator's frequency, DIRECTION as the sweep shape, and the
     /// generator's LENGTH and SWEEP where a sample has START and END (their LFOs apply to them).
@@ -21495,17 +21812,28 @@ void Controller::layer_playGen(uint8_t layerNum_, float fillVolMultiplier_) {
     lD.beatEndFlag = false;
 
     // 4. PUBLISH (as layer_playBeat)
-    layer_publishBeat(layerNum_, built, timed, timingMax);
+    layer_publishBeat(layerNum_, built, timed, timingMax, humanizeGap_);
 }
 
-void Controller::layer_publishBeat(uint8_t layerNum_, const BeatPlayData& built_, bool timed_, uint16_t timingMax_) {
+void Controller::layer_publishBeat(uint8_t layerNum_, const BeatPlayData& built_, bool timed_, uint16_t timingMax_, uint16_t humanizeGap_) {
     /// @brief Publishes a finished note as one step with interrupts off: its TIMING offset, the pending
     /// copy and, when it plays at once, the hand-off to the active note. This runs from the main loop (pad,
     /// MIDI) and from the sequencer's timer interrupt, which can land between any two of these writes for
     /// the same layer, and the audio interrupt reads aBD every block: done piece by piece, the other call's
     /// note or flags could end up under this note's timing, or the note could be lost.
+    /// humanizeGap_ (a hit of the sequencer, 0 for a pad or MIDI): the ticks to the layer's next hit; the layer's
+    /// HUMANIZE adds a random delay after TIMING that ends before then (Groove.h), so the note has started when
+    /// the next one comes (a layer has one pending note).
     LayerPlayData& lD = layerPlayData[layerNum_];
     BeatPlayData& aBD = lD.activeBeatPlayData;
+    if ((humanizeGap_ > 0) && (layerNum_ < kGrooveLayers) && (groove.humanize[layerNum_] > 0)) {
+        const uint16_t room = (humanizeGap_ > timingMax_) ? static_cast<uint16_t>(humanizeGap_ - timingMax_) : static_cast<uint16_t>(1);
+        const uint16_t extra = grooveHumanizeTicks(groove.humanize[layerNum_], rhythm.tempo, static_cast<uint16_t>(rand() & 0xFFFF), room);
+        if (extra > 0) {
+            timingMax_ = static_cast<uint16_t>(timingMax_ + extra);
+            timed_ = true;
+        }
+    }
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
     lD.tempBeatTimingFlag = timed_;
@@ -21520,6 +21848,7 @@ void Controller::layer_publishBeat(uint8_t layerNum_, const BeatPlayData& built_
         } else {
             memcpy(&aBD, &built_, sizeof(BeatPlayData));
             memset(&lD.tempBeatPlayData, 0, sizeof(BeatPlayData));
+            chDsp.trig[layerNum_] = true;  // on a silent layer too: the channel strip's envelope starts with this note (until V1.24 only after a fade)
         }
     }
     __set_PRIMASK(primask);
@@ -21635,8 +21964,10 @@ uint32_t Controller::file_genCrc(uint32_t crc_) {
     reverbWriteBlock(reverb.type, reverb.setsForFile(), rvbData);  // and the reverb type and each type's settings
     uint8_t rvxData[kReverbInputFileSize];
     reverbInputWriteBlock(reverb.lowCut, rvxData);  // and LOW CUT
+    uint8_t grvData[kGrooveFileSize];
+    grooveWriteBlock(groove, grvData);  // and SWING, LOOP, HUMANIZE
     const uint32_t crc = autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize), rvbData, kReverbFileSize);
-    return autosaveCrc32(crc, rvxData, kReverbInputFileSize);
+    return autosaveCrc32(autosaveCrc32(crc, rvxData, kReverbInputFileSize), grvData, kGrooveFileSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -28419,11 +28750,9 @@ void Controller::layerSong_setBeat(uint8_t layerNum_, uint8_t bankTab_, uint16_t
                 lcd_drawBeat(layerNum_, bankTab_, beatNum, false);
             }
 
-            // Prevent double-trigger when play pointer equals inserted beat.
+            // Prevent double-trigger when play pointer equals inserted beat (the pad played it already).
             int8_t playBeatNum = bank.playBeatNum;
-            if (playBeatNum == beatNum) {
-                (playBeatNum < bank.lastActiveBeatNum) ? bank.playBeatNum += 1 : bank.playBeatNum = 0;
-            }
+            if (!bank.playPassDone && (playBeatNum == beatNum)) beatListStepPlay(bank);
         }
     }
 }
@@ -28864,82 +29193,56 @@ void Controller::layerSong_calculateLastActiveBeatNum(uint8_t layerNum_, uint8_t
 }
 
 void Controller::layerSong_calculatePlayBeatNum(uint8_t layerNum_, uint8_t bankTab_, uint16_t playInterval_) {
-    /// @brief Resolves next playable beat/micro-beat index for given play interval.
+    /// @brief Resolves next playable beat/micro-beat index for given play interval: the first beat (or fill hit) that
+    /// plays at or after it, by when it plays (SWING and NUDGE, layer_dueOf). None left in this pass: the pointer waits
+    /// at the first beat for the loop to come round (playPassDone).
 
     Layer& layer = layerLibrary[layerNum_];
     Bank& bank = layer.bankLibrary[bankTab_];
+    bank.playPassDone = false;
 
     // 1. ACTIVE BEAT VALIDATION
     // Continue only when bank contains at least one active beat.
     if (bank.lastActiveBeatNum != -1) {
-        // 2. FILL-ENABLED SEARCH
-        // Resolve next beat/micro-step when fill mode is enabled.
-        if (layer.fill) {
-            bool findFlag = false;
-            for (uint8_t i = 0; i <= bank.lastActiveBeatNum; i++) {
-                Beat& beat = bank.beatLibrary[i];
-                uint8_t fillType = beat.getFillType();
-                uint8_t fillPattern = beat.getFillPattern();
+        bool findFlag = false;
+        for (uint8_t i = 0; (i <= bank.lastActiveBeatNum) && !findFlag; i++) {
+            const Beat& beat = bank.beatLibrary[i];
+            if (!beat.getActive()) continue;
+            const uint8_t fillType = beat.getFillType();
+            const uint8_t fillPattern = beat.getFillPattern();
 
-                // Simple beat processing.
-                if ((fillType == 0) && (fillPattern <= 2)) {
-                    if ((beat.getActive()) && (noteDueInterval(beat.getStartInterval(), beat.getNote(), songInterval) >= playInterval)) {  // when it plays: its start moved by the NUDGE
-                        bank.playBeatNum = i;
-                        bank.playBeatMicroNum = -1;
+            // 2. A PLAIN BEAT
+            if ((fillType == 0) && (fillPattern <= 2)) {
+                if (layer_dueOf(bank, static_cast<int8_t>(i), -1) >= playInterval_) {
+                    bank.playBeatNum = static_cast<int8_t>(i);
+                    bank.playBeatMicroNum = -1;
+                    findFlag = true;
+                }
+                continue;
+            }
+
+            // 3. A FILL: its hits (with the layer's FILL off interruptPlay still steps through them and plays the first;
+            // until V1.24 the pointer was put on such a beat without a hit, and the layer stayed silent until the loop
+            // came round)
+            const uint8_t fillTarget = beat.getFillTarget();
+            if (fillTarget != NULL_FILL_TARGET) {
+                BeatFill& beatFillRef = bank.beatFillLibrary[fillTarget];
+                for (uint8_t j = 0; j < beatFillRef.getStepSize(); j++) {
+                    if (beatFillRef.beatMicroLibrary[j].getActive() && (layer_dueOf(bank, static_cast<int8_t>(i), static_cast<int8_t>(j)) >= playInterval_)) {
+                        bank.playBeatNum = static_cast<int8_t>(i);
+                        bank.playBeatMicroNum = static_cast<int8_t>(j);
                         findFlag = true;
                         break;
                     }
-                    if (findFlag) {
-                        break;
-                    }
                 }
-
-                // Complex fill processing.
-                else {
-                    uint8_t fillTarget = beat.getFillTarget();
-                    if (fillTarget != NULL_FILL_TARGET) {
-                        BeatFill& beatFillRef = bank.beatFillLibrary[fillTarget];
-                        for (uint8_t j = 0; j < beatFillRef.getStepSize(); j++) {
-                            BeatMicro& beatMicro = beatFillRef.beatMicroLibrary[j];
-                            if ((beat.getActive()) && (beatMicro.getActive()) && (beatMicro.getInterval() >= playInterval)) {
-                                bank.playBeatNum = i;
-                                bank.playBeatMicroNum = j;
-                                findFlag = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (findFlag) {
-                        break;
-                    }
-                }
-            }
-
-            if (!findFlag) {
-                Beat& beat = bank.beatLibrary[0];
-                bank.playBeatNum = 0;
-                bank.playBeatMicroNum = ((beat.getFillType() == 0) && (beat.getFillPattern() <= 2)) ? -1 : 0;
             }
         }
 
-        // 3. FILL-DISABLED SEARCH
-        // Resolve next base beat when fill mode is disabled.
-        else {
-            bool findFlag = false;
-            for (uint8_t i = 0; i <= bank.lastActiveBeatNum; i++) {
-                Beat& beat = bank.beatLibrary[i];
-                if ((beat.getActive()) && (noteDueInterval(beat.getStartInterval(), beat.getNote(), songInterval) >= playInterval)) {  // when it plays: its start moved by the NUDGE
-                    bank.playBeatNum = i;
-                    bank.playBeatMicroNum = -1;
-                    findFlag = true;
-                    break;
-                }
-            }
-
-            if (!findFlag) {
-                bank.playBeatNum = 0;
-                bank.playBeatMicroNum = -1;
-            }
+        if (!findFlag) {
+            Beat& beat = bank.beatLibrary[0];
+            bank.playBeatNum = 0;
+            bank.playBeatMicroNum = ((beat.getFillType() == 0) && (beat.getFillPattern() <= 2)) ? -1 : 0;
+            bank.playPassDone = true;
         }
     } else {
         // 4. EMPTY BANK FALLBACK
@@ -28947,6 +29250,47 @@ void Controller::layerSong_calculatePlayBeatNum(uint8_t layerNum_, uint8_t bankT
         bank.playBeatNum = -1;
         bank.playBeatMicroNum = -1;
     }
+}
+
+uint16_t Controller::layer_humanizeGap(uint8_t layerNum_) {
+    /// @brief For HUMANIZE (layer_publishBeat), called by interruptPlay after it moved the layer's pointer on: the ticks
+    /// from this tick to the layer's next hit (its pass done: to the loop's end). 0 when the layer has no HUMANIZE.
+    if ((layerNum_ >= kGrooveLayers) || (layerNum_ >= kLayerLibrarySize) || (groove.humanize[layerNum_] == 0)) return 0;
+    const Bank& bank = layerLibrary[layerNum_].bankLibrary[activeSongBank];
+    const uint16_t toEnd = (grooveLoop.end > playInterval) ? static_cast<uint16_t>(grooveLoop.end - playInterval) : static_cast<uint16_t>(1);
+    if ((bank.playBeatNum < 0) || bank.playPassDone) return toEnd;
+    const uint16_t next = layer_dueOf(bank, bank.playBeatNum, bank.playBeatMicroNum);
+    if (next == 0xFFFF) return toEnd;
+    if (next <= playInterval) return 1;  // due already (two hits on one tick): it plays on the next tick
+    return grooveGapTicks(playInterval, next, grooveLoop.end);
+}
+
+void Controller::layer_recordBeat(uint8_t layerNum_, uint8_t velocity_, bool draw_) {
+    /// @brief A hit recorded at the play position: where it is stored without SWING (heard on a swung off-beat it lands
+    /// on the straight grid; rounded down, so it is not played again in this pass, Groove.h), then QUANTIZE with its
+    /// STRENGTH; one rounded up to LOOP END belongs to LOOP START, as one rounded up to the song end to its start.
+    const uint16_t straight = grooveUnswingTick(playInterval, grooveSwing);
+    bool wrapped = false;
+    const uint16_t pos = grooveRecordPos(straight, quantizeSnap(straight, rhythm.quantize, rhythm.quantizeStrength, songInterval), grooveLoop, songInterval, wrapped);
+    const Bank& bank = layerLibrary[layerNum_].bankLibrary[activeSongBank];
+    const int8_t countBefore = bank.lastActiveBeatNum;
+    layerSong_setBeat(layerNum_, activeSongBank, pos, 0, 0, 0, 0, true, velocity_, draw_, 0);  // strength 0: placed already
+    // Stored at LOOP START for the next pass: that pass must not play it again right after the pad did.
+    if (wrapped && playActive && (bank.lastActiveBeatNum > countBefore) && (layerNum_ < 16)) {
+        IrqGuard guard;
+        recordWrapSkip = static_cast<uint16_t>(recordWrapSkip | (1u << layerNum_));
+    }
+}
+
+uint16_t Controller::layer_dueOf(const Bank& bank_, int8_t beatNum_, int8_t microNum_) const {
+    /// @brief When a beat (microNum_ -1) or one hit of its fill plays, in ticks: its stored position under SWING
+    /// (Groove.h), a plain beat moved by its NUDGE too (BeatNote.h). 0xFFFF for none.
+    if ((beatNum_ < 0) || (beatNum_ >= static_cast<int8_t>(kBeatLibrarySize))) return 0xFFFF;
+    const Beat& beat = bank_.beatLibrary[beatNum_];
+    if (microNum_ < 0) return noteDueInterval(grooveSwingTick(beat.getStartInterval(), grooveSwing), beat.getNote(), songInterval);
+    const uint8_t target = beat.getFillTarget();
+    if ((target >= kBeatFillLibrarySize) || (microNum_ >= static_cast<int8_t>(kBeatMicroLibrarySize))) return 0xFFFF;
+    return grooveSwingTick(bank_.beatFillLibrary[target].beatMicroLibrary[microNum_].getInterval(), grooveSwing);
 }
 
 void Controller::layerSong_calculateBeatFill(uint8_t layerNum_, uint8_t bankTab_, uint8_t beatNum_, uint8_t fillType_, uint8_t fillPattern_, uint8_t fillTime_, uint8_t fillLevel_) {
@@ -29148,14 +29492,14 @@ void Controller::record() {
             lfoLibrary[i].sampleCounter = 0;
         }
 
-        // Enqueue MIDI Start only when playback actually begins.
+        // Enqueue MIDI Start (or Song Position Pointer and Continue) only when playback actually begins.
         // If precount is active, defer transmission until precount completes.
+        transport_enterLoop();
         if (midi_txTransportOn()) {
             if (usePrecount) {
                 io.midi.txStartPending = true;
             } else {
-                static const uint8_t kMidiStart = 0xFA;
-                enqueueMidiTx(&kMidiStart, 1);
+                transport_sendStart();
                 io.midi.txStartPending = false;
             }
         }
@@ -29206,14 +29550,37 @@ void Controller::record() {
     }
 }
 
+void Controller::transport_enterLoop() {
+    /// @brief Starting play or record: a position outside LOOP START / END moves to LOOP START; with the MIDI transport
+    /// out on, a start from the middle moves to the nearest 16th, the position the slave is sent (transport_sendStart),
+    /// so both start together (a quantized STOP leaves the position one tick before a boundary). Groove.h.
+    if (playActive) return;
+    recordWrapSkip = 0;  // a hit recorded before the last STOP: the next pass plays it
+    uint16_t start = grooveLoopEnter(playInterval, grooveLoop);
+    if (midi_txTransportOn() && (start != 0)) start = grooveStartTick(start, grooveLoop);
+    if (start == playInterval) return;
+    playInterval = start;
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) layerSong_calculatePlayBeatNum(i, activeSongBank, playInterval);
+    if (playXRatio > 0.0f) playX = static_cast<uint16_t>(playInterval / playXRatio);
+}
+
+void Controller::transport_sendStart() {
+    /// @brief MIDI Start at the song's start; anywhere else Song Position Pointer (16ths) and Continue, from the play
+    /// position (on a 16th: transport_enterLoop). Until V1.24 a start from the middle sent Start and the slave began at
+    /// its first bar.
+    uint8_t bytes[4];
+    enqueueMidiTx(bytes, grooveStartBytes(playInterval, bytes));
+}
+
 void Controller::play() {
     /// @brief Starts playback transport and refreshes related transport visuals/state.
 
     // 1. MIDI START TRANSMISSION
-    // Enqueue MIDI Start (0xFA) before the clock timer fires its first tick.
+    // Inside LOOP START / END, on a 16th when the position is sent (transport_enterLoop); then MIDI Start (0xFA), or
+    // from the middle Song Position Pointer and Continue, before the clock timer fires its first tick.
+    transport_enterLoop();
     if (midi_txTransportOn()) {
-        static const uint8_t kMidiStart = 0xFA;
-        enqueueMidiTx(&kMidiStart, 1);
+        transport_sendStart();
         io.midi.txStartPending = false;
     }
 
@@ -29232,7 +29599,7 @@ void Controller::play() {
     // Set playback flags and transport icons for running state.
     // Song mode: playing from the top starts on the chain's current step.
     // (Not after a bank picked by hand while stopped: that bank plays first, SongChain.h.)
-    if (songChain.active && (playInterval == 0) && !chainPlay.skipCount) song_toStartBank();
+    if (songChain.active && (playInterval == grooveLoop.start) && !chainPlay.skipCount) song_toStartBank();
 
     midi_clockOnPlayStart();
     note_restartLoops();
@@ -31515,7 +31882,7 @@ void Controller::interruptPlay() {
                     if (precountPendingBeat[i]) {
                         const uint8_t velocity = static_cast<uint8_t>(precountPendingBeat[i] - 1);
                         precountPendingBeat[i] = 0;
-                        layerSong_setBeat(i, activeSongBank, playInterval, 0, 0, 0, 0, true, velocity, false, rhythm.quantizeStrength);  // no drawing in the interrupt
+                        layer_recordBeat(i, velocity, false);  // no drawing in the interrupt
                     }
                 }
             }
@@ -31526,8 +31893,9 @@ void Controller::interruptPlay() {
 
         else {
             if (io.midi.txStartPending && midi_txTransportOn()) {
-                static const uint8_t kMidiStart = 0xFA;
-                enqueueMidiTx(&kMidiStart, 1);
+                // Start, or Song Position Pointer and Continue: record() put the play position on a 16th (Groove.h)
+                uint8_t startBytes[4];
+                enqueueMidiTx(startBytes, grooveStartBytes(playInterval, startBytes));
                 io.midi.txStartPending = false;
             }
 
@@ -31578,20 +31946,26 @@ void Controller::interruptPlay() {
                     // SIMPLE BEAT HANDLING
                     // Trigger simple beats at the main beat interval.
                     if ((beat.getFillType() == 0) && (beat.getFillPattern() <= 2) && (beat.getFillTarget() == NULL_FILL_TARGET)) {
-                        // NUDGE moves when the beat plays (BeatNote.h); without one it is its start.
-                        if (noteDueInterval(beat.getStartInterval(), beat.getNote(), songInterval) == playInterval) {
+                        // When the beat plays: its start under SWING, moved by its NUDGE (layer_dueOf). Its time has come
+                        // and not long ago (grooveDueNow): two hits on one tick, or a hit SWING or NUDGE put just behind
+                        // the play position, play a tick later instead of never (the layer fell silent until the loop).
+                        // A hit long behind the play position (two NUDGEd beats crossed, an edit) is passed over: the
+                        // layer goes on with its next hit (until V1.24 it waited for the loop to come round).
+                        const uint16_t due = bank.playPassDone ? 0xFFFF : layer_dueOf(bank, playBeatNum, -1);
+                        const bool dueNow = grooveDueNow(due, playInterval);
+                        if (dueNow || (due < playInterval)) {
                             // Condition and chance first (they also feed PRE), then the level:
                             // FLAT 100 / GHOST 50 unless the beat has its own velocity; MUTED stays silent.
-                            if (note_plays(i, beat.getNote()) && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && (beat.getFillPattern() != 2)) {
+                            if (dueNow && note_plays(i, beat.getNote()) && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && (beat.getFillPattern() != 2)) {
                                 const uint8_t level = noteLevel(beat.getVelocity(), (beat.getFillPattern() == 0) ? 100 : 50);
                                 fillVolMultiplier = kNumberDataLibrary[level].powMultiplier;
                             }
-                            if (fillVolMultiplier > 0.0f) layer_playBeat(layer.number, fillVolMultiplier);
 
-                            // Advance to the next beat index
-                            (playBeatNum < bank.lastActiveBeatNum) ? bank.playBeatNum += 1 : bank.playBeatNum = 0;
-                            Beat& nextBeat = bank.beatLibrary[bank.playBeatNum];
-                            ((nextBeat.getFillType() == 0) && (nextBeat.getFillPattern() <= 2)) ? bank.playBeatMicroNum = -1 : bank.playBeatMicroNum = 0;
+                            // Advance to the next beat index (after the last one this pass is done)
+                            beatListStepPlay(bank);
+
+                            // (played after the advance: HUMANIZE keeps the delay shorter than the gap to the next hit)
+                            if (fillVolMultiplier > 0.0f) layer_playBeat(layer.number, fillVolMultiplier, layer_humanizeGap(i));
                         }
                     }
 
@@ -31599,24 +31973,24 @@ void Controller::interruptPlay() {
                     // Trigger micro-step fill events using beat fill timing data.
                     else if ((beat.getFillTarget() != NULL_FILL_TARGET) && (playBeatMicroNum != -1)) {
                         BeatMicro& beatMicro = bank.beatFillLibrary[beat.getFillTarget()].beatMicroLibrary[playBeatMicroNum];
-                        if (beatMicro.getInterval() == playInterval) {
+                        const uint16_t due = bank.playPassDone ? 0xFFFF : layer_dueOf(bank, playBeatNum, playBeatMicroNum);
+                        const bool dueNow = grooveDueNow(due, playInterval);
+                        if (dueNow || (due < playInterval)) {  // (long behind: passed over, as a plain beat)
                             // The whole fill plays or not (condition and chance at its first hit);
                             // its own velocity scales every hit.
                             if (playBeatMicroNum == 0) noteFillSkip[i] = !note_plays(i, beat.getNote());
-                            if (!noteFillSkip[i] && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && ((playBeatMicroNum == 0) || ((playBeatMicroNum != 0) && (layer.fill)))) {
+                            if (dueNow && !noteFillSkip[i] && layerAudible(i) && !autoDrop[i] && layer_canPlay(i) && ((playBeatMicroNum == 0) || ((playBeatMicroNum != 0) && (layer.fill)))) {
                                 fillVolMultiplier = kNumberDataLibrary[beatMicro.getLevel()].powMultiplier;
                                 if (beat.getVelocity() != 0) fillVolMultiplier *= kNumberDataLibrary[noteLevel(beat.getVelocity(), 100)].powMultiplier;
-                                if (fillVolMultiplier > 0.0f) layer_playBeat(layer.number, fillVolMultiplier);
                             }
 
                             // Advance micro-step index within the fill
                             if (playBeatMicroNum < (bank.beatFillLibrary[beat.getFillTarget()].getStepSize() - 1)) {
                                 bank.playBeatMicroNum += 1;
                             } else {
-                                (playBeatNum < bank.lastActiveBeatNum) ? bank.playBeatNum += 1 : bank.playBeatNum = 0;
-                                Beat& nextBeat = bank.beatLibrary[bank.playBeatNum];
-                                ((nextBeat.getFillType() == 0) && (nextBeat.getFillPattern() <= 2)) ? bank.playBeatMicroNum = -1 : bank.playBeatMicroNum = 0;
+                                beatListStepPlay(bank);
                             }
+                            if (fillVolMultiplier > 0.0f) layer_playBeat(layer.number, fillVolMultiplier, layer_humanizeGap(i));
                         }
                     }
                 }
@@ -31625,7 +31999,7 @@ void Controller::interruptPlay() {
             // 4. SONG NAVIGATION & LOOP MANAGEMENT
             // Advance timeline, evaluate stop/reset triggers, and handle loop wrap.
             playInterval += 1;
-            if (playInterval < songInterval) {
+            if (playInterval < grooveLoop.end) {  // LOOP END (the song end by default, Groove.h)
                 // Handle pending Stop/Reset requests with visual feedback
                 if (stopFlag) {
                     if ((io.syncOut == 2) && io.sync.syncOutPlay) {
@@ -31653,10 +32027,10 @@ void Controller::interruptPlay() {
                 }
             } else {
                 // LOOP END PROCEDURES
-                // Reset play interval and apply end-of-loop bank/play pointer updates.
-                playInterval = 0;
+                // Reset play interval and apply end-of-loop bank/play pointer updates: back to LOOP START (0 by default).
+                playInterval = grooveLoop.start;
                 loopEndFlag = true;  // autosave may write now (Autosave.h)
-                io.sync.txPulseCounter = 0;
+                io.sync.txPulseCounter = 0;  // (the sync output runs from the 24 PPQN clock: a LOOP START on a bar line keeps it in phase)
 
                 // Handle Bank Shifting at the end of the loop cycle
                 // A manual bank change wins (song_manualBank already moved the chain); otherwise
@@ -31691,18 +32065,29 @@ void Controller::interruptPlay() {
                 // Trig conditions count the loops of a bank (BeatNote.h): a new bank starts at 0.
                 noteLoop = (activeSongBank != bankBefore) ? 0 : static_cast<uint16_t>(noteLoop + 1);
 
-                // Reset all layer playback pointers for the new loop
+                // Reset all layer playback pointers for the new loop (from LOOP START inside the song: searched from there)
                 for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
                     Layer& layer = layerLibrary[i];
                     Bank& bank = layer.bankLibrary[activeSongBank];
-                    if (bank.lastActiveBeatNum != -1) {
+                    if (playInterval > 0) {
+                        layerSong_calculatePlayBeatNum(i, activeSongBank, playInterval);
+                    } else if (bank.lastActiveBeatNum != -1) {
                         bank.playBeatNum = 0;
+                        bank.playPassDone = false;
                         ((bank.beatLibrary[bank.playBeatNum].getFillType() == 0) && (bank.beatLibrary[bank.playBeatNum].getFillPattern() <= 2)) ? bank.playBeatMicroNum = -1 : bank.playBeatMicroNum = 0;
                     } else {
                         bank.playBeatNum = -1;
                         bank.playBeatMicroNum = -1;
+                        bank.playPassDone = false;
+                    }
+                    // A hit recorded just before this wrap and rounded up to LOOP START (layer_recordBeat): the pad
+                    // played it a moment ago, so this pass passes over it (until V1.24 it sounded twice, a flam).
+                    if (((recordWrapSkip >> i) & 1u) && (activeSongBank == bankBefore) && !bank.playPassDone && (bank.playBeatNum >= 0) &&
+                        (bank.playBeatMicroNum < 0) && (bank.beatLibrary[bank.playBeatNum].getStartInterval() == playInterval)) {
+                        beatListStepPlay(bank);
                     }
                 }
+                recordWrapSkip = 0;
                 lcd_restartPlay();
                 if (chainEnded) stop();  // song mode: the chain's END step is done
             }
@@ -31717,11 +32102,22 @@ void Controller::interruptPlay() {
             if (lD.tempBeatTimingCounter < lD.tempBeatTimingCounterMax) {
                 lD.tempBeatTimingCounter += 1;
             } else {
+                // The delayed note (TIMING, HUMANIZE) takes over as a note played at once does (layer_publishBeat): a
+                // note still sounding fades out first (50 samples) and the audio interrupt starts the new one; on a
+                // silent layer it starts at once. Until V1.24 it was copied over the sounding note (a click) and the
+                // channel strip's ENV did not start again for it.
+                IrqGuard guard;
                 lD.tempBeatTimingFlag = false;
-                uint32_t primaskTiming = __get_PRIMASK();
-                __disable_irq();
-                memcpy(&lD.activeBeatPlayData, &lD.tempBeatPlayData, sizeof(BeatPlayData));
-                __set_PRIMASK(primaskTiming);
+                BeatPlayData& aBD = lD.activeBeatPlayData;
+                if (aBD.active) {
+                    aBD.fadeAction = true;
+                    aBD.counterFade = 0;
+                    aBD.newBeatFlag = true;  // the audio interrupt takes the pending note when the fade ends
+                } else {
+                    memcpy(&aBD, &lD.tempBeatPlayData, sizeof(BeatPlayData));
+                    memset(&lD.tempBeatPlayData, 0, sizeof(BeatPlayData));
+                    chDsp.trig[i] = true;  // the channel strip's envelope starts with this note
+                }
             }
         }
     }
@@ -31808,6 +32204,7 @@ void Controller::interruptSyncInPulse() {
             uint32_t beatUsFiltered = rxPulseFilteredUs * ppqn;
             io.sync.rxPulseInterval = (rxPulseFilteredUs + 500UL) / 1000UL;  // keep timeout logic in ms domain
             io.sync.rxPulseBpm = (uint16_t)((60000000UL + beatUsFiltered / 2UL) / beatUsFiltered);
+            io.sync.rxPulseBpmFine = 60000000.0f / static_cast<float>(beatUsFiltered);
             io.sync.rxPulseFlag = true;
         }
     }

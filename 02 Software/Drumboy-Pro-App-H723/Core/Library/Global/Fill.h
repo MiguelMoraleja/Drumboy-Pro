@@ -679,6 +679,7 @@ struct Bank {
     int8_t lastActiveBeatNum                        = -1;
     int8_t playBeatNum                              = -1;
     int8_t playBeatMicroNum                         = -1;
+    bool playPassDone                               = false;  // every beat of this pass has played: the pointer waits at 0 for the loop to come round (Groove.h)
 
     int16_t ownerOfFillTarget(uint8_t fillIdx) const {
         for (uint8_t i = 0; i < kBeatLibrarySize; i++) {

@@ -95,6 +95,25 @@ inline void beatListClear(Bank& bank_) {
     bank_.lastActiveBeatNum = -1;
     bank_.playBeatNum = -1;
     bank_.playBeatMicroNum = -1;
+    bank_.playPassDone = false;
+}
+
+// The play pointer moves on to the next beat, on its first fill hit if it has a fill; from the last beat back
+// to the first, and this pass is done (Fill.h playPassDone: the first beat waits for the loop to come round).
+inline void beatListStepPlay(Bank& bank_) {
+    if (bank_.lastActiveBeatNum < 0) {
+        bank_.playBeatNum = -1;
+        bank_.playBeatMicroNum = -1;
+        return;
+    }
+    if ((bank_.playBeatNum >= 0) && (bank_.playBeatNum < bank_.lastActiveBeatNum)) {
+        bank_.playBeatNum = static_cast<int8_t>(bank_.playBeatNum + 1);
+    } else {
+        bank_.playBeatNum = 0;
+        bank_.playPassDone = true;
+    }
+    const Beat& next = bank_.beatLibrary[bank_.playBeatNum];
+    bank_.playBeatMicroNum = ((next.getFillType() == 0) && (next.getFillPattern() <= 2)) ? -1 : 0;
 }
 
 // Adds a plain beat at start_ without rebuilding (call beatListRebuild afterwards; several

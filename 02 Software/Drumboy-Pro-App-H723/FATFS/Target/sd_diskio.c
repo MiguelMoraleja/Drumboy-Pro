@@ -660,6 +660,13 @@ static DRESULT SD_ioctlNow(BYTE lun, BYTE cmd, void *buff)
 /* can be used to modify previous code / undefine following code / add new code */
 /* USER CODE END afterIoctlSection */
 
+/* A long FatFs call of the stems (a file made at its full length or cut back: on FAT32, f_expand, f_truncate and f_unlink go
+   through the FAT sector by sector, seconds on a big file) sets SdLongCall: each sector read or written is then progress, and
+   SD_LongCallStep (ControllerStems.cpp) feeds the watchdog and counts a pass for the stall watch. A card that stops answering
+   still ends each transfer at SD_TIMEOUT and then fails every call at once (SdBad), so this never hides a stall. */
+volatile uint8_t SdLongCall = 0;
+__weak void SD_LongCallStep(void) {}
+
 /* The driver's entry points: the card is the main loop's while they run (the stems' raw writes wait). */
 DSTATUS SD_initialize(BYTE lun)
 {
@@ -674,6 +681,7 @@ DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
   SD_MainTake();
   const DRESULT r = SD_readNow(lun, buff, sector, count);
   SD_MainGive();
+  if (SdLongCall) SD_LongCallStep();
   return r;
 }
 
@@ -683,6 +691,7 @@ DRESULT SD_write(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
   SD_MainTake();
   const DRESULT r = SD_writeNow(lun, buff, sector, count);
   SD_MainGive();
+  if (SdLongCall) SD_LongCallStep();
   return r;
 }
 #endif

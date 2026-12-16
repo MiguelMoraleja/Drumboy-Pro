@@ -23,6 +23,9 @@
 #include <stdio.h>
 #include <string.h>
 
+// The files, the marker and the screen run a few times per take, never in the audio path: kept small (one copy, optimised for size).
+#define STEMSMALL __attribute__((noinline, optimize("Os")))
+
 const uint32_t kStemRate = 44100;
 const uint32_t kStemFrameBytes = 8;          // stereo 32-bit float
 const uint32_t kStemDataOffset = 32768;      // the header and a JUNK chunk: the samples start on a 32 KB boundary of the file
@@ -72,7 +75,7 @@ inline uint16_t stemGet16(const uint8_t* p_) { return static_cast<uint16_t>(p_[0
 // The longest stream a FAT32 file holds (4 GB - 1), in whole blocks of 32 frames: 536 million frames, 3 h 22 min.
 const uint32_t kStemMaxFrames = ((0xFFFFFFFFu - kStemDataOffset) / kStemFrameBytes) & ~31u;
 
-inline void stemWavHeader(uint8_t* out_, uint32_t frames_) {
+STEMSMALL inline void stemWavHeader(uint8_t* out_, uint32_t frames_) {
     memset(out_, 0, 512);
     if (frames_ > kStemMaxFrames) frames_ = kStemMaxFrames;
     const uint32_t data = frames_ * kStemFrameBytes;
@@ -105,7 +108,7 @@ inline void stemWavDataHeader(uint8_t* out8_, uint32_t frames_) {
 
 // Reads a header written by stemWavHeader() + stemWavDataHeader() (first 512 bytes and the last 8 of the header
 // region): the frames, or false if it is not one.
-inline bool stemWavParse(const uint8_t* head_, const uint8_t* dataHead_, uint32_t& frames_) {
+STEMSMALL inline bool stemWavParse(const uint8_t* head_, const uint8_t* dataHead_, uint32_t& frames_) {
     if (memcmp(head_, "RIFF", 4) || memcmp(head_ + 8, "WAVE", 4) || memcmp(head_ + 12, "fmt ", 4) || memcmp(head_ + 38, "fact", 4) || memcmp(head_ + 50, "JUNK", 4)) return false;
     if ((stemGet16(head_ + 20) != 3) || (stemGet16(head_ + 22) != 2) || (stemGet32(head_ + 24) != kStemRate) || (stemGet16(head_ + 34) != 32)) return false;
     if ((stemGet32(head_ + 54) != kStemJunkBytes) || memcmp(dataHead_, "data", 4)) return false;
@@ -118,7 +121,7 @@ inline uint32_t stemFileBytes(uint32_t frames_) { return kStemDataOffset + frame
 
 // ---- names ----------------------------------------------------------------------------------------------------------
 // A name as a file name part: A-Z, 0-9, the rest one '_', none at the ends, at most max_ characters (out_ holds max_ + 1).
-inline void stemCleanName(const char* in_, char* out_, uint8_t max_) {
+STEMSMALL inline void stemCleanName(const char* in_, char* out_, uint8_t max_) {
     uint8_t n = 0;
     bool gap = false;
     for (const char* p = in_; p && *p && (n < max_); p++) {
@@ -138,7 +141,7 @@ inline void stemCleanName(const char* in_, char* out_, uint8_t max_) {
 
 // The file of stream s_: L01_KICK.WAV (layerName_ the layer's sample or instrument, may be empty: L01.WAV), LINEIN.WAV,
 // CLICK.WAV, ECHO.WAV (FX1 in DUB mode) or FX1.WAV, FX2.WAV, REVERB.WAV, HISS.WAV, MIX.WAV. out_ holds 24 characters.
-inline void stemFileName(uint8_t s_, const char* layerName_, bool dub_, char* out_) {
+STEMSMALL inline void stemFileName(uint8_t s_, const char* layerName_, bool dub_, char* out_) {
     if (s_ < kStemLayers) {
         char clean[13];
         stemCleanName(layerName_, clean, 12);
@@ -155,7 +158,7 @@ inline void stemFileName(uint8_t s_, const char* layerName_, bool dub_, char* ou
 }
 
 // The take's folder in Stems: T001_120BPM (number_ 1 to 999, the tempo rounded).
-inline void stemTakeDir(uint16_t number_, uint16_t bpm_, char* out_) {
+STEMSMALL inline void stemTakeDir(uint16_t number_, uint16_t bpm_, char* out_) {
     if (number_ > 999) number_ = 999;
     if (bpm_ > 999) bpm_ = 999;
     out_[0] = 'T';
@@ -223,7 +226,7 @@ struct StemPlan {
 };
 
 // The plan for streams_ streams in freeBytes_ of memory, false if even the smallest does not fit.
-inline bool stemPlanMake(uint32_t freeBytes_, uint8_t streams_, StemPlan& p_) {
+STEMSMALL inline bool stemPlanMake(uint32_t freeBytes_, uint8_t streams_, StemPlan& p_) {
     p_ = StemPlan();
     if (streams_ == 0) return false;
     uint32_t per = freeBytes_ / streams_;
@@ -242,7 +245,7 @@ inline bool stemPlanMake(uint32_t freeBytes_, uint8_t streams_, StemPlan& p_) {
 
 // The longest take (frames, whole blocks) the card's free space holds for streams_ streams: each file is
 // kStemDataOffset + frames x 8 bytes, rounded to clusters of clusterBytes_.
-inline uint32_t stemFramesForSpace(uint64_t freeBytes_, uint8_t streams_, uint32_t clusterBytes_) {
+STEMSMALL inline uint32_t stemFramesForSpace(uint64_t freeBytes_, uint8_t streams_, uint32_t clusterBytes_) {
     if ((streams_ == 0) || (clusterBytes_ == 0)) return 0;
     const uint64_t per = freeBytes_ / streams_;
     const uint64_t clusters = per / clusterBytes_;
@@ -332,6 +335,7 @@ enum : uint8_t {
     STEM_END_SLOW,         // a ring filled: the card did not keep up
     STEM_END_CARD,         // the card failed
     STEM_END_CANCEL,       // stopped before it started
+    STEM_END_RESTART,      // cut off by a power loss or a restart: finished at the next start from the marker
 };
 
 const float kStemTailSilence = 1.0e-4f;   // -80 dBFS
@@ -441,7 +445,7 @@ inline uint16_t stemAppendU32(char* out_, uint16_t at_, uint16_t size_, uint32_t
 }
 
 // out_ gets exactly kStemMarkerBytes bytes (padded with newlines). False if the names do not fit.
-inline bool stemMarkerWrite(const StemMarker& m_, char* out_) {
+STEMSMALL inline bool stemMarkerWrite(const StemMarker& m_, char* out_) {
     char body[kStemMarkerBytes];
     uint16_t at = 0;
     at = stemAppend(body, at, sizeof(body), "DRUMBOY STEMS 1\nDIR ");
@@ -464,7 +468,7 @@ inline bool stemMarkerWrite(const StemMarker& m_, char* out_) {
     return true;
 }
 
-inline bool stemMarkerRead(const char* in_, uint16_t len_, StemMarker& m_) {
+STEMSMALL inline bool stemMarkerRead(const char* in_, uint16_t len_, StemMarker& m_) {
     memset(&m_, 0, sizeof(m_));
     // the checksum covers everything before "SUM "
     const char* sumAt = nullptr;
@@ -534,7 +538,7 @@ struct StemView {
 inline uint32_t stemRate100(uint32_t mask_) { return (stemCount(mask_) * kStemBytesPerSecond + 5000u) / 10000u; }
 
 // 03:21, or 1:02:03 past an hour.
-inline void stemTimeText(uint32_t frames_, char* out_, size_t size_) {
+STEMSMALL inline void stemTimeText(uint32_t frames_, char* out_, size_t size_) {
     const uint32_t s = frames_ / kStemRate;
     if (s >= 3600u)
         snprintf(out_, size_, "%u:%02u:%02u", static_cast<unsigned>(s / 3600u), static_cast<unsigned>((s / 60u) % 60u), static_cast<unsigned>(s % 60u));
@@ -550,7 +554,7 @@ inline const char* stemLabel(uint8_t s_, bool dub_) {
 }
 
 // The I/O page's STEMS field: 10 characters, right-aligned.
-inline const char* stemFieldText(const StemView& v_, char* buf_) {
+STEMSMALL inline const char* stemFieldText(const StemView& v_, char* buf_) {
     switch (v_.state) {
         case STEM_PREPARE: return " PREPARING";
         case STEM_ARMED: return "     ARMED";
@@ -576,6 +580,7 @@ inline const char* stemResultText(uint8_t r_) {
         case STEM_END_SLOW: return "SAVED UP TO WHERE THE CARD FELL BEHIND";
         case STEM_END_CARD: return "THE CARD FAILED - FILES MAY BE INCOMPLETE";
         case STEM_END_CANCEL: return "CANCELLED - NOTHING RECORDED";
+        case STEM_END_RESTART: return "CUT OFF BY A RESTART - SAVED UP TO THE LAST MARK";
         default: return "SAVED";
     }
 }

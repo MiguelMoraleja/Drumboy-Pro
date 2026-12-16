@@ -246,6 +246,11 @@ void HAL_Delay(uint32_t Delay)
 
 volatile uint32_t StallArmed = 0;  /* set by Controller::watchdog_start, after the last record was read */
 
+/* STEMS (V1.26): the take's card writer, the application's (ControllerStems.cpp); nothing without it. */
+__attribute__((weak)) void stemPump(void)
+{
+}
+
 __attribute__((weak)) uint32_t stallAudioLoad(void)
 {
   return 0u;
@@ -278,6 +283,7 @@ __attribute__((used)) void SysTick_Body(uint32_t* frame)
   static StallWatch watch;
   HAL_IncTick();
   if (StallArmed) stallLook(&watch, frame, 1u, STALL_AFTER_MS, STALL_EVERY_MS, STALL_BY_TICK);
+  stemPump();  /* STEMS (V1.26): the next chunk of a take to the card, never waiting (ControllerStems.cpp) */
 }
 
 __attribute__((naked)) void SysTick_Handler(void)

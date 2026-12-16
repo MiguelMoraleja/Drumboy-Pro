@@ -55,7 +55,7 @@ inline int64_t samplePoolFind(const PoolBlock* used_, uint8_t count_, uint32_t t
 
 // The highest place where bytes_ fit (the end of the last gap that holds them), or -1: a block that should leave the
 // low part of the pool to the samples (the stems' rings while a take runs, StemRecorder.h).
-inline int64_t samplePoolFindTop(const PoolBlock* used_, uint8_t count_, uint32_t total_, uint32_t bytes_) {
+__attribute__((noinline, optimize("Os"))) inline int64_t samplePoolFindTop(const PoolBlock* used_, uint8_t count_, uint32_t total_, uint32_t bytes_) {
     const uint32_t need = samplePoolRound(bytes_);
     if ((need == 0) || (need > total_) || (count_ > kSamplePoolMaxBlocks)) return -1;
     PoolBlock sorted[kSamplePoolMaxBlocks];

@@ -3,6 +3,10 @@
 
 #include <new>
 
+// Functions of the main loop that run once or at a key press (start-up, loading and saving a song or kit, an encoder step): built for size,
+// as FVSMALL in FxView.h, to leave the flash room for the stems (V1.26). None of them is on the audio path; nothing they compute is sound.
+#define CTRL_COLD __attribute__((optimize("Os")))
+
 // An LFO's value now, 0..1 with 0.5 in the middle, as every reader of the LFOs takes it. INVERT turns the wave upside down
 // (it only turned the picture on the LFO page before; the sound did not follow).
 // The SINE wave of the LFOs, worked out at start-up (LfoWave.h; until V1.23 every wave was a table in the flash).
@@ -78,7 +82,7 @@ static AutoSet autoSet __attribute__((section(".dtcm")));                       
 static AutoLaneData autoClipboard[kLayerLibrarySize][kAutoLanes] __attribute__((section(".dtcm")));  // the lanes of the bank COPY picked up (they follow the bank to PASTE)
 static AutoRecorder autoRec __attribute__((section(".dtcm")));                             // the gestures held while REC runs
 
-Controller::Controller()
+CTRL_COLD Controller::Controller()
 
     /* --- SECTION 1: DSP MODULES (hardware drivers: see Controller.h) ----- */
 
@@ -271,7 +275,7 @@ void Controller::dtcmInit() {
     memset(chDsp.trig, 0, sizeof chDsp.trig);
 }
 
-void Controller::initialize() {
+CTRL_COLD void Controller::initialize() {
     /// @brief Orchestrates the complete cold-boot sequence.
     /// Initializes DSP, peripherals, and determines the operating mode (Normal vs Test).
 
@@ -432,6 +436,9 @@ void Controller::initialize() {
         autosaveTiming.lastCheckMs = HAL_GetTick();
         lastInputMs = HAL_GetTick();
 
+        // STEMS (V1.26): a take cut off by a power loss or a restart is finished from its marker (StemRecorder.h).
+        stem_recover();
+
         // 7. The last crash, if the firmware restarted after one (CrashRecord.h); it is shown first
         // and the autosave question follows when it is dismissed.
         if (!crash_report()) autosave_offerRestore();
@@ -524,6 +531,9 @@ void Controller::update() {
 
         // CPU and MEM bars in the top-right box (LoadMeter.h).
         lcd_drawMonitor();
+
+        // STEMS (V1.26): making and finishing the take's files, the marker, the field and its screen (ControllerStems.cpp).
+        stem_service();
 
         watchdog_stage(WD_STAGE_SD);
         // 4. FILESYSTEM MAINTENANCE
@@ -2343,6 +2353,14 @@ void Controller::keyboard_action() {
                                             sdTest_run();
                                             break;
 
+                                        case ALERT_STEMSREC:
+                                            stem_start();
+                                            break;
+
+                                        case ALERT_STEMSSTOP:
+                                            stem_stop();
+                                            break;
+
                                         case ALERT_SAVEFILE:
 
                                         case ALERT_OVERWRITEFILE:
@@ -3811,7 +3829,7 @@ void Controller::encoder_setGlobalFunction(uint8_t bankNum_, uint8_t encoderNum_
     }
 }
 
-void Controller::encoder_incValue(uint8_t encoderNum_) {
+CTRL_COLD void Controller::encoder_incValue(uint8_t encoderNum_) {
     /// @brief Increments parameter mapped to selected encoder function.
     /// Applies bounds checks and target-selection guards before dispatch.
 
@@ -3963,6 +3981,10 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
 
         case ENC_IO_SDTEST:
             sdTest_ask();
+            break;
+
+        case ENC_IO_STEMS:
+            stem_turn(1);
             break;
 
             // Metronome functions
@@ -4566,7 +4588,7 @@ void Controller::encoder_incValue(uint8_t encoderNum_) {
     }
 }
 
-void Controller::encoder_decValue(uint8_t encoderNum_) {
+CTRL_COLD void Controller::encoder_decValue(uint8_t encoderNum_) {
     /// @brief Decrements parameter mapped to selected encoder function.
     /// Applies lower-bound checks and target-selection guards before dispatch.
 
@@ -4709,6 +4731,10 @@ void Controller::encoder_decValue(uint8_t encoderNum_) {
 
         case ENC_IO_SDTEST:
             sdTest_ask();
+            break;
+
+        case ENC_IO_STEMS:
+            stem_turn(-1);
             break;
 
         case ENC_IO_MIDIIN:
@@ -6376,7 +6402,7 @@ bool Controller::sd_formatSupported(const char* fileName_, uint16_t refSize_) {
     return formatSupported(loadFormatVersion);
 }
 
-SdResult Controller::sd_loadFile(uint8_t fileNum_) {
+CTRL_COLD SdResult Controller::sd_loadFile(uint8_t fileNum_) {
     /// @brief Loads a project file and reconstructs runtime state in two verified phases.
     /// Applies global parameters, validates instrument/sample references, and restores song beats.
 
@@ -7343,7 +7369,7 @@ void Controller::file_writeNotes(SaveWriter& out_) {
     out_.write(buffer, used);
 }
 
-void Controller::file_readNotes(const char* fileName_) {
+CTRL_COLD void Controller::file_readNotes(const char* fileName_) {
     /// @brief Applies the BTX block (BeatNote.h) of a song file to the loaded beats, matching each
     /// entry by layer, bank and start (as the loader quantized it). No block = all default.
     f_close(&sd.file);
@@ -7522,7 +7548,7 @@ uint32_t Controller::file_dubCrc(uint32_t crc_) {
     return crc;
 }
 
-SdResult Controller::sd_saveFile(uint8_t fileNum_) {
+CTRL_COLD SdResult Controller::sd_saveFile(uint8_t fileNum_) {
     /// @brief Serializes current project state and writes it to the selected SD slot.
     /// Encodes drumkit parameters, asset references, song data, and final EOF marker.
 
@@ -7739,7 +7765,7 @@ SdResult Controller::sd_checkDrumkit(uint8_t kitNum_) {
     return result;
 }
 
-SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
+CTRL_COLD SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
     /// @brief Loads a drumkit file and reconstructs runtime state.
     /// Decodes processor/layer parameters and validates referenced assets.
 
@@ -8105,7 +8131,7 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
     return result;
 }
 
-SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
+CTRL_COLD SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
     /// @brief Serializes current drumkit state and writes it to the selected SD slot.
     /// Encodes processor parameters, layer settings, asset references, and final EOF marker.
 
@@ -9167,6 +9193,14 @@ void Controller::lcd_drawAlert() {
 
         case ALERT_SDTEST:
             alertText = kAlertTextSdTest;
+            break;
+
+        case ALERT_STEMSREC:
+            alertText = kAlertTextStemsRec;
+            break;
+
+        case ALERT_STEMSSTOP:
+            alertText = kAlertTextStemsStop;
             break;
 
         case ALERT_SAVEFILE:
@@ -11925,6 +11959,7 @@ void Controller::lcd_drawIoMenu() {
     lcd.drawText("OUT TONE  ", kMenuHeaderTextSize, kMenuHeaderX[4], kMenuHeaderY[4]);
     lcd.drawText("IN TONE   ", kMenuHeaderTextSize, kMenuHeaderX[5], kMenuHeaderY[5]);
     lcd.drawText("SD TEST   ", kMenuHeaderTextSize, kMenuHeaderX[kIoSdTestTab], kMenuHeaderY[kIoSdTestTab]);
+    lcd.drawText("STEMS     ", kMenuHeaderTextSize, kMenuHeaderX[kIoStemsTab], kMenuHeaderY[kIoStemsTab]);
 
     // 4. DATA DRAW
     // Draw current sync/MIDI values. Sign boxes 0 and 1 are managed by SyncInPpqnData/SyncOutPpqnData.
@@ -11935,6 +11970,7 @@ void Controller::lcd_drawIoMenu() {
     lcd_drawIo_ToneData(4);
     lcd_drawIo_ToneData(5);
     lcd_drawIo_SdTestData();
+    lcd_drawIo_StemsData();
 }
 
 void Controller::lcd_drawIo_ToneData(uint8_t field_) {
@@ -17330,6 +17366,8 @@ void Controller::io_menuRight() {
     // Advance tab index and wrap to first tab at upper boundary.
     preMenuTab = menuTab;
     menuTab = (menuTab < kIoLastTab) ? (menuTab + 1) : kMinMenu4Tab;
+    // SD TEST and STEMS both show a screen in the lanes: going from one to the other draws the other
+    if ((preMenuTab >= kIoSdTestTab) && (menuTab >= kIoSdTestTab)) laneViewShown = INIT_MENU;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -17343,6 +17381,8 @@ void Controller::io_menuLeft() {
     // Decrement tab index and wrap to last tab at lower boundary.
     preMenuTab = menuTab;
     menuTab = (menuTab > kMinMenu4Tab) ? (menuTab - 1) : kIoLastTab;
+    // SD TEST and STEMS both show a screen in the lanes: going from one to the other draws the other
+    if ((preMenuTab >= kIoSdTestTab) && (menuTab >= kIoSdTestTab)) laneViewShown = INIT_MENU;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -17424,6 +17464,10 @@ void Controller::io_menuUp() {
         case kIoSdTestTab:
             sdTest_ask();
             break;
+
+        case kIoStemsTab:
+            stem_turn(1);
+            break;
     }
 }
 
@@ -17500,6 +17544,10 @@ void Controller::io_menuDown() {
 
         case kIoSdTestTab:
             sdTest_ask();
+            break;
+
+        case kIoStemsTab:
+            stem_turn(-1);
             break;
     }
 }
@@ -17886,22 +17934,6 @@ void Controller::io_setInTone(uint8_t value_) {
 
 /* SD TEST: the card speed test on the I/O page (SdTest.h, SdTestScreens.h; backlog 79) -----------------*/
 
-// The firmware's Lcd for the screens drawn by templates (the generator, file, quantize, LFO, stage and SD TEST
-// screens): the drawing code is a template, so it also runs on a PC in the host tests.
-struct GsLcd {
-    Lcd& l;
-    void setFont(GsFont f) { l.setFont((f == GS_FONT_05x07) ? FONT_05x07 : ((f == GS_FONT_07x09) ? FONT_07x09 : FONT_10x14)); }
-    void setAlignment(GsAlign a) { l.setAlignment((a == GS_LEFT) ? LEFT : ((a == GS_CENTER) ? CENTER : RIGHT)); }
-    void setForeColor(uint16_t c) { l.setForeColor(c); }
-    void setBackColor(uint16_t c) { l.setBackColor(c); }
-    void drawPixel(uint16_t x, uint16_t y) { l.drawPixel(x, y); }
-    void drawVLine(uint16_t x, uint16_t y, int16_t len) { l.drawVLine(x, y, len); }
-    void drawLine(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) { l.drawLine(x0, y0, x1, y1); }
-    void drawRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.drawRect(x, y, w, h); }
-    void fillRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.fillRect(x, y, w, h); }
-    void clearRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.clearRect(x, y, w, h); }
-    void drawText(const char* text, uint16_t length, uint16_t x, uint16_t y) { l.drawText(text, length, x, y); }
-};
 
 // The 32 KB piece lives in the D2 SRAM, which nothing else uses: the SD card's DMA reaches it and the
 // main RAM gives nothing up. The file object is the sample preview's, free while the test runs (the
@@ -17930,7 +17962,7 @@ void Controller::lcd_drawSdTestViewData() {
 void Controller::sdTest_ask() {
     /// @brief Turning the SD TEST field asks first (ADD starts, CLEAR cancels): the test takes about three
     /// minutes and the keys wait meanwhile.
-    if (alertFlag || sdTestRun.running || (menu != IO_MENU)) return;
+    if (alertFlag || sdTestRun.running || (menu != IO_MENU) || stem_running()) return;  // not while a stems take uses the card
     if (menuTab != kIoSdTestTab) {
         // Its encoder turned while another field was selected: the field is selected and its screen
         // drawn now, so the question stays on top of it.
@@ -22903,6 +22935,7 @@ void Controller::layerInst_setSampleLoaded(uint8_t layerNum_) {
                     if (excludeOwn_ && (sampleSectorLibrary[i].layer == layer.number)) continue;
                     used[n++] = {sampleSectorLibrary[i].address - RAM_SAMPLE_ADDRESS, sampleSectorLibrary[i].bytes};
                 }
+                if (stemRingTotal > 0) used[n++] = {stemRingOffset, stemRingTotal};  // a stems take's buffers (V1.26)
                 return samplePoolFind(used, n, kSamplePoolBytes, neededBytes);
             };
             auto freeSector = [&]() -> bool {
@@ -22921,7 +22954,8 @@ void Controller::layerInst_setSampleLoaded(uint8_t layerNum_) {
             if ((at >= 0) && freeSector()) {
                 sectorAvailable = true;
                 poolAddress = RAM_SAMPLE_ADDRESS + static_cast<uint32_t>(at);
-            } else if (samplePool_freeBytes(layer.number) >= neededBytes) {
+            } else if ((samplePool_freeBytes(layer.number) >= neededBytes) && ((stemRingTotal == 0) || (findPool(true) >= 0))) {
+                // (while a stems take holds its buffers the samples are not packed: the old sample stays unless the room is there)
                 // Option 2: there is room once this layer's own sample goes. Release its sectors (and stop its
                 // notes); if the free space is then scattered, pack the other samples down to make one gap.
                 uint32_t primaskFree = __get_PRIMASK();
@@ -23263,12 +23297,14 @@ uint32_t Controller::samplePool_freeBytes(uint8_t exceptLayer_) const {
     for (uint8_t i = 0; i < kSampleSectorLibrarySize; i++) {
         if (sampleSectorLibrary[i].active && (sampleSectorLibrary[i].layer != exceptLayer_)) usedBytes += samplePoolRound(sampleSectorLibrary[i].bytes);
     }
+    usedBytes += stemRingTotal;  // a stems take's buffers (V1.26)
     return (usedBytes < kSamplePoolBytes) ? (kSamplePoolBytes - usedBytes) : 0;
 }
 
 void Controller::samplePool_compact() {
     /// @brief Packs the samples in the pool down so the free space becomes one gap at the end (SamplePool.h).
     /// A sample that moves is blocked for new notes while it is copied and its notes in flight are stopped.
+    if (stemRingTotal > 0) return;  // a stems take's buffers sit among the samples: nothing moves until it ends
     PoolBlock used[kSamplePoolMaxBlocks];
     uint8_t owner[kSamplePoolMaxBlocks];
     uint8_t n = 0;
@@ -24432,6 +24468,7 @@ bool Controller::laneViewHidden() const {
            (((menu == FILE_MENU) || (menu == DRUMKIT_MENU)) && (menuTab > 0)) ||  // the load, save and clear tabs show the slots
            ((menu == RHYTHM_MENU) && (menuTab >= 3)) ||                            // the QUANTIZE and STRENGTH fields show the grids
            ((menu == IO_MENU) && (menuTab == kIoSdTestTab)) ||                     // the SD TEST field shows its screen
+           ((menu == IO_MENU) && (menuTab == kIoStemsTab)) ||                      // and the STEMS field its own
            (fxViewNode() >= 0);                                                    // REVERB, and an EFFECT page while it is a DELAY (FxScreens.h)
 }
 
@@ -24512,7 +24549,11 @@ void Controller::lcd_drawLaneViewData() {
             lcd_drawQuantizeViewData();
             break;
         case IO_MENU:
-            lcd_drawSdTestViewData();
+            if (menuTab == kIoStemsTab) {
+                lcd_drawStemViewData();
+            } else {
+                lcd_drawSdTestViewData();
+            }
             break;
         case REVERB_MENU:
         case EFFECT_0_MENU:
@@ -30696,11 +30737,15 @@ void Controller::processAudioRouting() {
                                   {stereoDsp.nodeR[0], stereoDsp.nodeR[1], stereoDsp.nodeR[2], stereoDsp.nodeR[3], stereoDsp.nodeR[4], audioReverb_R},
                                   audioSend_L, audioSend_R};
 
+    // STEMS (V1.26, StemSplit.h): whether this block is recorded, and the routing state it starts from
+    const bool stemSplit = stem_blockStart(sources, 2 + kLayerLibrarySize);
+
     // 4. RUN
-    routeBlock<I2S_BLOCK_SIZE>(patch, routeState, buffers, sources, 2 + kLayerLibrarySize, [this](uint8_t module_) {
+    routeBlock<I2S_BLOCK_SIZE>(patch, routeState, buffers, sources, 2 + kLayerLibrarySize, [this, stemSplit](uint8_t module_) {
 #ifdef DSP_PROFILE
         const uint32_t moduleStart = DWT_CYCCNT;
 #endif
+        if (stemSplit) stem_moduleIn(module_);  // an effect's input, for its return
         switch (module_) {
             case NODE_EQ:
                 processAudioEq();
@@ -30752,7 +30797,11 @@ void Controller::processAudioRouting() {
                 memset(audioReverb_R, 0, I2S_BLOCK_SIZE * sizeof(float));
             }
         }
+        if (stemSplit) stem_moduleOut(module_);  // what the effect gave beyond its dry share
     });
+
+    // STEMS: each recorded source and return followed to the master bus on its own
+    if (stemSplit) stem_blockSplit(patch, sources);
 }
 
 void Controller::processAudioEq() {
@@ -31087,6 +31136,7 @@ void Controller::processAudioSend(uint32_t* outputBuffer) {
         }
         hissRender(genDsp.hiss, genMix.hissType, genMix.hissLevel, genMix.hissTone, genMix.hissDuck, key, genDsp.hissL, genDsp.hissR, I2S_BLOCK_SIZE);
     }
+    stem_hissBlock(hissOn);  // STEMS: the hiss as it goes into the master
 
     // The master balance: the mixer's own left and right gains, or, with an LFO on it (AutoPan.h, set on the MIXER page), the position the
     // LFO gives, slewed (a jump takes 15 ms) and ramped through the block from where the last one ended. The block after the autopan stops
@@ -31144,8 +31194,10 @@ void Controller::processAudioSend(uint32_t* outputBuffer) {
     // LIMITER and MUTE: the block played now is the previous one, never above the ceiling; MUTE fades over 5 ms
     if (!masterOutBlock(masterOut, masterL, masterR, I2S_BLOCK_SIZE, ceiling, muted)) {
         memset(outputBuffer, 0, I2S_BLOCK_SIZE * I2S_CHANNEL_COUNT * sizeof(uint32_t));
+        stem_mixBlock(nullptr, nullptr);  // STEMS: the MIX is what plays (silence)
         return;
     }
+    stem_mixBlock(masterL, masterR);  // STEMS: the MIX as it plays (the last block, after the limiter)
     for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
         // 32-bit samples, interleaved (the stage keeps them just under full scale)
         outputBuffer[i * 2] = static_cast<uint32_t>(static_cast<int32_t>(masterL[i] * INT32_MAX_FLOAT));
@@ -32018,6 +32070,9 @@ void Controller::interruptPlay() {
                     }
                 }
             }
+
+            // STEMS (V1.26): a take starts and stops on a bar; this tick's hits were just triggered and sound from the next audio block
+            if ((playInterval % barInterval) == 0) stemBarFlag = true;
 
             // 4. SONG NAVIGATION & LOOP MANAGEMENT
             // Advance timeline, evaluate stop/reset triggers, and handle loop wrap.

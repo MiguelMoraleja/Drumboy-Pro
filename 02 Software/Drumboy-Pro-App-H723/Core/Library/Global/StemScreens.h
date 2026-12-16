@@ -23,7 +23,7 @@ inline bool stemRunning(uint8_t s_) { return (s_ != STEM_OFF) && (s_ != STEM_DON
 
 // The title and the state (right).
 template <class G>
-inline void stemDrawTitle(G& g, const StemView& v_) {
+STEMSMALL inline void stemDrawTitle(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.setForeColor(kGsBlack);
     g.fillRect(24, kStemTitleY, 902, 20);
@@ -33,10 +33,10 @@ inline void stemDrawTitle(G& g, const StemView& v_) {
     gsDraw(g, "STEMS", kStemLeftX, kStemTitleY);
     g.setFont(GS_FONT_07x09);
     g.setAlignment(GS_RIGHT);
-    const char* state = "READY - TURN STEMS TO ARM";
+    const char* state = "READY - HOLD ADD AND TURN STEMS TO RECORD";
     uint16_t color = kGsGray50;
     switch (v_.state) {
-        case STEM_PREPARE: state = "MAKING THE FILES", color = kGsYellow; break;
+        case STEM_PREPARE: state = v_.note ? v_.note : "MAKING THE FILES", color = kGsYellow; break;
         case STEM_ARMED: state = "ARMED - STARTS ON THE NEXT BAR WITH THE SONG PLAYING", color = kGsYellow; break;
         case STEM_REC: state = "RECORDING - LEAVE THE CARD IN", color = kStemRed; break;
         case STEM_TAIL: state = "RECORDING THE TAIL", color = kStemRed; break;
@@ -52,7 +52,7 @@ inline void stemDrawTitle(G& g, const StemView& v_) {
 
 // What the take records and what it needs from the card.
 template <class G>
-inline void stemDrawPlan(G& g, const StemView& v_) {
+STEMSMALL inline void stemDrawPlan(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.setForeColor(kGsBlack);
     g.fillRect(24, kStemLine1Y, 902, static_cast<uint32_t>(kStemChipsY + kStemChipH + 4 - kStemLine1Y));
@@ -95,7 +95,7 @@ inline void stemDrawPlan(G& g, const StemView& v_) {
 
 // The take: folder, time, buffer. Drawn over itself (fixed widths), four times a second while it runs.
 template <class G>
-inline void stemDrawTake(G& g, const StemView& v_) {
+STEMSMALL inline void stemDrawTake(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.setFont(GS_FONT_07x09);
     g.setAlignment(GS_LEFT);
@@ -121,7 +121,7 @@ inline void stemDrawTake(G& g, const StemView& v_) {
 
 // The last take, and how to use the page.
 template <class G>
-inline void stemDrawFoot(G& g, const StemView& v_) {
+STEMSMALL inline void stemDrawFoot(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.setForeColor(kGsBlack);
     g.fillRect(24, kStemLastY, 902, static_cast<uint32_t>(kStemHelp3Y + 12 - kStemLastY));
@@ -144,7 +144,7 @@ inline void stemDrawFoot(G& g, const StemView& v_) {
 }
 
 template <class G>
-inline void stemDraw(G& g, const StemView& v_) {
+STEMSMALL inline void stemDraw(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.clearRect(kGsAreaX, kGsAreaY, kGsAreaW, kGsAreaH);
     stemDrawTitle(g, v_);

@@ -404,7 +404,7 @@ void Lcd::setFont(LcdFont font_) {
     }
 }
 
-void Lcd::initialize() {
+__attribute__((optimize("Os"))) void Lcd::initialize() {  // runs once at start-up: built for size (flash room for the stems, V1.26)
     /// @brief Initializes LCD controller registers and enables display output.
 
     // 1. BUS AND BACKLIGHT PREP

@@ -132,6 +132,7 @@ enum WdStageCode {
     WD_STAGE_CC = 18,        // the MIDI controller (midi_serviceCc)
     WD_STAGE_LFO = 19,       // the LFOs on the filters (lfo_updateModules)
     WD_STAGE_SDTEST = 20,    // the SD card speed test (sdTest_run, SdTest.h)
+    WD_STAGE_STEMS = 21,     // the stems' files: made at the start of a take, cut and finished at its end (StemRecorder.h)
 };
 
 typedef struct {

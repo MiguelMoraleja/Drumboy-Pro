@@ -135,6 +135,8 @@ void swap(T& a, T& b) {
 #include "PingPong.h"  // ping-pong echo
 #include "SamplePool.h"  // the sample memory pool (up to 20 s per sample)
 #include "Routing.h"  // RouteNode, routing helpers
+#include "StemSplit.h"    // STEMS (V1.26): each source's and each return's share of the master bus
+#include "StemScreens.h"  // ... the take, the files and the STEMS screen (StemRecorder.h)
 
 // Publishes values that the audio interrupt reads together (the coefficients of one biquad): interrupts
 // are off for the few stores inside the scope, so no audio block runs with half old and half new
@@ -902,8 +904,9 @@ const uint16_t kMenuIconRightY                      = 52;
 
 const uint8_t kMinMenu4Tab                          = 0;
 const uint8_t kMaxMenu4Tab                          = 3;
-const uint8_t kIoLastTab                            = 6;    // the I/O page: SYNC-IN, SYNC-OUT, MIDI-IN, MIDI-OUT, OUT TONE, IN TONE, SD TEST
+const uint8_t kIoLastTab                            = 7;    // the I/O page: SYNC-IN, SYNC-OUT, MIDI-IN, MIDI-OUT, OUT TONE, IN TONE, SD TEST, STEMS
 const uint8_t kIoSdTestTab                          = 6;    // its field shows the SD TEST screen in the lanes (SdTestScreens.h)
+const uint8_t kIoStemsTab                           = 7;    // its field shows the STEMS screen in the lanes (StemScreens.h, V1.26)
 
 const uint8_t kMinMenu8Tab                          = 0;
 const uint8_t kMaxMenu8Tab                          = 7;
@@ -1402,6 +1405,7 @@ typedef enum {
     ENC_GROOVE_LOOPEND                              = 0xB8,
     ENC_GROOVE_LAYER                                = 0xB9,  // ... the layer whose HUMANIZE is shown ...
     ENC_GROOVE_HUMANIZE                             = 0xBA,  // ... and its HUMANIZE, 0 to 100 % of 25 ms
+    ENC_IO_STEMS                                    = 0xBB,  // I/O page: STEMS (StemRecorder.h, V1.26): turning it asks to record (or to stop), SHIFT + turn: WHAT
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1422,7 +1426,7 @@ const EncoderFunc encoderLocalFunction[][8] = {
     // METRO_MENU = 0x06
     {ENC_METRO_ACTIVE, ENC_METRO_PRECOUNT, ENC_METRO_SAMPLE, ENC_METRO_VOLUME, ENC_METRO_PREVIEW, ENC_METRO_PREVIEW_LEVEL, ENC_METRO_AUTOSAVE, ENC_FNC_NONE},
     // IO_MENU = 0x07
-    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_IO_OUTTONE, ENC_IO_INTONE, ENC_IO_SDTEST, ENC_FNC_NONE},
+    {ENC_IO_SYNCIN, ENC_IO_SYNCOUT, ENC_IO_MIDIIN, ENC_IO_MIDIOUT, ENC_IO_OUTTONE, ENC_IO_INTONE, ENC_IO_SDTEST, ENC_IO_STEMS},
     // FILTER_0_MENU = 0x08
     {ENC_FILTER_0_ACTIVE, ENC_FILTER_0_TYPE, ENC_FILTER_0_SLOPE, ENC_FILTER_0_FREQ, ENC_FILTER_0_RESON, ENC_FILTER_0_DRIVE, ENC_FILTER_0_DRY, ENC_FILTER_0_WET},
     // FILTER_1_MENU = 0x09
@@ -1711,7 +1715,8 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_GROOVE_LOOPSTART,    ENC_RES_S, "LOOP START", "RHY   ", "BAR", false},
     {ENC_GROOVE_LOOPEND,      ENC_RES_S, "LOOP END  ", "RHY   ", "BAR", false},
     {ENC_GROOVE_LAYER,        ENC_RES_S, "LAYER     ", "RHY   ", "   ", false},
-    {ENC_GROOVE_HUMANIZE,     ENC_RES_M, "HUMANIZE  ", "RHY   ", "  %", false}
+    {ENC_GROOVE_HUMANIZE,     ENC_RES_M, "HUMANIZE  ", "RHY   ", "  %", false},
+    {ENC_IO_STEMS,            ENC_RES_S, "STEMS     ", "I/O   ", "   ", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");
@@ -1881,6 +1886,8 @@ typedef enum {
     ALERT_RESTOREAUTOSAVE                           = 0x19,
     ALERT_CRASH                                     = 0x1A,  // the last crash (CrashRecord.h), until ADD or CLEAR
     ALERT_SDTEST                                    = 0x1B,  // start the SD card speed test (SdTest.h)?
+    ALERT_STEMSREC                                  = 0x1C,  // record stems (StemRecorder.h, V1.26)?
+    ALERT_STEMSSTOP                                 = 0x1D,  // stop the stems take at the next bar?
     ALERT_OFF                                       = 0x20
 } AlertType;
 
@@ -1890,6 +1897,8 @@ const char kAlertTextNewFile[]                      = "NEW FILE?";
 const char kAlertTextLoadFile[]                     = "LOAD FILE?";
 const char kAlertTextRestoreAutosave[]              = "RESTORE AUTOSAVE?";
 const char kAlertTextSdTest[]                       = "START THE SD TEST?";
+const char kAlertTextStemsRec[]                     = "RECORD STEMS?";
+const char kAlertTextStemsStop[]                    = "STOP THE STEMS?";
 const char kAlertTextSaveFile[]                     = "SAVE FILE?";
 const char kAlertTextClearFile[]                    = "CLEAR FILE?";
 const char kAlertTextOverwriteFile[]                = "OVERWRITE FILE?";

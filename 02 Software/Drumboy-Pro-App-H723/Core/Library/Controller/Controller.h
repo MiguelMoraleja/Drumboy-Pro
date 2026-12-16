@@ -52,6 +52,23 @@ extern "C" UART_HandleTypeDef huart6;                                   // Midi-
 extern "C" TIM_HandleTypeDef htim4;                                     // Midi clock timer
 extern "C" TIM_HandleTypeDef htim5;                                     // Transition timer
 extern "C" TIM_HandleTypeDef htim6;                                     // System preset timer
+// The firmware's Lcd for the screens drawn by templates (the generator, file, quantize, LFO, stage, SD TEST
+// and STEMS screens): the drawing code is a template, so it also runs on a PC in the host tests.
+struct GsLcd {
+    Lcd& l;
+    void setFont(GsFont f) { l.setFont((f == GS_FONT_05x07) ? FONT_05x07 : ((f == GS_FONT_07x09) ? FONT_07x09 : FONT_10x14)); }
+    void setAlignment(GsAlign a) { l.setAlignment((a == GS_LEFT) ? LEFT : ((a == GS_CENTER) ? CENTER : RIGHT)); }
+    void setForeColor(uint16_t c) { l.setForeColor(c); }
+    void setBackColor(uint16_t c) { l.setBackColor(c); }
+    void drawPixel(uint16_t x, uint16_t y) { l.drawPixel(x, y); }
+    void drawVLine(uint16_t x, uint16_t y, int16_t len) { l.drawVLine(x, y, len); }
+    void drawLine(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) { l.drawLine(x0, y0, x1, y1); }
+    void drawRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.drawRect(x, y, w, h); }
+    void fillRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.fillRect(x, y, w, h); }
+    void clearRect(uint16_t x, uint16_t y, uint32_t w, uint32_t h) { l.clearRect(x, y, w, h); }
+    void drawText(const char* text, uint16_t length, uint16_t x, uint16_t y) { l.drawText(text, length, x, y); }
+};
+
 extern "C" TIM_HandleTypeDef htim7;                                     // Encoder preset timer
 extern "C" TIM_HandleTypeDef htim8;                                     // Eq timer
 extern "C" TIM_HandleTypeDef htim12;                                    // Up long press timer
@@ -150,6 +167,35 @@ class Controller {
     uint32_t sdTestDrawnMs = 0;
     uint32_t sdTestUdrStart = 0;     // I2S underruns when the clock's phase began
     uint16_t sdTestPeak = 0;         // the worst audio block since the clock's phase began (tenths of a percent)
+
+    // STEMS (V1.26, backlog 79; StemSplit.h, StemRecorder.h, ControllerStems.cpp). The audio interrupt splits each block
+    // and appends one block per stream to the stream's ring in the SDRAM; the 1 ms tick writes the rings to the card in
+    // chunks (stem_pump); the main loop makes the files at the start and finishes them at the end (stem_service).
+    StemTake stemTake;
+    StemPlan stemPlan;
+    uint8_t stemWhat = STEM_WHAT_PLAYED;
+    uint32_t stemMask = 0;                     // the streams of the take
+    uint8_t stemSlot[kStemStreams] = {0};      // stream -> its place among the take's streams (ring and file)
+    uint8_t stemCountN = 0;                    // streams in the take
+    uint8_t* stemRing = nullptr;               // the rings in the sample pool's top (stemCountN x ringBytes), null: none
+    uint32_t stemRingOffset = 0, stemRingTotal = 0;  // the same as a block of the pool (the sample loader leaves it alone)
+    uint32_t stemSector[kStemStreams] = {0};   // by slot: the card sector where the file's data starts
+    volatile uint32_t stemProduced = 0;        // bytes every stream has in its ring (whole blocks, the MIX included)
+    volatile uint32_t stemJobsDone = 0;        // chunks on the card
+    volatile bool stemBarFlag = false;         // interruptPlay: a bar starts with the hits just triggered
+    volatile bool stemCardFailed = false;      // a chunk could not be written
+    volatile bool stemJobBusy = false;         // a chunk is being written (stem_pump)
+    bool stemRecBlock = false;                 // this audio block is recorded
+    bool stemMixDue = false;                   // the next MIX block (the limiter plays a block late) belongs to the take
+    uint32_t stemBlockIndex = 0, stemMixIndex = 0;
+    float stemMixPeak = 0.0f;                  // the loudest sample of the last MIX block (the tail ends when it is quiet)
+    uint8_t stemStep = 0;                      // the main loop's step while making or finishing the files
+    uint32_t stemMarkerMs = 0;                 // the marker was last written
+    uint32_t stemDrawMs = 0;                   // the screen was last refreshed
+    uint8_t stemDrawnState = 0xFF;             // what the screen shows
+    StemMarker stemFiles{};                    // the take's folder and files (also the marker's content)
+    StemView stemView{};
+    const char* stemNote = nullptr;            // why the last attempt did not start
 
     /* Audio Buffers (I2s Block Processing) ---------------------- */
 
@@ -770,6 +816,7 @@ class Controller {
     Mixer  getMixer() { return mixer; }                                 // Get Master audio levels
     Menu   getMenu()  { return menu; }                                  // Get currently active UI screen
     uint32_t audioLoadSinceShown() const;                                // the stall watch: the audio load since the CPU bar last read it
+    void stem_pump();                                                    // STEMS: the 1 ms tick writes the next chunk to the card (stm32h7xx_it.c)
 
     TestMode testMode = TEST_NONE;                                      // Current hardware diagnostic sub-mode
 
@@ -1064,6 +1111,35 @@ class Controller {
     void sdTest_readCard();
     void sdTest_setDivider(uint16_t divider_);
     void sdTest_writeLog();
+
+    // STEMS (ControllerStems.cpp)
+    bool stem_blockStart(const RouteSource* sources_, uint8_t count_);
+    void stem_moduleIn(uint8_t module_);
+    void stem_moduleOut(uint8_t module_);
+    void stem_blockSplit(const RoutePatch& patch_, const RouteSource* sources_);
+    void stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float* r_, bool silent_);
+    void stem_append(uint8_t stream_, const float* l_, const float* r_);
+    void stem_hissBlock(bool hissOn_);
+    void stem_mixBlock(const float* l_, const float* r_);
+    bool stem_running() const;
+    uint32_t stem_sourcesMask() const;
+    void stem_turn(int8_t dir_);
+    void stem_ask(uint8_t alert_);
+    void stem_start();
+    void stem_stop();
+    void stem_service();
+    void stem_prepareStep();
+    void stem_finishStep();
+    bool stem_planMemory();
+    bool stem_makeFile(uint8_t slot_);
+    bool stem_writeHeader(const char* path_, uint32_t frames_, bool cut_);
+    void stem_writeMarker();
+    void stem_removeTake();
+    void stem_recover();
+    void stem_fillView();
+    void lcd_drawIo_StemsData();
+    void lcd_drawStemViewData();
+    void lcd_refreshStemView();
     // Eq menu functions
     void lcd_drawEqMenu();
     void lcd_drawEq_ActiveData();

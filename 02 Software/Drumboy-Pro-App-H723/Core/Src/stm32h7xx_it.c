@@ -219,10 +219,11 @@ void PendSV_Handler(void)
 /**
   * @brief This function handles System tick timer.
   */
-/* The stall detector (CrashRecord.h): every millisecond, if the main loop has not finished a pass for STALL_AFTER_MS,
-   the program counter and link register of the code this interrupt interrupted are kept (every 50 ms), so that a
-   watchdog restart can say where the loop was stuck. The loop clears it by running again. Start-up (loops == 0)
-   is not watched, and a long load that feeds the watchdog itself only leaves a record that is cleared afterwards. */
+/* The stall watch (CrashRecord.h): if the main loop has not finished a pass for STALL_AFTER_MS, the program counter and
+   link register of the code interrupted are kept (every 50 ms), so that a watchdog restart can say where it was stuck. The
+   loop clears it by running again. It looks from here (every millisecond, the main loop only) and from the audio
+   interrupt (every block, anything), and only once start-up is over (StallArmed): before 2026-12-16 the pass count left
+   in RAM by a watchdog restart made start-up look like a stall, which wiped the record and put start-up's HAL_Delay in it. */
 /* HAL_Delay as the HAL has it (stm32h7xx_hal.c, weak there), plus who called it: while it waits, the stall detector below records the
    caller as the place the loop was stuck (pc) and the wait loop as lr. V1.24's two watchdog restarts (backlog, crash report of
    2026-12-14) were caught inside this loop, which named none of the 34 places that call it. */
@@ -243,34 +244,40 @@ void HAL_Delay(uint32_t Delay)
   delayCaller = 0;
 }
 
-__attribute__((used)) void SysTick_Body(uint32_t* frame)
+volatile uint32_t StallArmed = 0;  /* set by Controller::watchdog_start, after the last record was read */
+
+__attribute__((weak)) uint32_t stallAudioLoad(void)
 {
-  static uint32_t lastLoops = 0xFFFFFFFFu, lastChangeMs = 0, lastCaptureMs = 0;
-  HAL_IncTick();
-  const WdStage* w = (const WdStage*)WATCHDOG_STAGE_ADDRESS;
-  StallRecord* s = (StallRecord*)STALL_ADDRESS;
-  const uint32_t now = HAL_GetTick();
-  const uint32_t loops = w->loops;
-  if ((loops != lastLoops) || (loops == 0u))
+  return 0u;
+}
+
+/* One look of a sampler (CrashRecord.h): clears the record while the loop runs, copies the interrupted code when it is
+   stuck. frame = the interrupted code's exception stack frame (on the main stack, in the AXI SRAM). */
+static void stallLook(StallWatch* w, uint32_t* frame, uint32_t dt, uint32_t after, uint32_t every, uint32_t irqAfter, uint32_t source)
+{
+  const WdStage* wd = (const WdStage*)WATCHDOG_STAGE_ADDRESS;
+  volatile StallRecord* s = (volatile StallRecord*)STALL_ADDRESS;
+  const uint32_t f = (uint32_t)frame;
+  const int frameOk = (f >= 0x24000000u) && (f <= (0x24050000u - 32u)) && ((f & 3u) == 0u);
+  const int look = stallWatchLook(w, wd->loops, dt, frameOk ? (frame[7] & 0x1FFu) : 0x1FFu, after, every, irqAfter);
+  if (look == STALL_LOOK_RAN)
   {
-    lastLoops = loops;
-    lastChangeMs = now;
     s->magic = 0;
     return;
   }
-  if (((now - lastChangeMs) >= STALL_AFTER_MS) && ((now - lastCaptureMs) >= 50u))
-  {
-    const uint32_t f = (uint32_t)frame;
-    if ((f >= 0x24000000u) && (f <= (0x24050000u - 32u)) && ((f & 3u) == 0u))
-    {
-      lastCaptureMs = now;
-      const uint32_t caller = delayCaller;
-      s->pc = (caller != 0u) ? (caller & ~1u) : frame[6];  /* in a HAL_Delay: who called it */
-      s->lr = (caller != 0u) ? frame[6] : frame[5];
-      s->sp = f;
-      s->magic = STALL_MAGIC;
-    }
-  }
+  if ((look != STALL_LOOK_CAPTURE) || !frameOk) return;
+  const uint32_t load = stallAudioLoad();
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();  /* the other sampler must not write between these stores */
+  stallFill(s, frame, f, delayCaller, source, load);
+  __set_PRIMASK(primask);
+}
+
+__attribute__((used)) void SysTick_Body(uint32_t* frame)
+{
+  static StallWatch watch;
+  HAL_IncTick();
+  if (StallArmed) stallLook(&watch, frame, 1u, STALL_AFTER_MS, STALL_EVERY_MS, 0u, STALL_BY_TICK);
 }
 
 __attribute__((naked)) void SysTick_Handler(void)
@@ -387,15 +394,28 @@ void DMA1_Stream1_IRQHandler(void)
 /**
   * @brief This function handles DMA1 stream2 global interrupt.
   */
-void DMA1_Stream2_IRQHandler(void)
+/* The audio stream's interrupt (its half and full transfers run processAudioBlock). It has the highest priority, so the
+   stall watch looks from here too: it sees an interrupt that never ends, which the SysTick cannot (CrashRecord.h). Not
+   CubeMX's handler any more: keep this one after a regeneration. Time is counted in processor cycles (DWT, started in
+   Controller::initialize before the watch is armed); a look costs a few dozen cycles a block. */
+__attribute__((used)) void AudioDma_Body(uint32_t* frame)
 {
-  /* USER CODE BEGIN DMA1_Stream2_IRQn 0 */
-
-  /* USER CODE END DMA1_Stream2_IRQn 0 */
+  static StallWatch watch;
+  static uint32_t lastCycles = 0;
+  if (StallArmed)
+  {
+    const uint32_t now = DWT->CYCCNT;
+    const uint32_t perMs = SystemCoreClock / 1000u;
+    stallLook(&watch, frame, now - lastCycles, STALL_AFTER_MS * perMs, STALL_EVERY_MS * perMs, STALL_IRQ_AFTER_MS * perMs, STALL_BY_AUDIO);
+    lastCycles = now;
+  }
   HAL_DMA_IRQHandler(&hdma_spi3_rx);
-  /* USER CODE BEGIN DMA1_Stream2_IRQn 1 */
+}
 
-  /* USER CODE END DMA1_Stream2_IRQn 1 */
+__attribute__((naked)) void DMA1_Stream2_IRQHandler(void)
+{
+  /* r0 = the stack frame of the code interrupted, as in SysTick_Handler. */
+  __asm volatile("tst lr, #4\n ite eq\n mrseq r0, msp\n mrsne r0, psp\n push {r4, lr}\n bl AudioDma_Body\n pop {r4, pc}\n");
 }
 
 /**

@@ -94,9 +94,10 @@ int main() {
         CHECK(w.sp == 987 && crashValid(&w), "the audio load goes into the record");
         CHECK(watchdogReload(6) == 750 && watchdogReload(1000) == 4095, "reload %u", watchdogReload(6));
         CHECK(sizeof(WdStage) == 16 && WATCHDOG_STAGE_ADDRESS + sizeof(WdStage) <= CRASH_RECORD_ADDRESS, "stage block sits below the record");
-        // The stall detector's block sits between the stage block and the record, and a watchdog record carries what it saw.
-        CHECK(sizeof(StallRecord) == 16 && STALL_ADDRESS >= WATCHDOG_STAGE_ADDRESS + sizeof(WdStage) && STALL_ADDRESS + sizeof(StallRecord) <= CRASH_RECORD_ADDRESS, "stall block between the stage block and the record");
-        StallRecord sr = {STALL_MAGIC, 0x0802AB1Cu, 0x08011234u, 0x24001000u};
+        // The stall watch's block sits above the DTCM work memory (the linker stops it at 0x2001FF00) and below the stage block,
+        // and a watchdog record carries what it saw.
+        CHECK(sizeof(StallRecord) == 32 && STALL_ADDRESS >= 0x2001FF00u && STALL_ADDRESS + sizeof(StallRecord) <= WATCHDOG_STAGE_ADDRESS, "stall block between the work memory and the stage block");
+        StallRecord sr = {STALL_MAGIC, 0x0802AB1Cu, 0x08011234u, 0x24001000u, 0, STALL_BY_TICK, 0, 0};
         st.spare = 241;
         crashFromWatchdog(&w, &st, &sr, (1u << 8) | 21u);
         char text2[40];
@@ -112,9 +113,103 @@ int main() {
         crashFromWatchdog(&w, &st, &sr, (1u << 8) | 21u);
         CHECK(w.psr == 0, "a stall block without a pc is ignored");
         char line[200];
-        crashFromWatchdog(&w, &st, &(sr = StallRecord{STALL_MAGIC, 0x0802AB1Cu, 0x08011234u, 0x24001000u}), (1u << 8) | 21u);
+        crashFromWatchdog(&w, &st, &(sr = StallRecord{STALL_MAGIC, 0x0802AB1Cu, 0x08011234u, 0x24001000u, 0, STALL_BY_TICK, 0, 0}), (1u << 8) | 21u);
         crashLogLine(&w, line, sizeof line);
         CHECK(strstr(line, "psr=0802AB1C") && strstr(line, "bfar=08011234"), "the log line has the stall pc and lr: %s", line);
+        CHECK(strstr(line, "cfsr=00010000") && strstr(line, "hfsr=00000000"), "main loop, seen by the SysTick: %s", line);
+
+        // Seen in an interrupt (TIM15 = IRQ 116, exception 132) by the audio interrupt, the audio at 23.4 %: "I" on the screen.
+        sr = StallRecord{STALL_MAGIC, 0x0809EE86u, 0x0809EE00u, 0x2401FF00u, 132, STALL_BY_AUDIO, 234, 0};
+        crashFromWatchdog(&w, &st, &sr, (1u << 8) | 25u);
+        crashAlertText(&w, text2, sizeof text2);
+        CHECK(std::string(text2) == "CRASH 7 S04 P16 I9EE86" && strlen(text2) <= 22, "alert for an interrupt: %s", text2);
+        crashLogLine(&w, line, sizeof line);
+        CHECK(strstr(line, "cfsr=00020084") && strstr(line, "hfsr=000000EA"), "the interrupt, the sampler and the load in the log: %s", line);
+        // The audio took the whole processor while the loop stood still: that is what the screen says.
+        sr.load = 1004;
+        crashFromWatchdog(&w, &st, &sr, (1u << 8) | 25u);
+        crashAlertText(&w, text2, sizeof text2);
+        CHECK(std::string(text2) == "CRASH 7 S04 P16 LOV" && w.psr == 0x0809EE86u, "audio overload during the stall: %s", text2);
+    }
+
+    // The stall watch (one sampler): it waits for 4 s of a pass count standing still, then captures every 50 ms; the loop
+    // running again (or a count of 0: not started) clears it; an interrupt is only named when the looks keep finding it.
+    {
+        StallWatch sw;
+        memset(&sw, 0, sizeof sw);
+        int ran = 0, captures = 0, waits = 0;
+        // The loop runs: every look says so.
+        for (uint32_t i = 1; i <= 100; i++) ran += (stallWatchLook(&sw, i, 1, 0, 4000, 50, 100) == STALL_LOOK_RAN);
+        CHECK(ran == 100, "a running loop clears: %d", ran);
+        CHECK(stallWatchLook(&sw, 0, 1, 0, 4000, 50, 100) == STALL_LOOK_RAN, "a pass count of 0 is not watched");
+        // Stuck in the main loop at 1 ms a look: the first capture at 4 s, then one every 50 ms.
+        stallWatchLook(&sw, 777, 1, 0, 4000, 50, 100);
+        int first = -1;
+        for (int ms = 1; ms <= 6000; ms++) {
+            const int r = stallWatchLook(&sw, 777, 1, 0, 4000, 50, 100);
+            if (r == STALL_LOOK_CAPTURE) {
+                if (first < 0) first = ms;
+                captures++;
+            } else if (r == STALL_LOOK_WAIT) {
+                waits++;
+            }
+        }
+        CHECK(first == 4000 && captures == 41 && waits == 6000 - 41, "first %d, %d captures", first, captures);
+        CHECK(stallWatchLook(&sw, 778, 1, 0, 4000, 50, 100) == STALL_LOOK_RAN, "the loop runs again: cleared");
+        // Stuck in the main loop while a short interrupt runs now and then: the looks that land in it are not captures.
+        captures = 0;
+        int inIrq = 0;
+        for (int ms = 1; ms <= 6000; ms++) {
+            const uint32_t exc = (ms % 7 == 0) ? 132u : 0u;
+            const int r = stallWatchLook(&sw, 778, 1, exc, 4000, 50, 100);
+            if (r == STALL_LOOK_CAPTURE) {
+                captures++;
+                inIrq += (exc != 0);
+            }
+        }
+        CHECK(captures >= 35 && inIrq == 0, "a passing interrupt is never named: %d captures, %d in it", captures, inIrq);
+        // Stuck in an interrupt: named.
+        stallWatchLook(&sw, 779, 1, 0, 4000, 50, 100);
+        captures = 0;
+        inIrq = 0;
+        for (int ms = 1; ms <= 6000; ms++) {
+            const int r = stallWatchLook(&sw, 779, 1, 132u, 4000, 50, 100);
+            if (r == STALL_LOOK_CAPTURE) {
+                captures++;
+                inIrq++;
+            }
+        }
+        CHECK(captures == 41 && inIrq == 41, "a stuck interrupt is named: %d", captures);
+        // In processor cycles (the audio sampler): 550 MHz, a block of 32 samples every 0.73 ms; 4 s is 2.2e9 cycles and no
+        // sum wraps.
+        const uint32_t perMs = 550000000u / 1000u, block = 399093u;
+        stallWatchLook(&sw, 780, block, 0, 4000u * perMs, 50u * perMs, 100u * perMs);
+        first = -1;
+        captures = 0;
+        for (int b = 1; b <= 8300; b++) {
+            if (stallWatchLook(&sw, 780, block, 0, 4000u * perMs, 50u * perMs, 100u * perMs) == STALL_LOOK_CAPTURE) {
+                if (first < 0) first = b;
+                captures++;
+            }
+        }
+        CHECK(first >= 5512 && first <= 5514 && captures >= 40 && captures <= 42, "cycles: first at block %d, %d captures", first, captures);
+        // The time it stood still saturates instead of wrapping.
+        for (int b = 0; b < 20000; b++) stallWatchLook(&sw, 780, block, 0, 4000u * perMs, 50u * perMs, 100u * perMs);
+        CHECK(sw.still == 0xFFFFFFFFu, "saturates: %u", sw.still);
+    }
+
+    // The capture from a stack frame: pc and lr of the code interrupted, or HAL_Delay's caller in the main loop.
+    {
+        uint32_t frame[8] = {0, 0, 0, 0, 0, 0x08031235u, 0x0803ABCDu, 0x01000000u};  // thread mode
+        StallRecord sr;
+        memset(&sr, 0, sizeof sr);
+        stallFill(&sr, frame, 0x24001F00u, 0, STALL_BY_TICK, 120);
+        CHECK(sr.magic == STALL_MAGIC && sr.pc == 0x0803ABCDu && sr.lr == 0x08031235u && sr.sp == 0x24001F00u && sr.exc == 0 && sr.load == 120, "main loop capture");
+        stallFill(&sr, frame, 0x24001F00u, 0x0809EE87u, STALL_BY_TICK, 120);
+        CHECK(sr.pc == 0x0809EE86u && sr.lr == 0x0803ABCDu, "in HAL_Delay: the caller, then the wait loop");
+        frame[7] = 0x01000084u;  // in IRQ 116
+        stallFill(&sr, frame, 0x24001E00u, 0x0809EE87u, STALL_BY_AUDIO, 0);
+        CHECK(sr.pc == 0x0803ABCDu && sr.lr == 0x08031235u && sr.exc == 132 && sr.source == STALL_BY_AUDIO, "in an interrupt the main loop's HAL_Delay is not the place");
     }
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

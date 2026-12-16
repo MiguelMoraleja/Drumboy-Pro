@@ -769,6 +769,7 @@ class Controller {
     void   midi_txError() { io.midi.txBusy = false; startMidiTx(); }          // MIDI OUT UART error: release the transmitter and go on with the queue
     Mixer  getMixer() { return mixer; }                                 // Get Master audio levels
     Menu   getMenu()  { return menu; }                                  // Get currently active UI screen
+    uint32_t audioLoadSinceShown() const;                                // the stall watch: the audio load since the CPU bar last read it
 
     TestMode testMode = TEST_NONE;                                      // Current hardware diagnostic sub-mode
 

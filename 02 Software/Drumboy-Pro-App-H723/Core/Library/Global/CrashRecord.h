@@ -15,7 +15,8 @@
 // A stall that is not a fault (a wait that never ends) is caught by the watchdog (kind 7): the
 // main loop feeds the hardware watchdog every pass and writes what it is doing (a stage number,
 // WdStage below) into DTCM RAM; if the loop stops for WATCHDOG_SECONDS the device restarts, and at
-// start-up the record says "CRASH 7 S06 P18 L98": S = the stage the loop was in, P = the page (hex), L = the audio load in percent (LOV from 99 %).
+// start-up the record says "CRASH 7 S06 P18 L98": S = the stage the loop was in, P = the page (hex), L = the audio load in percent (LOV from 99 %),
+// or, when the stall watch below saw the stuck code, "CRASH 7 S18 P0F #2AB1C" (the main loop) or "... I2AB1C" (an interrupt that never ended).
 #ifndef __CRASHRECORD_H
 #define __CRASHRECORD_H
 
@@ -79,10 +80,14 @@ static inline void crashAlertText(const CrashRecord* r_, char* out_, size_t size
         // (LOV when it was at or over 99 %: the audio engine starved the main loop). Shown on the
         // screen so the card need not be read.
         const unsigned long stage = (r_->pc >> 8) & 0xFF, page = r_->pc & 0xFF, load = r_->sp / 10;
-        if (r_->psr != 0) {
-            // The stall detector (SysTick) saw where the main loop was stuck: "CRASH 7 S15 P16 #2AB1C" = flash address 0802AB1C
-            // (the full address and the caller are in System/Crash.log: psr = pc, bfar = lr).
-            snprintf(out_, size_, "CRASH 7 S%02lu P%02lX #%05lX", stage, page, (unsigned long)(r_->psr & 0xFFFFFu));
+        if ((r_->psr != 0) && (r_->hfsr >= 990)) {
+            // The stall watch saw the audio engine take the whole processor while the loop stood still: that is the cause, the
+            // code it interrupted (psr in System/Crash.log) only a bystander.
+            snprintf(out_, size_, "CRASH 7 S%02lu P%02lX LOV", stage, page);
+        } else if (r_->psr != 0) {
+            // The stall watch saw where the code was stuck: "CRASH 7 S15 P16 #2AB1C" = flash address 0802AB1C in the main loop,
+            // "I2AB1C" in an interrupt that never ended (the full address and the caller are in System/Crash.log: psr = pc, bfar = lr).
+            snprintf(out_, size_, "CRASH 7 S%02lu P%02lX %c%05lX", stage, page, ((r_->cfsr & 0x1FFu) != 0) ? 'I' : '#', (unsigned long)(r_->psr & 0xFFFFFu));
         } else if (load >= 99) {
             snprintf(out_, size_, "CRASH 7 S%02lu P%02lX LOV", stage, page);
         } else {
@@ -136,21 +141,97 @@ typedef struct {
     uint32_t spare;  // the audio load (the CPU bar) in tenths of a percent, as last shown
 } WdStage;
 
-// Where the main loop was when it stopped for 4 s: the SysTick interrupt (stm32h7xx_it.c) copies the program counter
-// and the link register of the code it interrupted here, every 50 ms while the loop is stalled, and clears it when
-// the loop runs again. It sits in the 16 bytes between the stage block and the crash record. At a watchdog restart
-// the record holds it (psr = pc, bfar = lr, mmfar = sp), so System/Crash.log names the code that hung:
+// The stall watch: where the code was when the main loop stopped for 4 s. Two samplers look at the loop's pass count
+// (WdStage.loops) and, once it has stood still for STALL_AFTER_MS, copy the program counter and the link register of the
+// code they interrupted here, every 50 ms, until the watchdog restarts the device; the loop running again clears it.
+//  - the SysTick interrupt, every millisecond. It has the lowest priority, so it only ever interrupts the main loop: an
+//    interrupt that never ends stops it too (and the HAL's clock with it);
+//  - the audio interrupt (DMA1 stream 2, the highest priority), every block: it interrupts anything, so it also sees an
+//    interrupt that never ends (exc = its exception number), and it notes the audio load during the stall (an audio engine
+//    that takes the whole processor starves the loop without anything being stuck).
+// At a watchdog restart the record holds it: psr = pc, bfar = lr, mmfar = sp, cfsr = exc | (source << 16), hfsr = the audio
+// load during the stall in tenths of a percent, so System/Crash.log names the code that hung:
 // arm-none-eabi-addr2line -f -C -e build/app.elf 0xPC (the screen shows the low 20 bits: CRASH 7 S15 P16 #2AB1C).
-// Since V1.25, when the loop is stuck in HAL_Delay the pc is HAL_Delay's caller (the return address) and lr the wait loop.
-#define STALL_ADDRESS 0x2001FFB0u
+// When the loop is stuck in HAL_Delay the pc is HAL_Delay's caller (the return address) and lr the wait loop (since V1.25).
+// The watch starts at the end of start-up (StallArmed, set when the last record has been read): until 2026-12-16 it ran
+// from the first tick, and after a watchdog restart the pass count left in RAM looked like a loop standing still for the
+// whole start-up, so the record of the stall was wiped and replaced by start-up's last HAL_Delay (every "#" address of
+// V1.24 and V1.25 was start-up's, not the stall's).
+#define STALL_ADDRESS 0x2001FF80u  // 32 bytes below the stage block (the DTCM work memory ends below 0x2001FF00)
 #define STALL_MAGIC 0x53544C4Cu  // "STLL"
 #define STALL_AFTER_MS 4000u
+#define STALL_EVERY_MS 50u
+#define STALL_IRQ_AFTER_MS 100u  // an interrupt is only named after the looks found it running this long without a break
+enum { STALL_BY_TICK = 1, STALL_BY_AUDIO = 2 };
 typedef struct {
-    uint32_t magic;  // STALL_MAGIC when the rest is valid
+    uint32_t magic;   // STALL_MAGIC when the rest is valid
     uint32_t pc;
     uint32_t lr;
     uint32_t sp;
+    uint32_t exc;     // the exception the code was in: 0 = the main loop, 16 + n = interrupt n
+    uint32_t source;  // STALL_BY_TICK or STALL_BY_AUDIO
+    uint32_t load;    // the audio load during the stall, tenths of a percent (0 = not known)
+    uint32_t spare;
 } StallRecord;
+
+// One sampler's state: what it saw at its last look. Time is in the sampler's own unit (ms, processor cycles).
+typedef struct {
+    uint32_t lastLoops;
+    uint32_t still;         // how long the pass count has stood still
+    uint32_t sinceCapture;  // since the last capture
+    uint32_t exc;           // the exception the last look interrupted
+    uint32_t excTime;       // how long the looks have found that same exception
+    uint32_t captured;      // a capture was made in this stall
+} StallWatch;
+
+enum { STALL_LOOK_WAIT = 0, STALL_LOOK_RAN = 1, STALL_LOOK_CAPTURE = 2 };
+
+static inline uint32_t stallAdd(uint32_t a_, uint32_t b_) { return (a_ + b_ < a_) ? 0xFFFFFFFFu : (a_ + b_); }
+
+// A look: loops_ = the pass count now, dt_ = the time since the last look, exc_ = the exception the sampler interrupted.
+// STALL_LOOK_RAN: the loop ran (or has not started: loops_ 0), the record is cleared. STALL_LOOK_CAPTURE: copy the
+// interrupted code now. An interrupt that happened to be running (a short one, the loop being stuck elsewhere) is not named:
+// only one the looks have found running for irqAfter_.
+static inline int stallWatchLook(StallWatch* w_, uint32_t loops_, uint32_t dt_, uint32_t exc_, uint32_t after_, uint32_t every_, uint32_t irqAfter_) {
+    if ((loops_ != w_->lastLoops) || (loops_ == 0u)) {
+        w_->lastLoops = loops_;
+        w_->still = 0;
+        w_->sinceCapture = 0;
+        w_->exc = exc_;
+        w_->excTime = 0;
+        w_->captured = 0;
+        return STALL_LOOK_RAN;
+    }
+    w_->still = stallAdd(w_->still, dt_);
+    w_->sinceCapture = stallAdd(w_->sinceCapture, dt_);
+    if (exc_ == w_->exc) {
+        w_->excTime = stallAdd(w_->excTime, dt_);
+    } else {
+        w_->exc = exc_;
+        w_->excTime = 0;
+    }
+    if (w_->still < after_) return STALL_LOOK_WAIT;
+    if (w_->captured && (w_->sinceCapture < every_)) return STALL_LOOK_WAIT;
+    if ((exc_ != 0u) && (w_->excTime < irqAfter_)) return STALL_LOOK_WAIT;
+    w_->captured = 1;
+    w_->sinceCapture = 0;
+    return STALL_LOOK_CAPTURE;
+}
+
+// The capture from an exception stack frame (r0..r3, r12, lr, pc, xpsr): pc and lr of the interrupted code, or, in the main
+// loop waiting in HAL_Delay, its caller (delayCaller_, 0 when not waiting) and the wait loop. magic last.
+static inline void stallFill(volatile StallRecord* s_, const uint32_t* frame_, uint32_t sp_, uint32_t delayCaller_, uint32_t source_, uint32_t load_) {
+    const uint32_t exc = frame_[7] & 0x1FFu;
+    const int inDelay = (exc == 0u) && (delayCaller_ != 0u);
+    s_->magic = 0;
+    s_->pc = inDelay ? (delayCaller_ & ~1u) : frame_[6];
+    s_->lr = inDelay ? frame_[6] : frame_[5];
+    s_->sp = sp_;
+    s_->exc = exc;
+    s_->source = source_;
+    s_->load = load_;
+    s_->magic = STALL_MAGIC;
+}
 
 // The record a watchdog restart leaves: pc = (stage << 8) | menu so the screen shows it. s_ may be NULL.
 static inline void crashFromWatchdog(CrashRecord* r_, const WdStage* w_, const StallRecord* s_, uint32_t version_) {
@@ -159,10 +240,10 @@ static inline void crashFromWatchdog(CrashRecord* r_, const WdStage* w_, const S
     r_->pc = ((w_->stage & 0xFFFFu) << 8) | (w_->menu & 0xFFu);
     r_->lr = w_->loops;
     const int stalled = (s_ != NULL) && (s_->magic == STALL_MAGIC) && (s_->pc != 0);
-    r_->psr = stalled ? s_->pc : 0;  // where the main loop was stuck (0 = not seen)
-    r_->sp = w_->spare;  // the audio load when it stopped: near 1000 means the audio starved the loop
-    r_->cfsr = 0;
-    r_->hfsr = 0;
+    r_->psr = stalled ? s_->pc : 0;  // where the code was stuck (0 = not seen)
+    r_->sp = w_->spare;  // the audio load as the CPU bar last showed it: near 1000 means the audio starved the loop
+    r_->cfsr = stalled ? ((s_->exc & 0x1FFu) | ((s_->source & 0xFFu) << 16)) : 0;
+    r_->hfsr = stalled ? s_->load : 0;
     r_->bfar = stalled ? s_->lr : 0;
     r_->mmfar = stalled ? s_->sp : 0;
     r_->version = version_;
@@ -180,6 +261,8 @@ static inline uint32_t watchdogReload(uint32_t seconds_) {
 extern "C" {
 #endif
 void Crash_Capture(uint32_t* frame, uint32_t kind);
+extern volatile uint32_t StallArmed;  // stm32h7xx_it.c: the stall watch runs (set at the end of start-up)
+uint32_t stallAudioLoad(void);        // the audio load since the CPU bar last read it, tenths of a percent (main.cpp)
 #ifdef __cplusplus
 }
 #endif

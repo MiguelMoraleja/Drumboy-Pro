@@ -41,6 +41,9 @@ MidiRxBox midiRxBox;
 
 Controller controller;
 
+// The stall watch's audio load (CrashRecord.h), from the SysTick and audio interrupts.
+extern "C" uint32_t stallAudioLoad(void) { return controller.audioLoadSinceShown(); }
+
 #ifdef ENABLE_DCACHE
 // Memory attributes for the data cache build (make DCACHE=1, backlog 53 headroom work).
 //   SDRAM (0xC0000000, 16 MB): normal, write-back and write-allocate. Only the CPU uses it (the

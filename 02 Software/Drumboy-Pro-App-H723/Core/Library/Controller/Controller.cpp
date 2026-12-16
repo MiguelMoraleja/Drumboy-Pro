@@ -454,6 +454,15 @@ void Controller::watchdog_start() {
     while (IWDG1->SR && (++guard < 2000000u)) {
     }
     IWDG1->KR = 0xAAAA;
+    StallArmed = 1;  // the stall watch from here on (crash_report has read the last record and zeroed the pass count)
+}
+
+uint32_t Controller::audioLoadSinceShown() const {
+    /// @brief The stall watch (CrashRecord.h), from an interrupt: the audio engine's average load since lcd_drawMonitor last read the meter, in
+    /// tenths of a percent. During a stall that is the load while the loop stood still: near 1000 the audio took the whole processor.
+    const uint32_t blocks = dspLoad.blocks;
+    if (blocks == 0) return 0;
+    return loadPermille(dspLoad.sum / blocks, loadBlockBudget(SystemCoreClock, I2S_BLOCK_SIZE, static_cast<uint32_t>(AUDIO_SAMPLE_RATE)));
 }
 
 void Controller::watchdog_stage(uint32_t stage_) {

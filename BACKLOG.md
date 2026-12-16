@@ -1443,4 +1443,38 @@ The owner asked for a thorough review of the project; it ran over our own code (
 - If the load confirms it: the read is made cheaper without changing its sound (the sound rule: the kernel tables and hot loops in faster memory, fewer SDRAM misses), and whether an overload should ever restart the unit is a decision for the owner.
 - **Second restart the same evening: `CRASH 7 S18 P15 @27DAA`** (stage 18, the MIDI controller's handler; page 0x15, EUCLID). The owner: "ya sé qué es: pulsar una tecla varias veces seguidas". 0x08027DAA is the compare in `HAL_Delay`'s wait loop (`while ((HAL_GetTick() - start) < wait)`), and 0x08027D86 of the first restart is inside `HAL_GetTick`, which that same loop calls: **both restarts were caught in a `HAL_Delay` wait, so the audio-overload suspect above is dropped.** Neither stage's code reaches `HAL_Delay` (checked on the call graph of the V1.24 elf, rebuilt with `-g`, identical binary), and no interrupt handler does: the likely reading is a chain of waits in one pass of the main loop, started by the repeated key, that went past the watchdog's 6 s, the restart catching the loop just after the chain, a few milliseconds into stage 3 or 18 (the capture is taken every 50 ms). The waits a key can reach: the one-second result alerts of `file_saveAction`, `file_loadAction`, `file_clearAction`, `drumkit_loadAction`, `drumkit_saveAction`, `drumkit_clearAction` (`HAL_Delay(1000)`, not feeding the watchdog), the line-in power-up (`Dac::enableLineIn`, 150 to 450 ms), the I2C3 reset of `keyboard_read` (1 ms, and it leaves I2C3 reset without initialising it again). `Crash.log`'s `lr` will only say `HAL_Delay` (the loop's own call); `mmfar` (the stack address) gives the depth, which tells the callers apart.
 - Asked of the owner: which key, on which page, how many presses and how fast; whether the screen froze for a few seconds before the restart while the sound went on.
+- **Corrected on 2026-12-16 (next report):** both addresses were start-up's own `HAL_Delay(100)` in `Controller::initialize`, not the stall's; the reading above (a chain of waits started by the key) and dropping the audio suspect rested on them. The stages and pages were real.
 - **Done in the V1.25 test build:** `HAL_Delay` (weak in the HAL) is replaced by a copy in `stm32h7xx_it.c` that notes its caller while it waits. A stall caught in it records that caller as the pc and the wait loop as `lr`, so the screen's address names the function that waited. Still to do once that name is known: the key's path without blocking waits (alerts timed by the main loop, or the watchdog fed while they show).
+
+### Crash report 2026-12-16: `CRASH 7 S18 P0F #9EE86` (V1.25 Groove test build, photo from the owner)
+
+- **The owner:** "I was playing a layer in the pads, recording a pattern, so I was kicking several times, and in one moment it crashed."
+- **Decoded:** a watchdog restart in stage 18 (the MIDI controller's handler `midi_serviceCc` and the automation recorder's tick `auto_recordTick`), page 0x0F (instrument page 1, the pads).
+- **The address was not the stall's.** In the V1.25 build (`de1d878`, its app.bin crc 3b6edb7e matches the package) 0x0809EE86 is the return from `HAL_Delay(100)` at the end of `Controller::initialize`, after `HAL_UART_Receive_IT`: a start-up wait.
+- **Why: a fault of the stall detector, since it was built.** SysTick looked at the main loop's pass count from the first tick after a reset. After a watchdog restart the count left in RAM is stale and nonzero, so:
+  - the first tick saw it change (against the detector's initial value) and cleared the record of the real stall;
+  - start-up then lasts more than 4 s (logo, SD scan), which looked like a loop standing still, so the record filled with start-up's last wait;
+  - `crash_report` read that record.
+  
+  So every `#` or `@` address of a `CRASH 7` was start-up's: `@27D86` and `@27DAA` of V1.24 were the same `HAL_Delay(100)` of that build, and the reading of the 2026-12-14 report is withdrawn. The stage, the page and the load (`sp=` in `System/Crash.log`, as last shown) were always right.
+- **What the stages say so far:** three of the five watchdog restarts were in the MIDI controller's handler:
+  - V1.21's stage 15, which held that handler then;
+  - V1.24's `S18 P15`;
+  - this one.
+  
+  The other two were V1.17's `S02 P0F L13` (screen) and V1.24's `S03 P18` (a view). Stage 18 itself has no wait or unbounded loop (read again today: the CC table, the throws, the jog wheel, the monitor, the recorder's tick and `auto_addEvent` are all bounded). So either something below it blocks, or an interrupt never ends while the loop happens to be there. That second case could not be seen: SysTick has the lowest priority, so a stuck interrupt stops it too.
+- **Fixed in the test build of 2026-12-16 (still V1.25; `CrashRecord.h`, `stm32h7xx_it.c`, `test_crash` 48 checks):**
+  - **The watch starts after start-up.** It is armed (`StallArmed`) in `watchdog_start`, once `crash_report` has read the last record and zeroed the pass count. The record of a stall now survives the restart.
+  - **A second sampler in the audio interrupt** (DMA1 stream 2, the highest priority, every block), with time counted in processor cycles because the HAL's clock stops when SysTick is starved:
+    - it interrupts anything, so it names an interrupt that never ends: the screen shows `I` before the address instead of `#`, and `cfsr=` in the log holds its exception number (16 + IRQ);
+    - an interrupt that merely happened to be running is not named: it must be found for 100 ms in a row;
+    - it notes the audio load while the loop stood still (`hfsr=`, tenths of a percent). At 99 % or more the screen says `LOV`, because then the audio starved the loop and the address is a bystander.
+  - Both samplers write the record inside a short `cpsid` section.
+  - The cost is a few dozen cycles per audio block. The sound does not change.
+  - Not covered: a hang with interrupts off, or in an interrupt of the top preemption level (the SD card, the audio itself, the long-key timer TIM14, FMC, BDMA, I2C4), shows no address (`L` and the load, as before). That too narrows it down.
+- **Asked of the owner:**
+  - the last line of `System/Crash.log` from this restart (`sp=` = the CPU bar as last shown, `lr=` = loop passes since power-on);
+  - whether a MIDI controller was connected and sending, and whether MIDI out was on;
+  - whether the screen froze first while the sound went on;
+  - the next `CRASH 7` photo: with this build its address is the real one.
+

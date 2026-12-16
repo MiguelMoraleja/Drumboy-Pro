@@ -323,7 +323,62 @@ static void testDriveRamp() {
     CHECK(std::fabs(prev - softKneeClip(0.3f * 5.0f)) < 1e-3f, "arrives at the V1.22 drive: %f", prev);
 }
 
+// The stems (StemSplit.h): copies of the states, each fed one part of the input and run with glideRunWith() and
+// glideFollow(), add up to the filter fed the whole (DRIVE 0), through glides, TYPE / SLOPE crossfades and restarts.
+static void testCopiesAddUp() {
+    FilterGlide g;
+    glideInit(g, kRate, kBlock);
+    GlideChannel cc[3][2], co[3][2];
+    for (int k = 0; k < 3; k++)
+        for (int c = 0; c < 2; c++) glideClear(cc[k][c]), glideClear(co[k][c]);
+    static const uint8_t types[] = {1, 3, 2, 4, 1, 1, 2, 2};
+    static const uint8_t slopes[] = {1, 1, 1, 1, 2, 0, 0, 2};
+    double worst = 0.0, level = 0.0;
+    bool active = true;
+    int events[3] = {0, 0, 0};
+    for (int b = 0; b < 3000; b++) {
+        const int step = b / 90;
+        if ((b % 700) == 650) active = false;  // switched off for a moment: the next start clears the states
+        if ((b % 700) == 0) active = true;
+        if (!active) {
+            g.running = false;
+            continue;
+        }
+        const float hz = 300.0f * std::exp2(4.0f * (0.5f + 0.5f * std::sin(0.013f * b)));  // a slow sweep
+        glideBlock(g, types[step % 8], slopes[step % 8], hz, 0.7f + 0.3f * (step % 4), 0.0f);
+        events[g.event]++;
+        for (int k = 0; k < 3; k++) glideFollow(g, cc[k], co[k]);
+        float in[3][2][kBlock], sumIn[2][kBlock], out[2][kBlock], part[2][kBlock];
+        for (int c = 0; c < 2; c++) {
+            for (int i = 0; i < kBlock; i++) {
+                const float t = static_cast<float>(b * kBlock + i) / kRate;
+                in[0][c][i] = 0.3f * std::sin(6.2831853f * (220.0f + 100.0f * c) * t);
+                in[1][c][i] = ((b * kBlock + i) % 97 < 3) ? 0.8f : 0.0f;  // clicks
+                in[2][c][i] = 0.2f * std::sin(6.2831853f * 3100.0f * t + c);
+                sumIn[c][i] = in[0][c][i] + in[1][c][i] + in[2][c][i];
+            }
+            glideRun(g, static_cast<uint8_t>(c), sumIn[c], out[c], kBlock);
+        }
+        float sum[2][kBlock] = {};
+        for (int k = 0; k < 3; k++) {
+            for (int c = 0; c < 2; c++) {
+                glideRunWith(g, cc[k][c], co[k][c], in[k][c], part[c], kBlock);
+                for (int i = 0; i < kBlock; i++) sum[c][i] += part[c][i];
+            }
+        }
+        for (int c = 0; c < 2; c++) {
+            for (int i = 0; i < kBlock; i++) {
+                worst = std::fmax(worst, std::fabs(static_cast<double>(sum[c][i] - out[c][i])));
+                level = std::fmax(level, std::fabs(static_cast<double>(out[c][i])));
+            }
+        }
+    }
+    CHECK(worst < 2e-5 * level, "the copies add up to the filter: worst %.3g (level %.3g)", worst, level);
+    CHECK((events[1] >= 4) && (events[2] >= 20), "starts %d, structure changes %d", events[1], events[2]);
+}
+
 int main() {
+    testCopiesAddUp();
     testResponseAtRest();
     testGlides();
     testCutoffJumpClicks();

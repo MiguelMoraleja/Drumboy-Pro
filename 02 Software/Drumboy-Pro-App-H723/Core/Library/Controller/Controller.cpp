@@ -442,6 +442,16 @@ void Controller::initialize() {
 }
 
 extern "C" volatile UINT SdBad;  // sd_diskio.c: a transfer failed or timed out, the disk is marked as failed
+extern "C" void SD_MainHold(int on_);  // sd_diskio.c: the main loop holds the card (a stems chunk in flight ends first)
+
+// The card's driver is in the middle of a transfer that never ended (a stale one, to abort). A stems chunk being
+// written (V1.26) is not one: it is let finish first.
+static bool sd_stuck() {
+    SD_MainHold(1);
+    const bool stuck = (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY);
+    SD_MainHold(0);
+    return stuck;
+}
 
 void Controller::watchdog_start() {
     /// @brief Starts the independent watchdog (it cannot be stopped again). The main loop feeds it
@@ -6400,7 +6410,7 @@ SdResult Controller::sd_loadFile(uint8_t fileNum_) {
     // 3. SD STATE RECOVERY
     // Ensure stale file handles are closed and abort unfinished SD transactions.
     f_close(&sd.file);
-    if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+    if (sd_stuck()) {
         HAL_SD_Abort(&hsd2);
     }
 
@@ -7542,7 +7552,7 @@ SdResult Controller::sd_saveFile(uint8_t fileNum_) {
     // 4. SD STATE RECOVERY
     // Close stale handles and abort unfinished SD transactions.
     f_close(&sd.file);
-    if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+    if (sd_stuck()) {
         HAL_SD_Abort(&hsd2);
     }
 
@@ -7657,7 +7667,7 @@ SdResult Controller::sd_clearFile(uint8_t fileNum_) {
     // Lock keyboard input and ensure SDMMC is in a clean 'Ready' state.
     keyboard_disable();
     f_close(&sd.file);
-    if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+    if (sd_stuck()) {
         HAL_SD_Abort(&hsd2);
     }
 
@@ -7751,7 +7761,7 @@ SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
     // 3. SD STATE RECOVERY
     // Ensure stale file handles are closed and abort unfinished SD transactions.
     f_close(&sd.file);
-    if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+    if (sd_stuck()) {
         HAL_SD_Abort(&hsd2);
     }
 
@@ -8293,7 +8303,7 @@ SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
     // 4. SD STATE RECOVERY
     // Close stale handles and abort unfinished SD transactions.
     f_close(&sd.file);
-    if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+    if (sd_stuck()) {
         HAL_SD_Abort(&hsd2);
     }
 
@@ -8353,7 +8363,7 @@ SdResult Controller::sd_clearDrumkit(uint8_t kitNum_) {
     // Lock keyboard input and ensure SDMMC is in a clean 'Ready' state.
     keyboard_disable();
     f_close(&sd.file);
-    if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+    if (sd_stuck()) {
         HAL_SD_Abort(&hsd2);
     }
 
@@ -22825,7 +22835,7 @@ void Controller::layerInst_setSampleLoaded(uint8_t layerNum_) {
 
             //  HARDWARE SAFETY ---
             // Abort any hanging SDMMC operations to prevent the 20s freeze
-            if (HAL_SD_GetState(&hsd2) != HAL_SD_STATE_READY) {
+            if (sd_stuck()) {
                 HAL_SD_Abort(&hsd2);
             }
 

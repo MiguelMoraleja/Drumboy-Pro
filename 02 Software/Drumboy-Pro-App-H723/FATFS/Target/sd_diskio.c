@@ -131,6 +131,84 @@ static void SD_AbortTransfer(void)
   hsd2.Context = SD_CONTEXT_NONE;
 }
 
+/*
+ * STEMS (V1.26, StemRecorder.h): the recorder's chunks are written straight to their sectors by DMA, started from the
+ * 1 ms tick (the lowest interrupt) and never waited for. The FatFs calls of the main loop mark the card as theirs
+ * (SdMainBusy) and first let a raw write in flight end; the tick starts none while they run. Only the tick calls
+ * SD_RawWriteStart and SD_RawWritePoll.
+ */
+volatile uint8_t SdMainBusy = 0;
+static volatile uint8_t RawBusy = 0;   /* a raw write is in flight */
+static volatile uint8_t RawDone = 0;   /* and has ended (the completion callback) */
+static uint32_t RawStartMs = 0;
+
+/* 0 started, 1 not now (the main loop has the card, or it is still programming the last chunk), -1 failed */
+int SD_RawWriteStart(const uint8_t *buff, uint32_t sector, uint32_t count)
+{
+  if (SdBad) return -1;
+  if (SdMainBusy || RawBusy) return 1;
+  if (BSP_SD_GetCardState() != SD_TRANSFER_OK) return 1;
+#if (ENABLE_SD_DMA_CACHE_MAINTENANCE == 1)
+  /* the audio wrote the chunk through the data cache (write-back): put it in the RAM the DMA reads */
+  SCB_CleanDCache_by_Addr((uint32_t*)((uint32_t)buff & ~0x1FU), (int32_t)(count * BLOCKSIZE + ((uint32_t)buff & 0x1FU)));
+#endif
+  SdError = 0;
+  RawDone = 0;
+  RawBusy = 1;
+  RawStartMs = HAL_GetTick();
+  if (BSP_SD_WriteBlocks_DMA((uint32_t*)buff, sector, count) != MSD_OK)
+  {
+    RawBusy = 0;
+    SD_AbortTransfer();
+    return -1;
+  }
+  return 0;
+}
+
+/* 0 still writing, 1 the last write ended well (or there was none), -1 it failed (the card is marked bad) */
+int SD_RawWritePoll(void)
+{
+  if (!RawBusy) return SdBad ? -1 : 1;
+  if (RawDone)
+  {
+    RawBusy = 0;
+    return 1;
+  }
+  if (SdError || ((HAL_GetTick() - RawStartMs) >= SD_TIMEOUT))
+  {
+    SD_AbortTransfer();
+    RawBusy = 0;
+    return -1;
+  }
+  return 0;
+}
+
+/* The main loop wants the card: a raw write in flight ends first (bounded like every transfer). */
+static void SD_MainTake(void)
+{
+  SdMainBusy = 1;
+  __DSB();
+  uint32_t t = HAL_GetTick();
+  while (RawBusy && !RawDone && !SdError && ((HAL_GetTick() - t) < SD_TIMEOUT))
+  {
+  }
+  if (RawBusy && !RawDone) SD_AbortTransfer();
+  RawBusy = 0;
+}
+
+static void SD_MainGive(void)
+{
+  __DSB();
+  SdMainBusy = 0;
+}
+
+/* For the main loop's own look at the card (outside FatFs): 1 holds it as FatFs does, 0 gives it back. */
+void SD_MainHold(int on)
+{
+  if (on) SD_MainTake();
+  else SD_MainGive();
+}
+
 /* Private function prototypes -----------------------------------------------*/
 static DSTATUS SD_CheckStatus(BYTE lun);
 DSTATUS SD_initialize (BYTE);
@@ -195,7 +273,7 @@ static DSTATUS SD_CheckStatus(BYTE lun)
   * @param  lun : not used
   * @retval DSTATUS: Operation status
   */
-DSTATUS SD_initialize(BYTE lun)
+static DSTATUS SD_initializeNow(BYTE lun)
 {
 
 #if !defined(DISABLE_SD_INIT)
@@ -251,7 +329,7 @@ DSTATUS SD_status(BYTE lun)
   * @retval DRESULT: Operation result
   */
 
-DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
+static DRESULT SD_readNow(BYTE lun, BYTE *buff, DWORD sector, UINT count)
 {
   DRESULT res = RES_ERROR;
   uint32_t timeout;
@@ -387,7 +465,7 @@ DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
   */
 #if _USE_WRITE == 1
 
-DRESULT SD_write(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
+static DRESULT SD_writeNow(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
 {
   DRESULT res = RES_ERROR;
   uint32_t timeout;
@@ -526,7 +604,7 @@ DRESULT SD_write(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
   * @retval DRESULT: Operation result
   */
 #if _USE_IOCTL == 1
-DRESULT SD_ioctl(BYTE lun, BYTE cmd, void *buff)
+static DRESULT SD_ioctlNow(BYTE lun, BYTE cmd, void *buff)
 {
   DRESULT res = RES_ERROR;
   BSP_SD_CardInfo CardInfo;
@@ -582,6 +660,43 @@ DRESULT SD_ioctl(BYTE lun, BYTE cmd, void *buff)
 /* can be used to modify previous code / undefine following code / add new code */
 /* USER CODE END afterIoctlSection */
 
+/* The driver's entry points: the card is the main loop's while they run (the stems' raw writes wait). */
+DSTATUS SD_initialize(BYTE lun)
+{
+  SD_MainTake();
+  const DSTATUS r = SD_initializeNow(lun);
+  SD_MainGive();
+  return r;
+}
+
+DRESULT SD_read(BYTE lun, BYTE *buff, DWORD sector, UINT count)
+{
+  SD_MainTake();
+  const DRESULT r = SD_readNow(lun, buff, sector, count);
+  SD_MainGive();
+  return r;
+}
+
+#if _USE_WRITE == 1
+DRESULT SD_write(BYTE lun, const BYTE *buff, DWORD sector, UINT count)
+{
+  SD_MainTake();
+  const DRESULT r = SD_writeNow(lun, buff, sector, count);
+  SD_MainGive();
+  return r;
+}
+#endif
+
+#if _USE_IOCTL == 1
+DRESULT SD_ioctl(BYTE lun, BYTE cmd, void *buff)
+{
+  SD_MainTake();
+  const DRESULT r = SD_ioctlNow(lun, cmd, buff);
+  SD_MainGive();
+  return r;
+}
+#endif
+
 /* USER CODE BEGIN callbackSection */
 /* can be used to modify / following code or add new code */
 /* USER CODE END callbackSection */
@@ -594,6 +709,7 @@ void BSP_SD_WriteCpltCallback(void)
 {
 
   WriteStatus = 1;
+  if (RawBusy) RawDone = 1;
 }
 
 /**

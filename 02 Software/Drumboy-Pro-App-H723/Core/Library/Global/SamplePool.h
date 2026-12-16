@@ -53,6 +53,38 @@ inline int64_t samplePoolFind(const PoolBlock* used_, uint8_t count_, uint32_t t
     return (cursor + need <= total_) ? static_cast<int64_t>(cursor) : -1;
 }
 
+// The highest place where bytes_ fit (the end of the last gap that holds them), or -1: a block that should leave the
+// low part of the pool to the samples (the stems' rings while a take runs, StemRecorder.h).
+inline int64_t samplePoolFindTop(const PoolBlock* used_, uint8_t count_, uint32_t total_, uint32_t bytes_) {
+    const uint32_t need = samplePoolRound(bytes_);
+    if ((need == 0) || (need > total_) || (count_ > kSamplePoolMaxBlocks)) return -1;
+    PoolBlock sorted[kSamplePoolMaxBlocks];
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < count_; i++) {
+        if (used_[i].bytes == 0) continue;
+        uint8_t k = n++;
+        while ((k > 0) && (sorted[k - 1].offset > used_[i].offset)) {
+            sorted[k] = sorted[k - 1];
+            k--;
+        }
+        sorted[k] = used_[i];
+    }
+    int64_t best = -1;
+    uint32_t cursor = 0;
+    for (uint8_t i = 0; i <= n; i++) {
+        const uint32_t gapEnd = (i < n) ? sorted[i].offset : total_;
+        if ((gapEnd > cursor) && (gapEnd - cursor >= need)) {
+            const uint32_t at = (gapEnd - need) & ~(kSamplePoolAlign - 1u);
+            if (at >= cursor) best = static_cast<int64_t>(at);
+        }
+        if (i < n) {
+            const uint32_t end = sorted[i].offset + samplePoolRound(sorted[i].bytes);
+            if (end > cursor) cursor = end;
+        }
+    }
+    return best;
+}
+
 // Packing: when the free space is scattered, the blocks can be moved down so it becomes one gap at the
 // end. The plan lists the blocks that change place, lowest first, each moved to the end of the one before
 // it, so a move never lands on a block that has not moved yet (the copy may overlap its own source, which

@@ -18,7 +18,30 @@ static int failures = 0, checks = 0;
         }                                                               \
     } while (0)
 
+// The highest place a block fits (the stems' rings): the end of the last gap that holds it, never over a block.
+static void testFindTop() {
+    CHECK(samplePoolFindTop(nullptr, 0, kSamplePoolBytes, 1000000) == (int64_t)((kSamplePoolBytes - 1000000) & ~63u), "empty pool: at the top");
+    PoolBlock used[3] = {{0, 2000000}, {13000000, 1000000}, {5000000, 64}};
+    // gaps: [2000000, 5000000) [5000064, 13000000) [14000000, 14400000)
+    CHECK(samplePoolFindTop(used, 3, kSamplePoolBytes, 300000) == ((14400000 - 300000) & ~63), "the top gap when it is enough");
+    CHECK(samplePoolFindTop(used, 3, kSamplePoolBytes, 500000) == ((13000000 - 500000) & ~63), "else the next one down");
+    CHECK(samplePoolFindTop(used, 3, kSamplePoolBytes, 7000000) == ((13000000 - 7000000) & ~63), "a big one");
+    CHECK(samplePoolFindTop(used, 3, kSamplePoolBytes, 8000000) == -1, "too big for any gap");
+    for (uint32_t size = 64; size < kSamplePoolBytes; size = size * 3 + 7) {
+        const int64_t at = samplePoolFindTop(used, 3, kSamplePoolBytes, size);
+        const int64_t low = samplePoolFind(used, 3, kSamplePoolBytes, size);
+        CHECK((at >= 0) == (low >= 0), "fits the same as samplePoolFind (%u)", size);
+        if (at < 0) continue;
+        CHECK((at % 64 == 0) && (at >= low) && (at + samplePoolRound(size) <= kSamplePoolBytes), "aligned, inside (%u)", size);
+        for (int b = 0; b < 3; b++) {
+            const bool overlap = (at < (int64_t)(used[b].offset + samplePoolRound(used[b].bytes))) && ((int64_t)used[b].offset < at + samplePoolRound(size));
+            CHECK(!overlap, "never over a block (%u, block %d)", size, b);
+        }
+    }
+}
+
 int main() {
+    testFindTop();
     // Sizes and the 20 s limit.
     CHECK(kSampleMaxFrames == 882000 && kSamplePoolBytes == 14400000, "constants");
     CHECK(samplePoolRound(1) == 64 && samplePoolRound(64) == 64 && samplePoolRound(65) == 128 && samplePoolRound(0) == 0, "round");

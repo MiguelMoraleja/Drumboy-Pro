@@ -75,6 +75,9 @@ struct FilterGlide {
     bool fading;
     bool running;                 // false: the next block starts from the targets (no glide) with clear states
     GlideChannel ch[2], oldCh[2];
+    // what the last glideBlock() did to the states, so copies of them (the stems, StemSplit.h) can do the same:
+    // 0 nothing, 1 cleared (a start), 2 a new structure took over (swapOldKind the one it replaced)
+    uint8_t event, swapOldKind;
 };
 
 inline float glideBlockCoef(float ms_, float rate_, uint16_t block_) { return 1.0f - expf(-static_cast<float>(block_) / (ms_ * 0.001f * rate_)); }
@@ -170,12 +173,22 @@ DSPINLINE float glideShapeRun(uint8_t kind_, uint8_t out_, const GlideSvf& c1_, 
 
 inline void glideClear(GlideChannel& c_) { c_ = GlideChannel(); }
 
+// A new structure takes over (a TYPE or SLOPE change): the old one keeps its states, the new one starts from them where
+// it has the same parts (the state-variable core is the same for every output), from clear ones elsewhere.
+inline void glideSwapStates(GlideChannel& ch_, GlideChannel& old_, uint8_t oldKind_, uint8_t newKind_) {
+    old_ = ch_;
+    if ((newKind_ == 1) || (oldKind_ <= 1)) glideClear(ch_);
+    else if ((newKind_ == 3) && (oldKind_ != 3)) ch_.s2 = GlideSvfState();
+}
+
 // Once per block, before glideRun(): moves the cutoff, Q and DRIVE toward hz_, q_ and drive_ (0 to 100), takes a new
 // TYPE / SLOPE (starting a crossfade) and designs the block's end coefficients. running_ false (the filter did not run
 // last block, or was reset): starts at the targets with clear states.
 inline void glideBlock(FilterGlide& g_, uint8_t type_, uint8_t slope_, float hz_, float q_, float drive_) {
     const float logT = log2f((hz_ < 1.0f) ? 1.0f : hz_);
+    g_.event = 0;
     if (!g_.running) {
+        g_.event = 1;
         g_.logHz = logT;
         g_.q = q_;
         g_.drive = g_.driveStart = drive_;
@@ -208,13 +221,9 @@ inline void glideBlock(FilterGlide& g_, uint8_t type_, uint8_t slope_, float hz_
     if (stable && ((type_ != g_.type) || (slope_ != g_.slope)) && (!g_.fading || (g_.fadeStart >= 1.0f))) {
         g_.old = g_.cur;  // frozen
         const uint8_t oldKind = g_.cur.kind, newKind = glideKind(type_, slope_);
-        for (uint8_t c = 0; c < 2; c++) {
-            g_.oldCh[c] = g_.ch[c];
-            // the new structure starts from the old states where it has the same parts (the state-variable core is
-            // the same for every output), from clear ones elsewhere
-            if ((newKind == 1) || (oldKind <= 1)) glideClear(g_.ch[c]);
-            else if ((newKind == 3) && (oldKind != 3)) g_.ch[c].s2 = GlideSvfState();
-        }
+        for (uint8_t c = 0; c < 2; c++) glideSwapStates(g_.ch[c], g_.oldCh[c], oldKind, newKind);
+        g_.event = 2;
+        g_.swapOldKind = oldKind;
         g_.type = type_, g_.slope = slope_;
         g_.fading = true;
         g_.fade = g_.fadeStart = 0.0f;
@@ -251,11 +260,18 @@ DSPINLINE float glideDrive(float x_, float drive_) {
     return softKneeClip(x_ * (1.0f + drive_ * 0.04f));
 }
 
-// One block of one channel (0 left, 1 right): in_ through DRIVE and the filter into wet_ (n_ samples, at most
-// kGlideMaxBlock). in_ and wet_ may be the same buffer.
-inline void glideRun(FilterGlide& g_, uint8_t channel_, const float* in_, float* wet_, uint16_t n_) {
-    GlideChannel& st = g_.ch[channel_ & 1];
-    GlideChannel& os = g_.oldCh[channel_ & 1];
+// What the last glideBlock() did to the filter's states, done to a copy of them (ch_ and old_: two channels each).
+inline void glideFollow(const FilterGlide& g_, GlideChannel* ch_, GlideChannel* old_) {
+    if (g_.event == 1) {
+        for (uint8_t c = 0; c < 2; c++) glideClear(ch_[c]), glideClear(old_[c]);
+    } else if (g_.event == 2) {
+        for (uint8_t c = 0; c < 2; c++) glideSwapStates(ch_[c], old_[c], g_.swapOldKind, g_.cur.kind);
+    }
+}
+
+// One block of one channel through the filter's coefficients of this block with the states st_ (the running
+// structure) and os_ (the one fading out): glideRun() with the filter's own states, or a copy of them (the stems).
+inline void glideRunWith(const FilterGlide& g_, GlideChannel& st, GlideChannel& os, const float* in_, float* wet_, uint16_t n_) {
     const GlideShape& cur = g_.cur;
     const float invN = 1.0f / static_cast<float>(n_);
     // a ramp between equal coefficients gives those coefficients: skip it when nothing moves (the same samples, less work)
@@ -277,6 +293,12 @@ inline void glideRun(FilterGlide& g_, uint8_t channel_, const float* in_, float*
         }
         wet_[i] = y;
     }
+}
+
+// One block of one channel (0 left, 1 right): in_ through DRIVE and the filter into wet_ (n_ samples, at most
+// kGlideMaxBlock). in_ and wet_ may be the same buffer.
+inline void glideRun(FilterGlide& g_, uint8_t channel_, const float* in_, float* wet_, uint16_t n_) {
+    glideRunWith(g_, g_.ch[channel_ & 1], g_.oldCh[channel_ & 1], in_, wet_, n_);
 }
 
 // The states, for a NaN check once per block (historySanitize): ch then oldCh, 10 floats each channel pair.

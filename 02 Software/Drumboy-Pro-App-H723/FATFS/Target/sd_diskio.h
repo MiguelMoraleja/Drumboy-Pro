@@ -34,6 +34,13 @@
 /* Exported functions ------------------------------------------------------- */
 extern const Diskio_drvTypeDef  SD_Driver;
 
+/* STEMS (V1.26): raw writes from the 1 ms tick that never wait (sd_diskio.c) */
+extern volatile uint8_t SdMainBusy;
+extern volatile unsigned int SdBad;
+int SD_RawWriteStart(const uint8_t *buff, uint32_t sector, uint32_t count);
+int SD_RawWritePoll(void);
+void SD_MainHold(int on);
+
 /* USER CODE BEGIN lastSection */
 /* can be used to modify / undefine previous code or add new definitions */
 /* USER CODE END lastSection */

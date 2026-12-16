@@ -1487,7 +1487,12 @@ The owner asked for a thorough review of the project; it ran over our own code (
 - **The owner's answers (2026-12-16):** the nanoKONTROL was connected, MIDI out was on, and the screen froze for a few seconds while the sound went on.
   - The screen is drawn by the main loop and the sound by the audio interrupt. If the pattern itself kept playing (the sequencer is TIM15, preemption level 2), no interrupt of levels 0 to 2 was stuck, since one would have stopped TIM15 too.
   - That leaves the main loop itself, or level 3: the SysTick and the encoders' EXTI9_5.
-  - Asked: did the pattern keep playing, or only what was already sounding?
+  - Asked: did the pattern keep playing, or only what was already sounding? **The owner: the pattern kept playing, the screen frozen.**
+  - So the sequencer's TIM15 ran: no interrupt of levels 0 to 2 was stuck or firing without end.
+  - The main loop itself stopped, in thread mode, with interrupts on: the SysTick could see it, and the old detector did catch it, but start-up then overwrote it. The only level-3 alternative is a storm on the encoders' EXTI9_5, unlikely while playing pads.
+  - Read again (2026-12-16): the code reachable from stage 18, about 80 functions in the elf's call graph (the CC handler, the throws and the automation recorder, the setters it calls, their LCD drawing, the reverb's `set`). No wait without a timeout was found there.
+  - Across the firmware, the I2C calls time out in 1 to 100 ms. `Dac::setHeadphoneVolume` and `setLineoutVolume` step up to 255 register writes, each one waiting up to 200 ms on a failing bus, but they are not reachable from stage 18.
+  - The next `CRASH 7` with the 2026-12-16 build gives the address.
 - **Earlier questions to the owner:**
   - the last line of `System/Crash.log` from this restart (`sp=` = the CPU bar as last shown, `lr=` = loop passes since power-on);
   - whether a MIDI controller was connected and sending, and whether MIDI out was on;

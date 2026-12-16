@@ -14,11 +14,14 @@
 #include <string.h>
 
 // The four card clocks, as SDMMC clock dividers: card clock = kernel clock / (2 x divider). With the
-// 240 MHz kernel clock: 3.75 MHz (today's setting), 8, 12 and 24 MHz. 24 MHz is the fastest the
+// 240 MHz kernel clock: 3.75 MHz (the vendor's setting until V1.25), 8, 12 and 24 MHz. 24 MHz is the fastest the
 // card's default speed mode allows (25 MHz); faster needs the high speed mode, a later step.
 const uint8_t kSdTestClocks = 4;
 const uint16_t kSdTestDivider[kSdTestClocks] = {32, 15, 10, 5};
-const uint16_t kSdTestNormalDivider = 32;  // the clock for normal use until the results decide otherwise
+// The clock for normal use: 24 MHz since V1.26 (the owner's card passed every clock, 2026-12-14; backlog 79). A
+// transfer that fails steps it down for that card (12, 8, then 3.75 MHz; sd_diskio.c), a card put in again starts
+// at 24 MHz (sdmmc.c).
+const uint16_t kSdTestNormalDivider = 5;
 
 // At each clock: a 64 MB file written in 32 KB pieces (as the recorder would), then read back.
 const uint32_t kSdTestFileBytes = 64u * 1024u * 1024u;
@@ -144,6 +147,7 @@ struct SdTestRun {
     SdTestCard card;
     SdTestClock clock[kSdTestClocks];
     uint32_t kernelKhz;      // the SDMMC kernel clock
+    uint16_t normalDivider;  // the clock the card goes back to (kSdTestNormalDivider, lower after a card error)
     uint32_t freeMiB;        // free space before the test
     uint16_t audioBefore;    // the worst audio block in the second before the test (tenths of a percent)
     uint8_t current;         // the clock being tested
@@ -158,6 +162,7 @@ struct SdTestRun {
 inline void sdTestReset(SdTestRun& r_, uint32_t kernelKhz_) {
     memset(&r_, 0, sizeof r_);
     r_.kernelKhz = kernelKhz_;
+    r_.normalDivider = kSdTestNormalDivider;
 }
 
 // The fastest clock that passed (index), or -1.

@@ -82,7 +82,7 @@ int main() {
             CHECK(k <= 25000, "clock %u within 25 MHz", c);
             if (c > 0) CHECK(k > sdTestClockKhz(240000, kSdTestDivider[c - 1]), "clocks rise");
         }
-        CHECK(kSdTestDivider[0] == kSdTestNormalDivider, "the first clock is the one in use");
+        CHECK(kSdTestDivider[kSdTestClocks - 1] == kSdTestNormalDivider, "the clock in use is the fastest tested (24 MHz)");
         CHECK(kSdTestPieces * kSdTestPieceBytes == kSdTestFileBytes && kSdTestPieceWords * 4 == kSdTestPieceBytes, "pieces fill the file");
         CHECK(kSdTestNeedMiB * 1024u * 1024u > kSdTestFileBytes, "the free space asked covers the file");
         char t[16];

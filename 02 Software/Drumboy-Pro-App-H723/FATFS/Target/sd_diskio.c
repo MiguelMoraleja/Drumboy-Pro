@@ -100,6 +100,16 @@ static volatile  UINT  WriteStatus = 0, ReadStatus = 0;
 static volatile  UINT  SdError = 0;      /* set by the error and abort callbacks: the wait ends at once */
 volatile UINT  SdBad = 0;                /* a transfer failed or timed out: every call fails at once until the card is initialised again */
 volatile uint32_t SdErrorCount = 0;      /* transfers that failed or timed out since start-up (diagnostics) */
+volatile uint32_t SdClockStepDowns = 0;  /* times the card clock was lowered after an error (diagnostics) */
+
+/* The card clock after an error (V1.26): the card runs at 24 MHz (sdmmc.c); a transfer that failed or timed out
+   brings it up again one clock lower, 12, 8, then 3.75 MHz (the SD TEST's clocks), until the card is put in again. */
+static uint32_t SD_SlowerDivider(uint32_t div)
+{
+  if (div < 10U) return 10U;
+  if (div < 15U) return 15U;
+  return 32U;
+}
 
 extern SD_HandleTypeDef hsd2;
 
@@ -190,6 +200,11 @@ DSTATUS SD_initialize(BYTE lun)
 
 #if !defined(DISABLE_SD_INIT)
 
+  if (SdBad && (hsd2.Init.ClockDiv < 32U))
+  {
+    hsd2.Init.ClockDiv = SD_SlowerDivider(hsd2.Init.ClockDiv);
+    SdClockStepDowns++;
+  }
   SdBad = 0;
   SdError = 0;
   if(BSP_SD_Init() == MSD_OK)

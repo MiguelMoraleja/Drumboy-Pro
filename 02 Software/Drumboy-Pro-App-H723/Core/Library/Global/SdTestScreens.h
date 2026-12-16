@@ -241,7 +241,7 @@ inline void sdtDrawFoot(G& g, const SdTestRun& r_) {
             g.setForeColor(kSdtRed);
         }
         gsDraw(g, t, kSdtLeftX, y0);
-        sdTestClockText(sdTestClockKhz(r_.kernelKhz, kSdTestNormalDivider), a, sizeof a);
+        sdTestClockText(sdTestClockKhz(r_.kernelKhz, r_.normalDivider ? r_.normalDivider : kSdTestNormalDivider), a, sizeof a);
         snprintf(t, sizeof t, "%s THE CARD IS BACK AT %s.", r_.fileDeleted ? "THE TEST FILE IS DELETED AND" : "THE TEST FILE COULD NOT BE DELETED,", a);
         g.setForeColor(kGsGray75);
         gsDraw(g, t, kSdtLeftX, static_cast<uint16_t>(y0 + step));
@@ -260,7 +260,7 @@ inline void sdtDrawFoot(G& g, const SdTestRun& r_) {
         "TO START: TURN THE 7TH KNOB, OR PRESS UP OR DOWN. THEN ADD STARTS IT, CLEAR CANCELS.",
         "IT WRITES 64 MB AT 3.75, 8, 12 AND 24 MHZ, READS EVERY BYTE BACK AND COMPARES.",
         "ABOUT 3 MINUTES. PLAY A SONG MEANWHILE AND LISTEN FOR DROPOUTS.",
-        "IT NEEDS 80 MB FREE. THE FILE IS DELETED AT THE END AND THE CLOCK GOES BACK TO 3.75 MHZ.",
+        "IT NEEDS 80 MB FREE. THE FILE IS DELETED AT THE END AND THE CARD GOES BACK TO 24 MHZ.",
         "THE RESULTS STAY HERE AND GO INTO SYSTEM/SDTEST.LOG.",
         "THE KEYS DO NOT ANSWER WHILE IT RUNS.",
     };

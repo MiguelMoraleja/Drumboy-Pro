@@ -5607,6 +5607,9 @@ SdResult Controller::sd_reinitialize() {
         if (sd_detect() == SD_OK) {
             sd.detect = true;
 
+            // A card put in again starts at the normal clock (24 MHz; an error had perhaps stepped it down)
+            hsd2.Init.ClockDiv = kSdTestNormalDivider;
+
             // Re-link FatFS driver interfaces to refresh SDMMC transport state
             FATFS_UnLinkDriver(SDPath);
             FATFS_LinkDriver(&SD_Driver, SDPath);
@@ -18014,7 +18017,7 @@ bool Controller::sdTest_runClock(uint8_t clock_) {
         // The file system refused the file before any card traffic failed: not the card's speed.
         k.state = SDT_WAITING;
         sdTestRun.stop = SDT_STOP_NO_FILE;
-        sdTest_setDivider(kSdTestNormalDivider);
+        sdTest_setDivider(static_cast<uint16_t>(hsd2.Init.ClockDiv));  // the clock in use (24 MHz unless a card error stepped it down)
         return false;
     }
     for (uint32_t p = 0; ok && (p < kSdTestPieces); p++) {
@@ -18077,7 +18080,7 @@ bool Controller::sdTest_runClock(uint8_t clock_) {
     k.audioPeak = sdTestPeak;
     const uint32_t drops = i2sUdrCount - sdTestUdrStart;
     k.underruns = static_cast<uint16_t>((drops > 0xFFFFu) ? 0xFFFFu : drops);
-    sdTest_setDivider(kSdTestNormalDivider);
+    sdTest_setDivider(static_cast<uint16_t>(hsd2.Init.ClockDiv));  // the clock in use (24 MHz unless a card error stepped it down)
     return k.state == SDT_PASSED;
 }
 
@@ -18110,6 +18113,7 @@ void Controller::sdTest_run() {
     if ((menu != IO_MENU) || (menuTab != kIoSdTestTab) || sdTestRun.running) return;
     const uint32_t kernelHz = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SDMMC);
     sdTestReset(sdTestRun, (kernelHz >= 1000u) ? (kernelHz / 1000u) : 240000u);
+    sdTestRun.normalDivider = static_cast<uint16_t>(hsd2.Init.ClockDiv);
     sdTestRun.started = 1;
     sdTestRun.playing = playActive ? 1 : 0;
     watchdog_stage(WD_STAGE_SDTEST);
@@ -18166,7 +18170,7 @@ void Controller::sdTest_run() {
 
     // 4. BACK TO NORMAL: the clock, the card after an error (initialised again at 3.75 MHz, as the main
     // loop does after a lost transfer), the file deleted, the results logged.
-    sdTest_setDivider(kSdTestNormalDivider);
+    sdTest_setDivider(static_cast<uint16_t>(hsd2.Init.ClockDiv));  // the clock in use (24 MHz unless a card error stepped it down)
     if (SdBad) {
         sd.lostMs = HAL_GetTick();
         sd.ready = false;

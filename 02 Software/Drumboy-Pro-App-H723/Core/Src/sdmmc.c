@@ -49,6 +49,11 @@ void MX_SDMMC2_SD_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN SDMMC2_Init 2 */
+  /* The card clock for normal use: 24 MHz (kernel 240 MHz / (2 x 5)) since V1.26, after the SD TEST passed every
+     clock on the owner's card (backlog 79; the vendor's 32 gave 3.75 MHz). HAL_SD_Init above identified the card
+     and left it at 3.75 MHz; the file system's initialisation (SD_initialize) brings it up at this divider. A
+     transfer that fails steps it down for this card (sd_diskio.c); a card put in again comes back here. */
+  hsd2.Init.ClockDiv = 5;
 
   /* USER CODE END SDMMC2_Init 2 */
 

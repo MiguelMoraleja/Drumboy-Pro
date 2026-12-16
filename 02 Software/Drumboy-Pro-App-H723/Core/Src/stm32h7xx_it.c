@@ -253,13 +253,13 @@ __attribute__((weak)) uint32_t stallAudioLoad(void)
 
 /* One look of a sampler (CrashRecord.h): clears the record while the loop runs, copies the interrupted code when it is
    stuck. frame = the interrupted code's exception stack frame (on the main stack, in the AXI SRAM). */
-static void stallLook(StallWatch* w, uint32_t* frame, uint32_t dt, uint32_t after, uint32_t every, uint32_t irqAfter, uint32_t source)
+static void stallLook(StallWatch* w, uint32_t* frame, uint32_t dt, uint32_t after, uint32_t every, uint32_t source)
 {
   const WdStage* wd = (const WdStage*)WATCHDOG_STAGE_ADDRESS;
   volatile StallRecord* s = (volatile StallRecord*)STALL_ADDRESS;
   const uint32_t f = (uint32_t)frame;
   const int frameOk = (f >= 0x24000000u) && (f <= (0x24050000u - 32u)) && ((f & 3u) == 0u);
-  const int look = stallWatchLook(w, wd->loops, dt, frameOk ? (frame[7] & 0x1FFu) : 0x1FFu, after, every, irqAfter);
+  const int look = stallWatchLook(w, wd->loops, dt, frameOk ? (frame[7] & 0x1FFu) : 0x1FFu, after, every);
   if (look == STALL_LOOK_RAN)
   {
     s->magic = 0;
@@ -269,7 +269,7 @@ static void stallLook(StallWatch* w, uint32_t* frame, uint32_t dt, uint32_t afte
   const uint32_t load = stallAudioLoad();
   const uint32_t primask = __get_PRIMASK();
   __disable_irq();  /* the other sampler must not write between these stores */
-  stallFill(s, frame, f, delayCaller, source, load);
+  if ((source != STALL_BY_TICK) || stallTickMayWrite((const StallRecord*)s)) stallFill(s, frame, f, delayCaller, source, load, stallIrqShare(w));
   __set_PRIMASK(primask);
 }
 
@@ -277,7 +277,7 @@ __attribute__((used)) void SysTick_Body(uint32_t* frame)
 {
   static StallWatch watch;
   HAL_IncTick();
-  if (StallArmed) stallLook(&watch, frame, 1u, STALL_AFTER_MS, STALL_EVERY_MS, 0u, STALL_BY_TICK);
+  if (StallArmed) stallLook(&watch, frame, 1u, STALL_AFTER_MS, STALL_EVERY_MS, STALL_BY_TICK);
 }
 
 __attribute__((naked)) void SysTick_Handler(void)
@@ -406,7 +406,7 @@ __attribute__((used)) void AudioDma_Body(uint32_t* frame)
   {
     const uint32_t now = DWT->CYCCNT;
     const uint32_t perMs = SystemCoreClock / 1000u;
-    stallLook(&watch, frame, now - lastCycles, STALL_AFTER_MS * perMs, STALL_EVERY_MS * perMs, STALL_IRQ_AFTER_MS * perMs, STALL_BY_AUDIO);
+    stallLook(&watch, frame, now - lastCycles, STALL_AFTER_MS * perMs, STALL_EVERY_MS * perMs, STALL_BY_AUDIO);
     lastCycles = now;
   }
   HAL_DMA_IRQHandler(&hdma_spi3_rx);

@@ -147,10 +147,13 @@ typedef struct {
 //  - the SysTick interrupt, every millisecond. It has the lowest priority, so it only ever interrupts the main loop: an
 //    interrupt that never ends stops it too (and the HAL's clock with it);
 //  - the audio interrupt (DMA1 stream 2, the highest priority), every block: it interrupts anything, so it also sees an
-//    interrupt that never ends (exc = its exception number), and it notes the audio load during the stall (an audio engine
-//    that takes the whole processor starves the loop without anything being stuck).
-// At a watchdog restart the record holds it: psr = pc, bfar = lr, mmfar = sp, cfsr = exc | (source << 16), hfsr = the audio
-// load during the stall in tenths of a percent, so System/Crash.log names the code that hung:
+//    interrupt that never ends or keeps firing (exc = its exception number), and it notes the audio load during the stall (an
+//    audio engine that takes the whole processor starves the loop without anything being stuck). It names an interrupt when
+//    most of its looks during the stall found one running, the main loop otherwise; the SysTick, which cannot tell, then
+//    leaves its record alone.
+// At a watchdog restart the record holds it: psr = pc, bfar = lr, mmfar = sp, cfsr = exc | (source << 16) | (the share of
+// the looks that found an interrupt running, percent, << 24), hfsr = the audio load during the stall in tenths of a
+// percent, so System/Crash.log names the code that hung:
 // arm-none-eabi-addr2line -f -C -e build/app.elf 0xPC (the screen shows the low 20 bits: CRASH 7 S15 P16 #2AB1C).
 // When the loop is stuck in HAL_Delay the pc is HAL_Delay's caller (the return address) and lr the wait loop (since V1.25).
 // The watch starts at the end of start-up (StallArmed, set when the last record has been read): until 2026-12-16 it ran
@@ -161,7 +164,6 @@ typedef struct {
 #define STALL_MAGIC 0x53544C4Cu  // "STLL"
 #define STALL_AFTER_MS 4000u
 #define STALL_EVERY_MS 50u
-#define STALL_IRQ_AFTER_MS 100u  // an interrupt is only named after the looks found it running this long without a break
 enum { STALL_BY_TICK = 1, STALL_BY_AUDIO = 2 };
 typedef struct {
     uint32_t magic;   // STALL_MAGIC when the rest is valid
@@ -171,7 +173,7 @@ typedef struct {
     uint32_t exc;     // the exception the code was in: 0 = the main loop, 16 + n = interrupt n
     uint32_t source;  // STALL_BY_TICK or STALL_BY_AUDIO
     uint32_t load;    // the audio load during the stall, tenths of a percent (0 = not known)
-    uint32_t spare;
+    uint32_t irqShare;  // the share of the looks during the stall that found an interrupt running, percent
 } StallRecord;
 
 // One sampler's state: what it saw at its last look. Time is in the sampler's own unit (ms, processor cycles).
@@ -179,8 +181,8 @@ typedef struct {
     uint32_t lastLoops;
     uint32_t still;         // how long the pass count has stood still
     uint32_t sinceCapture;  // since the last capture
-    uint32_t exc;           // the exception the last look interrupted
-    uint32_t excTime;       // how long the looks have found that same exception
+    uint32_t looks;         // looks since the count stood still
+    uint32_t irqLooks;      // of them, those that found an interrupt running
     uint32_t captured;      // a capture was made in this stall
 } StallWatch;
 
@@ -188,39 +190,45 @@ enum { STALL_LOOK_WAIT = 0, STALL_LOOK_RAN = 1, STALL_LOOK_CAPTURE = 2 };
 
 static inline uint32_t stallAdd(uint32_t a_, uint32_t b_) { return (a_ + b_ < a_) ? 0xFFFFFFFFu : (a_ + b_); }
 
+// The share of the looks during this stall that found an interrupt running, percent.
+static inline uint32_t stallIrqShare(const StallWatch* w_) { return (w_->looks == 0u) ? 0u : (uint32_t)(((uint64_t)w_->irqLooks * 100u) / w_->looks); }
+
 // A look: loops_ = the pass count now, dt_ = the time since the last look, exc_ = the exception the sampler interrupted.
 // STALL_LOOK_RAN: the loop ran (or has not started: loops_ 0), the record is cleared. STALL_LOOK_CAPTURE: copy the
-// interrupted code now. An interrupt that happened to be running (a short one, the loop being stuck elsewhere) is not named:
-// only one the looks have found running for irqAfter_.
-static inline int stallWatchLook(StallWatch* w_, uint32_t loops_, uint32_t dt_, uint32_t exc_, uint32_t after_, uint32_t every_, uint32_t irqAfter_) {
+// interrupted code now. Only a look of the kind most looks of this stall found is captured: with the main loop stuck, a short
+// interrupt that happened to be running is not named; with an interrupt stuck or firing without end, the main loop's place
+// (where it was left) is not either.
+static inline int stallWatchLook(StallWatch* w_, uint32_t loops_, uint32_t dt_, uint32_t exc_, uint32_t after_, uint32_t every_) {
     if ((loops_ != w_->lastLoops) || (loops_ == 0u)) {
         w_->lastLoops = loops_;
         w_->still = 0;
         w_->sinceCapture = 0;
-        w_->exc = exc_;
-        w_->excTime = 0;
+        w_->looks = 0;
+        w_->irqLooks = 0;
         w_->captured = 0;
         return STALL_LOOK_RAN;
     }
     w_->still = stallAdd(w_->still, dt_);
     w_->sinceCapture = stallAdd(w_->sinceCapture, dt_);
-    if (exc_ == w_->exc) {
-        w_->excTime = stallAdd(w_->excTime, dt_);
-    } else {
-        w_->exc = exc_;
-        w_->excTime = 0;
+    if (w_->looks < 0x7FFFFFFFu) {
+        w_->looks++;
+        if (exc_ != 0u) w_->irqLooks++;
     }
     if (w_->still < after_) return STALL_LOOK_WAIT;
     if (w_->captured && (w_->sinceCapture < every_)) return STALL_LOOK_WAIT;
-    if ((exc_ != 0u) && (w_->excTime < irqAfter_)) return STALL_LOOK_WAIT;
+    const int mostlyIrq = (w_->irqLooks * 2u) > w_->looks;
+    if (mostlyIrq != (exc_ != 0u)) return STALL_LOOK_WAIT;
     w_->captured = 1;
     w_->sinceCapture = 0;
     return STALL_LOOK_CAPTURE;
 }
 
+// The SysTick only sees the main loop: it leaves a record the audio interrupt made in this stall alone.
+static inline int stallTickMayWrite(const StallRecord* s_) { return !((s_->magic == STALL_MAGIC) && (s_->source == STALL_BY_AUDIO)); }
+
 // The capture from an exception stack frame (r0..r3, r12, lr, pc, xpsr): pc and lr of the interrupted code, or, in the main
 // loop waiting in HAL_Delay, its caller (delayCaller_, 0 when not waiting) and the wait loop. magic last.
-static inline void stallFill(volatile StallRecord* s_, const uint32_t* frame_, uint32_t sp_, uint32_t delayCaller_, uint32_t source_, uint32_t load_) {
+static inline void stallFill(volatile StallRecord* s_, const uint32_t* frame_, uint32_t sp_, uint32_t delayCaller_, uint32_t source_, uint32_t load_, uint32_t irqShare_) {
     const uint32_t exc = frame_[7] & 0x1FFu;
     const int inDelay = (exc == 0u) && (delayCaller_ != 0u);
     s_->magic = 0;
@@ -230,6 +238,7 @@ static inline void stallFill(volatile StallRecord* s_, const uint32_t* frame_, u
     s_->exc = exc;
     s_->source = source_;
     s_->load = load_;
+    s_->irqShare = irqShare_;
     s_->magic = STALL_MAGIC;
 }
 
@@ -242,7 +251,7 @@ static inline void crashFromWatchdog(CrashRecord* r_, const WdStage* w_, const S
     const int stalled = (s_ != NULL) && (s_->magic == STALL_MAGIC) && (s_->pc != 0);
     r_->psr = stalled ? s_->pc : 0;  // where the code was stuck (0 = not seen)
     r_->sp = w_->spare;  // the audio load as the CPU bar last showed it: near 1000 means the audio starved the loop
-    r_->cfsr = stalled ? ((s_->exc & 0x1FFu) | ((s_->source & 0xFFu) << 16)) : 0;
+    r_->cfsr = stalled ? ((s_->exc & 0x1FFu) | ((s_->source & 0xFFu) << 16) | (((s_->irqShare > 100u) ? 100u : s_->irqShare) << 24)) : 0;
     r_->hfsr = stalled ? s_->load : 0;
     r_->bfar = stalled ? s_->lr : 0;
     r_->mmfar = stalled ? s_->sp : 0;

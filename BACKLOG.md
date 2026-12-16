@@ -1466,13 +1466,29 @@ The owner asked for a thorough review of the project; it ran over our own code (
 - **Fixed in the test build of 2026-12-16 (still V1.25; `CrashRecord.h`, `stm32h7xx_it.c`, `test_crash` 48 checks):**
   - **The watch starts after start-up.** It is armed (`StallArmed`) in `watchdog_start`, once `crash_report` has read the last record and zeroed the pass count. The record of a stall now survives the restart.
   - **A second sampler in the audio interrupt** (DMA1 stream 2, the highest priority, every block), with time counted in processor cycles because the HAL's clock stops when SysTick is starved:
-    - it interrupts anything, so it names an interrupt that never ends: the screen shows `I` before the address instead of `#`, and `cfsr=` in the log holds its exception number (16 + IRQ);
-    - an interrupt that merely happened to be running is not named: it must be found for 100 ms in a row;
+    - it interrupts anything, so it names an interrupt that never ends or keeps firing: the screen shows `I` before the address instead of `#`, and `cfsr=` in the log holds its exception number (16 + IRQ), the sampler (`cfsr` bits 16-23: 1 SysTick, 2 audio) and the share of its looks during the stall that found an interrupt (bits 24-31, percent);
+    - it names an interrupt only when most of its looks during the stall found one: a short interrupt that happened to be running is not named when the main loop is stuck, and the main loop's place is not named when an interrupt keeps firing. The SysTick, which only ever sees the main loop, leaves the audio interrupt's record alone;
     - it notes the audio load while the loop stood still (`hfsr=`, tenths of a percent). At 99 % or more the screen says `LOV`, because then the audio starved the loop and the address is a bystander.
   - Both samplers write the record inside a short `cpsid` section.
   - The cost is a few dozen cycles per audio block. The sound does not change.
   - Not covered: a hang with interrupts off, or in an interrupt of the top preemption level (the SD card, the audio itself, the long-key timer TIM14, FMC, BDMA, I2C4), shows no address (`L` and the load, as before). That too narrows it down.
-- **Asked of the owner:**
+- **The owner's `System/Crash.log` (2026-12-16), the five watchdog restarts so far:**
+
+  | Build | Stage, page | Loop passes | CPU bar as last shown | Stall address (start-up's) |
+  |---|---|---|---|---|
+  | V1.17 | S02 P0F | 219,303,059 | 13.7 % | - |
+  | V1.21 | S15 P16 | 7,834,528 | 24.4 % | - |
+  | V1.24 | S03 P18 | 313,699,115 | 46.5 % | 08027D86, sp 2404FED8 |
+  | V1.24 | S18 P15 | 58,833,893 | 55.2 % | 08027DAA, sp 2404FED8 |
+  | V1.25 | S18 P0F | 190,155,338 | 17.7 % | 0809EE86, sp 2404FED0 |
+
+  - The stall's stack pointer was 0x130 bytes below the top of the stack in all three: start-up's depth, not the loop's. That confirms the fault above.
+  - The loads were well under 100 %, so no overload by the bar's reading. The bar is the worst block of each quarter second, so a load that rose after the last reading would not show; the new `hfsr=` measures the stall itself.
+- **The owner's answers (2026-12-16):** the nanoKONTROL was connected, MIDI out was on, and the screen froze for a few seconds while the sound went on.
+  - The screen is drawn by the main loop and the sound by the audio interrupt. If the pattern itself kept playing (the sequencer is TIM15, preemption level 2), no interrupt of levels 0 to 2 was stuck, since one would have stopped TIM15 too.
+  - That leaves the main loop itself, or level 3: the SysTick and the encoders' EXTI9_5.
+  - Asked: did the pattern keep playing, or only what was already sounding?
+- **Earlier questions to the owner:**
   - the last line of `System/Crash.log` from this restart (`sp=` = the CPU bar as last shown, `lr=` = loop passes since power-on);
   - whether a MIDI controller was connected and sending, and whether MIDI out was on;
   - whether the screen froze first while the sound went on;

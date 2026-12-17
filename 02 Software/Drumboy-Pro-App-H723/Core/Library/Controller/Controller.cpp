@@ -1800,12 +1800,17 @@ void Controller::keyboard_read() {
                 // Start asynchronous GPIO register read via DMA.
                 if (HAL_I2C_Mem_Read_DMA(&hi2c3, kp->address, MCP23017_GPIOA, I2C_MEMADD_SIZE_8BIT, i2c3_rxData, 2) == HAL_OK) {
                     currentState = STATE_READING;
+                    delayStart = HAL_GetTick();
                 } else {
                     // 2.1 ERROR HANDLING
-                    // Recover from bus lock/failure and return to IDLE.
+                    // Recover from bus lock/failure, then read this keypad again.
                     keyboard_resetI2C();
+                    kp->readFlag = true;
                     currentState = STATE_IDLE;
                 }
+            } else if (HAL_GetTick() - delayStart >= kKeyI2cTimeoutMs) {
+                // The bus stayed busy (the codec's writes take at most a few ms): bring it back.
+                keyboard_resetI2C();
             }
         }
         return;  // Yield while DMA transfer is in progress.
@@ -1813,11 +1818,29 @@ void Controller::keyboard_read() {
 
     // 3. DMA RESULT PARSING (READING)
     if (currentState == STATE_READING) {
-        // Parse data only after DMA and I2C transaction complete.
-        if (HAL_I2C_GetState(&hi2c3) == HAL_I2C_STATE_READY) {
-            Keypad* kp = (targetKeypad == 0) ? &keyboard.keyLayer : (targetKeypad == 1) ? &keyboard.keyLeft
-                                                                                        : &keyboard.keyRight;
-
+        Keypad* kp = (targetKeypad == 0) ? &keyboard.keyLayer : (targetKeypad == 1) ? &keyboard.keyLeft
+                                                                                    : &keyboard.keyRight;
+        if (HAL_I2C_GetState(&hi2c3) != HAL_I2C_STATE_READY) {
+            // Two bytes take about 0.5 ms: a read still running after kKeyI2cTimeoutMs lost its end. Start again (backlog 81).
+            if (HAL_GetTick() - delayStart >= kKeyI2cTimeoutMs) {
+                keyboard_resetI2C();
+                kp->readFlag = true;
+                currentState = STATE_IDLE;
+            }
+            return;
+        }
+        if (HAL_I2C_GetError(&hi2c3) != HAL_I2C_ERROR_NONE) {
+            // A failed read (a bus error, a lost arbitration, no answer): its bytes are not the keys. Read this keypad again,
+            // since its INT line stays low until it is read and the key interrupt waits for an edge; every third failure in
+            // a row resets the bus, and after twelve the next key interrupt tries again.
+            if (keyI2cErrors < 255) keyI2cErrors++;
+            if ((keyI2cErrors % 3) == 0) keyboard_resetI2C();
+            if (keyI2cErrors < 12) kp->readFlag = true;
+            currentState = STATE_IDLE;
+            return;
+        }
+        keyI2cErrors = 0;
+        {
             // Reconstruct 16-bit GPIO state from port A/B bytes.
             uint16_t newState = (i2c3_rxData[1] << 8) | i2c3_rxData[0];
 
@@ -3347,21 +3370,59 @@ void Controller::keyboard_downLong() {
     }
 }
 
-void Controller::keyboard_resetI2C() {
-    /// @brief Resets I2C3 peripheral hardware to recover from keyboard bus lockups.
-    /// Used when MCP23017 transactions fail and the bus state machine stalls.
+CTRL_COLD void Controller::keyboard_resetI2C() {
+    /// @brief Brings the keyboard's bus I2C3 (also the codec's) back after a failure: its DMA stopped, the peripheral reset and
+    /// set up again, and a device that holds SDA low freed by up to nine clocks and a STOP. Until V1.26 the reset left I2C3
+    /// without its settings (no clock timing, disabled), so the keys and the codec stopped for good (backlog 81).
 
-    // 1. FORCE RESET ASSERT
-    // Clear internal peripheral state via RCC reset line.
+    // 1. STOP WHAT RUNS: both DMA streams, the peripheral, its pins and interrupts (HAL_I2C_MspDeInit)
+    if (hi2c3.hdmarx != nullptr) HAL_DMA_Abort(hi2c3.hdmarx);
+    if (hi2c3.hdmatx != nullptr) HAL_DMA_Abort(hi2c3.hdmatx);
+    HAL_I2C_DeInit(&hi2c3);
+    __HAL_RCC_I2C3_CLK_ENABLE();
     __HAL_RCC_I2C3_FORCE_RESET();
-
-    // 2. STABILIZATION DELAY
-    // Short wait to guarantee reset propagation.
-    HAL_Delay(1);
-
-    // 3. RESET RELEASE
-    // Return peripheral to operational state for subsequent HAL transactions.
     __HAL_RCC_I2C3_RELEASE_RESET();
+    __HAL_RCC_I2C3_CLK_DISABLE();
+
+    // 2. BUS CLEAR: SCL (PA8) clocked by hand at about 100 kHz while SDA (PC9) is low, then a STOP (SDA rising with SCL high)
+    GPIO_InitTypeDef pin = {};
+    pin.Mode = GPIO_MODE_OUTPUT_OD;
+    pin.Pull = GPIO_PULLUP;
+    pin.Speed = GPIO_SPEED_FREQ_LOW;
+    pin.Pin = GPIO_PIN_8;
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+    HAL_GPIO_Init(GPIOA, &pin);
+    pin.Pin = GPIO_PIN_9;
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9, GPIO_PIN_SET);
+    HAL_GPIO_Init(GPIOC, &pin);
+    const uint32_t halfBit = SystemCoreClock / 200000u;  // 5 us
+    auto wait = [halfBit]() {
+        const uint32_t t0 = DWT->CYCCNT;
+        while ((DWT->CYCCNT - t0) < halfBit) {
+        }
+    };
+    wait();
+    for (uint8_t i = 0; (i < 9) && (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_9) == GPIO_PIN_RESET); i++) {
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);
+        wait();
+        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+        wait();
+    }
+    // the STOP: SDA goes low while SCL is low (no START), then rises while SCL is high
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET);
+    wait();
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9, GPIO_PIN_RESET);
+    wait();
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
+    wait();
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9, GPIO_PIN_SET);
+    wait();
+
+    // 3. SET UP AGAIN as at start-up (HAL_I2C_MspInit: clock, pins, DMA, interrupts; then the timing and the filters)
+    HAL_I2C_Init(&hi2c3);
+    HAL_I2CEx_ConfigAnalogFilter(&hi2c3, I2C_ANALOGFILTER_ENABLE);
+    HAL_I2CEx_ConfigDigitalFilter(&hi2c3, 0);
+    keyI2cResets++;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

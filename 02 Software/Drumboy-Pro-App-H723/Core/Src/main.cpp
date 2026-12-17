@@ -396,7 +396,21 @@ void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef* hi2c) {
     }
 }
 
-void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c) {}
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c) {
+    // A bus error or a lost arbitration (the error interrupt) ends a DMA transfer, but the HAL stops its DMA only when the
+    // handle has a previous state, which it has not during a first transfer after a good one (I2C_ITError): the keyboard's
+    // receive DMA then stayed armed, and its end turned the STOP interrupt on with no transfer running, an interrupt that
+    // fired for ever (CRASH 7 S17 P18 I2B1BE, backlog 81). Stop it here; an abort the HAL started is already over by now.
+    CLEAR_BIT(hi2c->Instance->CR1, I2C_CR1_RXDMAEN | I2C_CR1_TXDMAEN);
+    DMA_HandleTypeDef* const dmas[2] = {hi2c->hdmarx, hi2c->hdmatx};
+    for (DMA_HandleTypeDef* d : dmas) {
+        if ((d != nullptr) && (HAL_DMA_GetState(d) == HAL_DMA_STATE_BUSY)) {
+            d->XferCpltCallback = nullptr;   // its end must not reach the I2C
+            d->XferAbortCallback = nullptr;
+            HAL_DMA_Abort_IT(d);             // the stream stops; its interrupt then only clears it
+        }
+    }
+}
 
 /* Uart Interrupts ----------------------------------------------- */
 

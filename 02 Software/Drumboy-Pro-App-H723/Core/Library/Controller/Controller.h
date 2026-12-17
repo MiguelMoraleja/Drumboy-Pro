@@ -502,6 +502,9 @@ class Controller {
     uint32_t autosaveCleanCrc = 0;
     bool autosavePending = false;           // due and changed: write when safe
     uint32_t lastInputMs = 0;               // last key or encoder (autosave waits while editing)
+    static constexpr uint32_t kKeyI2cTimeoutMs = 20;  // a keypad read (two bytes, about 0.5 ms) still running after this lost its end
+    uint8_t keyI2cErrors = 0;               // keypad reads that failed in a row (the bus is reset every 3rd; backlog 81)
+    uint32_t keyI2cResets = 0;              // times the keyboard's bus I2C3 was reset and set up again since power-on
     volatile bool loopEndFlag = false;      // the sequencer wrapped (set in interruptPlay)
     const char* fileNameOverride = nullptr; // set: sd_checkFile/sd_loadFile/sd_saveFile use this path
     void file_encodeKit(uint8_t* data);

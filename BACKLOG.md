@@ -1519,3 +1519,32 @@ The owner asked for a thorough review of the project; it ran over our own code (
   - whether the screen froze first while the sound went on;
   - the next `CRASH 7` photo: with this build its address is the real one.
 
+
+### Crash report 2026-12-17: `CRASH 7 S17 P18 I2B1BE` (V1.26 test build, photo from the owner)
+
+- **Decoded:** a watchdog restart; `I` = the audio interrupt's sampler found an interrupt running on most of its looks during the stall, at 0x0802B1BE: `HAL_I2C_EV_IRQHandler`, just after it read `ISR` and before `CR1`. It is the same function in both V1.26 test builds (no file linked before the HAL's I2C code changed between them). Stage 17 (sync in) and page 0x18 are only where the main loop happened to be.
+- **Which bus:** I2C3, the keyboard's three MCP23017 and the codec. The audio interrupt (0.1) can only interrupt I2C3's handler (2.1), not I2C4's (0.3, the LEDs).
+- **What it means:** an I2C3 event interrupt that fires again as soon as it returns. The sequencer's TIM15 (2.0) shares that preemption level and wins whenever both are pending, and the audio is above both: the sound and the pattern go on. The main loop, the SysTick and the encoders (level 3) never run: the screen freezes and the watchdog restarts the unit after 6 s. That is also what the owner saw on 2026-12-16 (pattern playing, screen frozen). The deduction in that report, "the sequencer ran, so no interrupt of levels 0 to 2 was stuck", was wrong for an interrupt of level 2 with a lower sub-priority. The earlier `S18` restarts while pressing keys or playing pads fit the same cause: more key reads, more chances.
+- **The cause, in the vendored HAL (V1.11.6):** `HAL_I2C_EV_IRQHandler` calls `XferISR` and does nothing when it is NULL. No transfer running and an interrupt left enabled therefore means a flag nobody clears. A path that leaves one enabled:
+  1. A bus error or a lost arbitration (noise on the keyboard's lines) arrives through the error interrupt during the keyboard's DMA read (`HAL_I2C_Mem_Read_DMA`, `keyboard_read`).
+  2. `I2C_ITError` ends the transfer: `XferISR` NULL, state READY. It stops the DMA only when `PreviousState` says a transfer ran, but that field is NONE from the last good transfer. So the receive DMA stays armed and `RXDMAEN` stays on.
+  3. When that DMA completes (the bytes of the disturbed transfer, or the codec's next read, which `RXDMAEN` hands to it), `I2C_DMAMasterReceiveCplt` enables the STOP interrupt. `XferISR` is NULL by then.
+  4. The next STOP sets STOPF and the interrupt fires for ever.
+- **Also found:** the keyboard parsed the bytes of a failed read (phantom keys). After a failed read it never read that keypad again, and the MCP23017 holds its INT line low until it is read while the key interrupt waits for an edge, so the keypad went deaf. A read that lost its end kept `keyboard_read` waiting for good. `keyboard_resetI2C` (the RCC reset when a read could not start) left I2C3 without its settings: the keys and the codec stopped for good.
+- **Fixed in the V1.26 test build of 2026-12-17 (backlog 81).**
+
+### 81. The keyboard's I2C bus: no interrupt storm, recovery after a bus error (crash report 2026-12-17)
+
+- **The guard** (`stm32h7xx_it.c`, `i2cStrayEvent`, on I2C3 and I2C4): an event interrupt with no transfer of the HAL's running turns the bus's interrupt enables off and returns. The storm can no longer happen, whatever path leaves an interrupt on. Polling transfers (the codec, the LEDs) use none.
+- **The DMA the HAL leaves armed** (`HAL_I2C_ErrorCallback` in `main.cpp`): after any I2C error, `RXDMAEN` / `TXDMAEN` are cleared and a DMA still running is aborted with no callbacks. Its end can no longer reach the I2C.
+- **The keyboard** (`keyboard_read`):
+  - a failed read is not parsed and the keypad is read again (its INT line is cleared by the read);
+  - every third failure in a row resets the bus, and after twelve the next key interrupt tries again;
+  - a read still running after 20 ms (two bytes take about 0.5 ms), or a bus that stays busy before one, resets the bus and reads again.
+- **The reset** (`keyboard_resetI2C`, cold code):
+  - both DMA streams stopped, `HAL_I2C_DeInit`, RCC reset;
+  - a bus clear: up to nine clocks on SCL (PA8) while a device holds SDA (PC9) low, then a STOP, about 100 kHz, timed by the cycle counter;
+  - `HAL_I2C_Init` with the analog filter as at start-up;
+  - counted in `keyI2cResets`. The MCP23017s and the codec keep their settings.
+- **Cost:** flash about 2.1 KB (the HAL's DeInit and abort code), 8 bytes of RAM, nothing on the audio path. Flash left: about 7.7 KB.
+- **On the unit:** the restarts while playing pads or pressing keys quickly should be gone. If the bus really gets disturbed, a key may need one more press (the read is retried). Asked of the owner: the last line of `System/Crash.log` of the 2026-12-17 restart (`cfsr` low byte 0x58 = I2C3's event interrupt, `hfsr` = the audio load during the stall).

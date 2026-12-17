@@ -54,6 +54,17 @@
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* An I2C event with no transfer of the HAL's running (XferISR NULL: none, or a polling one) and an interrupt still enabled:
+   HAL_I2C_EV_IRQHandler then returns without clearing the flag, so the interrupt fires again at once, for ever, and the
+   main loop and SysTick below it never run (CRASH 7 S17 P18 I2B1BE of 2026-12-17: the STOP interrupt left on by the
+   keyboard's receive DMA after a bus error, backlog 81). No transfer needs one then: turn them off. 1: handled here. */
+static inline uint32_t i2cStrayEvent(I2C_HandleTypeDef* h)
+{
+  if (h->XferISR != NULL) return 0u;
+  CLEAR_BIT(h->Instance->CR1, I2C_CR1_TXIE | I2C_CR1_RXIE | I2C_CR1_ADDRIE | I2C_CR1_NACKIE | I2C_CR1_STOPIE | I2C_CR1_TCIE | I2C_CR1_ERRIE);
+  return 1u;
+}
+
 /* Crash record (CrashRecord.h): called by the fault handlers with the exception stack frame
    (r0-r3, r12, lr, pc, psr). Fills the record at the top of the DTCM RAM and resets, so the
    firmware restarts and reports the crash instead of staying frozen. */
@@ -663,7 +674,7 @@ void USART6_IRQHandler(void)
 void I2C3_EV_IRQHandler(void)
 {
   /* USER CODE BEGIN I2C3_EV_IRQn 0 */
-
+  if (i2cStrayEvent(&hi2c3)) return;
   /* USER CODE END I2C3_EV_IRQn 0 */
   HAL_I2C_EV_IRQHandler(&hi2c3);
   /* USER CODE BEGIN I2C3_EV_IRQn 1 */
@@ -691,7 +702,7 @@ void I2C3_ER_IRQHandler(void)
 void I2C4_EV_IRQHandler(void)
 {
   /* USER CODE BEGIN I2C4_EV_IRQn 0 */
-
+  if (i2cStrayEvent(&hi2c4)) return;
   /* USER CODE END I2C4_EV_IRQn 0 */
   HAL_I2C_EV_IRQHandler(&hi2c4);
   /* USER CODE BEGIN I2C4_EV_IRQn 1 */

@@ -101,6 +101,7 @@ bool Controller::stem_blockStart(const RouteSource* sources_, uint8_t count_) {
     /// @brief Before routeBlock: whether this block is recorded (StemRecorder.h, stemTakeBlock) and, if the take splits the mix,
     /// the routing state the block starts from and what each module does to one source's signal. True: split this block.
     stemRecBlock = false;
+    stemSplitOn = false;
     const uint8_t st = stemTake.state;
     if ((st != STEM_ARMED) && (st != STEM_REC) && (st != STEM_TAIL)) return false;
     if (stemCardFailed) {
@@ -115,6 +116,9 @@ bool Controller::stem_blockStart(const RouteSource* sources_, uint8_t count_) {
     const bool room = stemRoomFor(stemPlan, stemJobsDone, stemProduced, 2u * kStemBlockBytes);
     stemRecBlock = stemTakeBlock(stemTake, bar, playing, room, stemMixPeak, I2S_BLOCK_SIZE);
     if (stemRecBlock) stemBlockIndex = stemTake.frames / I2S_BLOCK_SIZE - 1u;
+    if (stemRecBlock && (stemBlockIndex == 0)) {
+        for (uint8_t s = 0; s < kStemStreams; s++) stemPeakTop[s] = 0.0f;  // the take's loudest, from its first block
+    }
 
     // The copies run while the take is armed too, so they have the history of the real modules when it starts.
     if ((stemMask & ~(1u << STEM_MIX)) == 0) return false;
@@ -138,13 +142,14 @@ bool Controller::stem_blockStart(const RouteSource* sources_, uint8_t count_) {
     } else {
         stemMods[NODE_REV] = dub ? SplitModule{SPLIT_GAIN, 0.0f, 0.0f} : SplitModule{SPLIT_PASS, 1.0f, 1.0f};
     }
+    stemSplitOn = true;
     return true;
 }
 
 void Controller::stem_moduleIn(uint8_t module_) {
     /// @brief Inside routeBlock, before an effect runs in place: keeps its input for the return (a recorded block only).
     const int8_t r = stemReturnOf(module_);
-    if (!stemRecBlock || (r < 0) || !((stemMask >> kStemReturnStream[r]) & 1u)) return;
+    if (!stemSplitOn || (r < 0) || !((stemMask >> kStemReturnStream[r]) & 1u)) return;
     const float* l = (r == 0) ? audioEffect[0] : ((r == 1) ? audioEffect[1] : audioReverb_L);
     const float* rr = (r == 0) ? stereoDsp.nodeR[3] : ((r == 1) ? stereoDsp.nodeR[4] : audioReverb_R);
     memcpy(stemFxInL, l, sizeof(stemFxInL));
@@ -154,7 +159,7 @@ void Controller::stem_moduleIn(uint8_t module_) {
 void Controller::stem_moduleOut(uint8_t module_) {
     /// @brief Inside routeBlock, after an effect ran: its return, what it gave beyond the dry share of its input.
     const int8_t r = stemReturnOf(module_);
-    if (!stemRecBlock || (r < 0) || !((stemMask >> kStemReturnStream[r]) & 1u)) return;
+    if (!stemSplitOn || (r < 0) || !((stemMask >> kStemReturnStream[r]) & 1u)) return;
     const float* l = (r == 0) ? audioEffect[0] : ((r == 1) ? audioEffect[1] : audioReverb_L);
     const float* rr = (r == 0) ? stereoDsp.nodeR[3] : ((r == 1) ? stereoDsp.nodeR[4] : audioReverb_R);
     splitResidual<I2S_BLOCK_SIZE>(stemMods[module_], stemFxInL, stemFxInR, l, rr, stemResL[r], stemResR[r]);
@@ -176,16 +181,26 @@ void Controller::stem_blockSplit(const RoutePatch& patch_, const RouteSource* so
         if (!((stemMask >> s) & 1u)) continue;
         splitSource<I2S_BLOCK_SIZE>(patch_, stemSnap, stemMods, sources_[i], i, stemWork, stemOutL, stemOutR,
                                     [this, i](uint8_t m_, float* l_, float* r_, bool silent_) { stem_runCopy(i, m_, l_, r_, silent_); });
+        stem_meter(s, stemOutL, stemOutR);
         if (stemRecBlock) stem_append(s, stemOutL, stemOutR);
     }
-    if (!stemRecBlock) return;
     for (uint8_t r = 0; r < 3; r++) {
         const uint8_t s = kStemReturnStream[r];
         if (!((stemMask >> s) & 1u)) continue;
         const uint8_t module = static_cast<uint8_t>(NODE_FX1 + r);
         splitReturn<I2S_BLOCK_SIZE>(patch_, stemSnap, stemMods, module, stemResL[r], stemResR[r], stemWork, stemOutL, stemOutR);
-        stem_append(s, stemOutL, stemOutR);
+        stem_meter(s, stemOutL, stemOutR);
+        if (stemRecBlock) stem_append(s, stemOutL, stemOutR);
     }
+}
+
+void Controller::stem_meter(uint8_t stream_, const float* l_, const float* r_) {
+    /// @brief The page's meter of a stream: its loudest sample this block, kept until the screen looks and for the take.
+    float p = 0.0f;
+    for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) p = fmaxf(p, fmaxf(fabsf(l_[i]), fabsf(r_[i])));
+    p = finiteOrZero(p);
+    if (p > stemPeakNow[stream_]) stemPeakNow[stream_] = p;
+    if (p > stemPeakTop[stream_]) stemPeakTop[stream_] = p;
 }
 
 void Controller::stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float* r_, bool silent_) {
@@ -234,25 +249,36 @@ void Controller::stem_append(uint8_t stream_, const float* l_, const float* r_) 
 
 void Controller::stem_hissBlock(bool hissOn_) {
     /// @brief The hiss bed's block (Generator.h) as it goes into the master, when the take records it.
-    if (!stemRecBlock || !((stemMask >> STEM_HISS) & 1u)) return;
-    stem_append(STEM_HISS, hissOn_ ? genDsp.hissL : kStemZero, hissOn_ ? genDsp.hissR : kStemZero);
+    if (!stemSplitOn || !((stemMask >> STEM_HISS) & 1u)) return;
+    const float* l = hissOn_ ? genDsp.hissL : kStemZero;
+    const float* r = hissOn_ ? genDsp.hissR : kStemZero;
+    stem_meter(STEM_HISS, l, r);
+    if (stemRecBlock) stem_append(STEM_HISS, l, r);
 }
 
 void Controller::stem_mixBlock(const float* l_, const float* r_) {
     /// @brief What the output plays now (after volume, OUT TONE and the limiter; null: silence while muted). The limiter plays the
     /// block before this one, so this is the MIX of the last block: once it is in, every stream has that block.
-    if (stemMixDue) {
-        const uint32_t at = (stemMixIndex * kStemBlockBytes) % stemPlan.ringBytes;
-        float* dst = reinterpret_cast<float*>(stemRing + stemSlot[STEM_MIX] * stemPlan.ringBytes + at);
+    const uint8_t st = stemTake.state;
+    if ((st == STEM_ARMED) || (st == STEM_REC) || (st == STEM_TAIL) || stemMixDue) {
+        // the MIX's place in its ring (none when CUSTOM leaves the MIX out: the block still counts for the other streams)
+        const bool keep = stemMixDue && (stemSlot[STEM_MIX] < stemCountN);
+        float* dst = keep ? reinterpret_cast<float*>(stemRing + stemSlot[STEM_MIX] * stemPlan.ringBytes + (stemMixIndex * kStemBlockBytes) % stemPlan.ringBytes) : nullptr;
         float peak = 0.0f;
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
             const float a = l_ ? finiteOrZero(l_[i]) : 0.0f, b = r_ ? finiteOrZero(r_[i]) : 0.0f;
-            dst[2 * i] = a;
-            dst[2 * i + 1] = b;
+            if (dst) {
+                dst[2 * i] = a;
+                dst[2 * i + 1] = b;
+            }
             peak = fmaxf(peak, fmaxf(fabsf(a), fabsf(b)));
         }
         stemMixPeak = peak;
-        stemProduced = stemProduced + kStemBlockBytes;
+        if ((stemMask >> STEM_MIX) & 1u) {
+            if (peak > stemPeakNow[STEM_MIX]) stemPeakNow[STEM_MIX] = peak;
+            if (peak > stemPeakTop[STEM_MIX]) stemPeakTop[STEM_MIX] = peak;
+        }
+        if (stemMixDue) stemProduced = stemProduced + kStemBlockBytes;
     }
     stemMixDue = stemRecBlock;
     stemMixIndex = stemBlockIndex;
@@ -307,7 +333,7 @@ uint32_t Controller::stem_sourcesMask() const {
     /// @brief The streams WHAT would record now (PLAYED: what sounds or may sound).
     StemSources s{};
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
-        if ((layerLibrary[i].sampleLoaded >= 0) || (layerLibrary[i].instLoaded >= 0)) s.layerLoaded = static_cast<uint16_t>(s.layerLoaded | (1u << i));
+        if ((layerLibrary[i].sampleLoaded >= 0) || (layerLibrary[i].instLoaded >= 0) || layer_canPlay(i)) s.layerLoaded = static_cast<uint16_t>(s.layerLoaded | (1u << i));  // a generator too
     }
     s.lineIn = (mixer.liVolume > 0) && !mixer.liMute && (dubMix.on ? !dubMix.lineMute : (routeMaskFromEntry(mixer.liMixerInMode) != 0));
     s.click = metronome.active;
@@ -315,13 +341,13 @@ uint32_t Controller::stem_sourcesMask() const {
     s.fx2 = effect[1].active;
     s.rev = reverb.active;
     s.hiss = (genMix.hissType != HISS_OFF);
-    return stemStreamsFor(stemWhat, s);
+    return stemStreamsFor(stemWhat, s, stemCustom);
 }
 
 void Controller::stem_ask(uint8_t alert_) {
     /// @brief The STEMS field asks first (ADD confirms, CLEAR cancels); its screen is shown under the question.
     if (alertFlag || sdTestRun.running || (menu != IO_MENU)) return;
-    if (menuTab != kIoStemsTab) {
+    if ((ioPage == 0) && (menuTab != kIoStemsTab)) {
         preMenuTab = menuTab;
         menuTab = kIoStemsTab;
         lcd_transitionSelect();
@@ -332,22 +358,172 @@ void Controller::stem_ask(uint8_t alert_) {
     lcd_drawAlert();
 }
 
-void Controller::stem_turn(int8_t dir_) {
-    /// @brief The STEMS field turned: WHAT; held ADD and turned, asks to record; while a take runs, asks to stop it.
+void Controller::stem_pageStep(EncoderFunc f_, bool up_) {
+    /// @brief One step of a field of the STEMS page (an encoder or the up and down keys). While a take is being made, runs or
+    /// is saved, only REC (to stop it) and STREAM move.
     const uint8_t st = stemTake.state;
-    if ((st == STEM_ARMED) || (st == STEM_REC) || (st == STEM_TAIL)) {
-        stem_ask(ALERT_STEMSSTOP);
+    const bool live = (st == STEM_ARMED) || (st == STEM_REC) || (st == STEM_TAIL);
+    if (f_ == ENC_STEMS_REC) {
+        if (live) {
+            stem_ask(ALERT_STEMSSTOP);
+        } else if (up_ && !stem_running()) {
+            stem_ask(ALERT_STEMSREC);
+        }
         return;
     }
-    if (stem_running()) return;  // the files are being made or finished
-    if (keyboard.shiftKeyPress) {
-        stem_ask(ALERT_STEMSREC);
-        return;
+    if (f_ == ENC_STEMS_STREAM) {
+        stemCursor = static_cast<uint8_t>((stemCursor + kStemStreams + (up_ ? 1 : -1)) % kStemStreams);
+    } else {
+        if (stem_running()) return;  // the take's streams and length are set
+        if (f_ == ENC_STEMS_WHAT) {
+            const uint8_t was = stemWhat;
+            stemWhat = static_cast<uint8_t>((stemWhat + kStemWhatCount + (up_ ? 1 : -1)) % kStemWhatCount);
+            if ((stemWhat == STEM_WHAT_CUSTOM) && (stemCustom == 0)) {
+                // CUSTOM starts from what was chosen before (PLAYED, ALL or the MIX)
+                stemWhat = was;
+                stemCustom = stem_sourcesMask();
+                stemWhat = STEM_WHAT_CUSTOM;
+            }
+        } else if (f_ == ENC_STEMS_LENGTH) {
+            if (up_ && (stemLength + 1 < kStemLengthCount)) stemLength++;
+            if (!up_ && (stemLength > 0)) stemLength--;
+        } else if (f_ == ENC_STEMS_IN) {
+            if (stemWhat != STEM_WHAT_CUSTOM) {
+                stemCustom = stem_sourcesMask();  // IN turned on PLAYED, ALL or MIX ONLY: CUSTOM, from that set
+                stemWhat = STEM_WHAT_CUSTOM;
+            }
+            stemCustom = up_ ? (stemCustom | (1u << stemCursor)) : (stemCustom & ~(1u << stemCursor));
+        } else {
+            return;
+        }
+        stemNote = nullptr;
     }
-    stemWhat = static_cast<uint8_t>((stemWhat + kStemWhatCount + dir_) % kStemWhatCount);
+    lcd_drawStemSettings();
+}
+
+bool Controller::stem_padToggle(uint8_t layer_) {
+    /// @brief A pad on the STEMS page with CUSTOM and no take: its layer goes in or out (the pad does not play). False: the pad
+    /// does what it always does.
+    if ((menu != IO_MENU) || (ioPage != 1) || (stemWhat != STEM_WHAT_CUSTOM) || stem_running() || alertFlag || (layer_ >= kStemLayers)) return false;
+    stemCustom ^= 1u << layer_;
+    stemCursor = layer_;
     stemNote = nullptr;
-    lcd_drawIo_StemsData();
-    if ((menu == IO_MENU) && (menuTab == kIoStemsTab) && !alertFlag) lcd_drawStemViewData();
+    lcd_drawStemSettings();
+    return true;
+}
+
+void Controller::io_togglePage() {
+    /// @brief The I/O key tapped again on the I/O page (or its STEMS field turned): the STEMS page, and back.
+    if (alertFlag) return;
+    ioPage = ioPage ? 0 : 1;
+    preMenuTab = menuTab;
+    menuTab = 0;
+    lcd_drawIoMenu();
+    lcd_transitionSelect();
+    encoder_update();
+    if (ioPage == 1) viewFull = true;  // the STEMS page's screen, drawn new (from the lanes or the STEMS field's)
+}
+
+void Controller::lcd_drawIoPage2() {
+    /// @brief The STEMS page: REC, WHAT, LENGTH, STREAM and IN; the lanes show its screen.
+    lcd_drawMenuIcon(IO_MENU);
+    lcd_setMenuHeaderState(CYAN);
+    lcd.clearRect(kMenuNumX, kMenuNumY, 7, 9);
+    lcd.drawText("2", 1, kMenuNumX, kMenuNumY);  // the page, where a layer menu shows its layer
+    // the headers here, not from kEncoderFuncDataLibrary: a const table of a header is copied into each file that reads it (4.8 KB)
+    static const char* const kHeader[8] = {"REC       ", "WHAT      ", "LENGTH    ", "STREAM    ", "IN        ", "          ", "          ", "          "};
+    for (uint8_t f = 0; f < 8; f++) {
+        lcd_setMenuHeaderState(CYAN);
+        lcd.drawText(kHeader[f], kMenuHeaderTextSize, kMenuHeaderX[f], kMenuHeaderY[f]);
+        lcd_setMenuSignState(CYAN);
+        lcd.drawText((f == 2) ? "MIN" : "   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+        lcd_setMenuTextState(BLACK);
+        lcd.drawText("        ", kMenuTextBoxTextSize, kMenuTextBoxX[f], kMenuTextBoxY[f]);
+        lcd_setMenuDataState(WHITE);
+        lcd.drawText("          ", kMenuDataTextSize, kMenuDataX[f], kMenuDataY[f]);
+        lcd_drawStemPageData(f);
+    }
+}
+
+void Controller::lcd_drawStemPageData(uint8_t field_) {
+    /// @brief One value of the STEMS page (0 REC, 1 WHAT, 2 LENGTH, 3 STREAM with its sound under it, 4 IN).
+    if ((menu != IO_MENU) || (ioPage != 1) || (field_ > kIoPage2LastTab)) return;
+    stem_fillView();
+    char text[16];
+    const char* shown = text;
+    switch (field_) {
+        case 0:
+            shown = stemRecText(stemView, text);
+            break;
+        case 1:
+            snprintf(text, sizeof text, "%10s", kStemWhatName[stemWhat % kStemWhatCount]);
+            shown = text;
+            break;
+        case 2:
+            snprintf(text, sizeof text, "%10u", static_cast<unsigned>(kStemLengthMinutes[stemLength % kStemLengthCount]));
+            break;
+        case 3:
+            snprintf(text, sizeof text, "%10s", stemLabel(stemCursor, dubMix.on));
+            break;
+        default:
+            snprintf(text, sizeof text, "%10s", ((stemView.mask >> stemCursor) & 1u) ? "YES" : "NO");
+            break;
+    }
+    lcd_setMenuDataState(((field_ == 0) && stem_running()) ? RED : WHITE);
+    lcd.drawText(shown, kMenuDataTextSize, kMenuDataX[field_], kMenuDataY[field_]);
+    if (field_ == 3) {
+        // the layer's sound under its number
+        char box[kMenuTextBoxTextSize + 1];
+        snprintf(box, sizeof box, "%8.8s", (stemCursor < kStemLayers) ? stemView.names[stemCursor] : "");
+        lcd_setMenuTextState(YELLOW);
+        lcd.drawText(box, kMenuTextBoxTextSize, kMenuTextBoxX[3], kMenuTextBoxY[3]);
+    }
+}
+
+bool Controller::stem_monitorRow() {
+    /// @brief During a take, the monitor's second row (MEM on every page) shows the take: REC and its time, ARMED, SAVING, with
+    /// the buffer as its bar. False: no take, the row is MEM (drawn again when a take has just ended).
+    const uint8_t st = stemTake.state;
+    if (!stem_running()) {
+        if (stemMonitorKey != 0) {
+            stemMonitorKey = 0;
+            lcd.setBackColor(BLACK);
+            lcd.clearRect(kMonitorX, kMonitorMemTextY, kMonitorBarWidth, 9);
+            lcd.setFont(FONT_05x07);
+            lcd.setAlignment(LEFT);
+            lcd.setForeColor(GRAY_75);
+            lcd.drawText("MEM", 3, kMonitorX, kMonitorMemTextY);
+            monitorMemDrawn = 0xFFFFFFFFu;
+        }
+        return false;
+    }
+    const uint32_t fill = stemRingFill(stemPlan, stemJobsDone, stemProduced);
+    const uint32_t seconds = stemTake.frames / kStemRate;
+    const uint32_t key = 2u + ((static_cast<uint32_t>(st) << 24) | ((fill / 4u) << 16) | (seconds & 0xFFFFu));
+    if (key == stemMonitorKey) return true;
+    stemMonitorKey = key;
+    char t[12];
+    if ((st == STEM_REC) || (st == STEM_TAIL)) {
+        const unsigned m = static_cast<unsigned>(seconds / 60u), sec = static_cast<unsigned>(seconds % 60u);
+        snprintf(t, sizeof t, "REC %02u:%02u", (m > 99u) ? 99u : m, sec);  // a take is at most an hour (LENGTH)
+    } else {
+        snprintf(t, sizeof t, "%-9s", (st == STEM_ARMED) ? "ARMED" : ((st == STEM_PREPARE) ? "PREPARING" : "SAVING"));
+    }
+    lcd.setBackColor(BLACK);
+    lcd.setFont(FONT_05x07);
+    lcd.setAlignment(LEFT);
+    lcd.setForeColor(((st == STEM_REC) || (st == STEM_TAIL)) ? RED : YELLOW);
+    lcd.drawText(t, 9, kMonitorX, kMonitorMemTextY);
+    const uint16_t w = static_cast<uint16_t>((fill > 100u ? 100u : fill) * kMonitorBarWidth / 100u);
+    if (w > 0) {
+        lcd.setForeColor((fill >= 80u) ? RED : ((fill >= 50u) ? YELLOW : GREEN));
+        lcd.fillRect(kMonitorX, kMonitorMemBarY, w, kMonitorBarHeight);
+    }
+    if (w < kMonitorBarWidth) {
+        lcd.setForeColor(GRAY_35);
+        lcd.fillRect(kMonitorX + w, kMonitorMemBarY, kMonitorBarWidth - w, kMonitorBarHeight);
+    }
+    return true;
 }
 
 void Controller::stem_start() {
@@ -508,6 +684,10 @@ void Controller::stem_prepareStep() {
             stemCountN++;
         }
         stemFiles.count = stemCountN;
+        if (stemCountN == 0) {
+            fail("NOTHING TO RECORD - CHOOSE THE STREAMS OF CUSTOM");
+            return;
+        }
         if (!stem_planMemory()) {
             fail("NOT ENOUGH SAMPLE MEMORY FREE FOR THE BUFFERS");
             return;
@@ -548,8 +728,8 @@ void Controller::stem_prepareStep() {
             frames = stemFramesForSpace(freeBytes, stemCountN, cluster);
         }
         stemFeed();
-        const uint32_t hour = static_cast<uint32_t>(kStemMaxMinutes) * 60u * kStemRate;
-        if (frames > hour) frames = hour;
+        const uint32_t longest = static_cast<uint32_t>(kStemLengthMinutes[stemLength % kStemLengthCount]) * 60u * kStemRate;  // LENGTH
+        if (frames > longest) frames = longest;
         if (frames < static_cast<uint32_t>(kStemMinMinutes) * 60u * kStemRate) {
             stemStep = 1;  // the folder goes too
             stemFiles.count = 0;
@@ -581,6 +761,10 @@ void Controller::stem_prepareStep() {
     stemMixPeak = 0.0f;
     stemBlockIndex = stemMixIndex = 0;
     for (uint8_t i = 0; i < kSplitMaxSources; i++) stemCopy[i] = StemCopy();
+    for (uint8_t s = 0; s < kStemStreams; s++) {
+        stemPeakNow[s] = stemPeakTop[s] = 0.0f;
+        stemMeterDb[s] = -99.0f;
+    }
     stemTake.frames = 0;
     stemTake.stopAsked = false;
     stemTake.result = STEM_END_STOP;
@@ -719,11 +903,39 @@ void Controller::stem_fillView() {
         snprintf(progress, sizeof progress, "MAKING FILE %u OF %u", static_cast<unsigned>((stemStep <= stemCountN) ? stemStep : stemCountN), static_cast<unsigned>(stemCountN));
         v.note = progress;
     }
+    v.length = stemLength;
+    v.page = (ioPage == 1);
+    v.cursor = stemCursor;
+    for (uint8_t i = 0; i < kStemLayers; i++) {
+        char name[16];
+        layerShortName(i, name, sizeof name);
+        snprintf(v.names[i], sizeof v.names[i], "%.8s", name);
+        for (int8_t k = static_cast<int8_t>(strlen(v.names[i])) - 1; (k >= 0) && (v.names[i][k] == ' '); k--) v.names[i][k] = 0;
+    }
+    for (uint8_t s = 0; s < kStemStreams; s++) {
+        v.meterDb[s] = running ? stemMeterDb[s] : -99.0f;  // the bars live while a take runs; the numbers stay: the last take's loudest
+        v.topDb[s] = stemDb(stemPeakTop[s]);
+    }
+}
+
+void Controller::lcd_drawStemSettings() {
+    /// @brief A setting of the STEMS page changed: its fields and the screen's plan and streams drawn over themselves.
+    for (uint8_t f = 1; f <= kIoPage2LastTab; f++) lcd_drawStemPageData(f);
+    if ((menu != IO_MENU) || alertFlag || ((ioPage == 0) && (menuTab != kIoStemsTab))) return;
+    stem_fillView();
+    GsLcd g{lcd};
+    stemDrawTitle(g, stemView);
+    stemDrawPlan(g, stemView);
+    stemDrawGrid(g, stemView);
 }
 
 void Controller::lcd_drawIo_StemsData() {
-    /// @brief The STEMS field (8th of the I/O page, StemRecorder.h): WHAT, or the take's state and time.
+    /// @brief The STEMS field (8th of the I/O page, StemRecorder.h): WHAT, or the take's state and time; on the STEMS page, REC.
     if (menu != IO_MENU) return;
+    if (ioPage == 1) {
+        lcd_drawStemPageData(0);
+        return;
+    }
     stem_fillView();
     char buf[12];
     lcd_setMenuDataState(WHITE);
@@ -749,8 +961,14 @@ void Controller::lcd_refreshStemView() {
     if (!changed && (!stem_running() || ((now - stemDrawMs) < kMonitorPeriodMs))) return;
     stemDrawMs = now;
     if (alertFlag) return;  // the question stays on top; drawn when it closes
+    for (uint8_t s = 0; s < kStemStreams; s++) {
+        // the meters: the loudest since the last look, then falling
+        const float p = stemPeakNow[s];
+        stemPeakNow[s] = 0.0f;
+        stemMeterDb[s] = stemMeterFall(stemMeterDb[s], p);
+    }
     lcd_drawIo_StemsData();
-    if (menuTab != kIoStemsTab) {
+    if ((ioPage == 0) && (menuTab != kIoStemsTab)) {
         stemDrawnState = st;
         return;
     }
@@ -758,8 +976,12 @@ void Controller::lcd_refreshStemView() {
     GsLcd g{lcd};
     if (changed) {
         stemDraw(g, stemView);
+        if (ioPage == 1) {
+            for (uint8_t f = 1; f <= kIoPage2LastTab; f++) lcd_drawStemPageData(f);
+        }
     } else {
         stemDrawTake(g, stemView);
+        stemDrawMeters(g, stemView);
     }
     stemDrawnState = st;
 }

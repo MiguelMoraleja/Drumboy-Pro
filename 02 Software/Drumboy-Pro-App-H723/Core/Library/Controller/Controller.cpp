@@ -3,8 +3,9 @@
 
 #include <new>
 
-// Functions of the main loop that run once or at a key press (start-up, loading and saving a song or kit, an encoder step): built for size,
-// as FVSMALL in FxView.h, to leave the flash room for the stems (V1.26). None of them is on the audio path; nothing they compute is sound.
+// Functions of the main loop that run once or at a key press (start-up, loading and saving a song or kit, an encoder step) and the
+// largest drawings of the views (redrawn at most every 80 ms; the LCD's bus sets their pace): built for size, as FVSMALL in FxView.h,
+// to leave the flash room for the stems (V1.26). None of them is on the audio path; nothing they compute is sound.
 #define CTRL_COLD __attribute__((optimize("Os")))
 
 // An LFO's value now, 0..1 with 0.5 in the middle, as every reader of the LFOs takes it. INVERT turns the wave upside down
@@ -1894,6 +1895,8 @@ void Controller::keyboard_action() {
                             ledLayerSelectData = 0x03 << (selectedEncoderBank * 2);
                         } else if (preview_padReplay(layerNum)) {
                             // Browsing samples: the pad replays the preview, not the loaded sample.
+                        } else if (stem_padToggle(layerNum)) {
+                            // The STEMS page with CUSTOM and no take: the pad puts its layer in or out (the pad does not play).
                         } else if ((menu == SONG_MENU) && (songPage == 1)) {
                             // The PERFORM page: a pad toggles its layer's MUTE (the pad does not play the sound).
                             layer_performMute(layerNum, !layerLibrary[layerNum].mute);
@@ -2926,7 +2929,8 @@ void Controller::keyboard_action() {
                                 break;
 
                             case KEY_IO:
-                                if (!alertFlag) io_select();
+                                // I/O, then its second page STEMS (REC, WHAT, LENGTH, the streams), then back
+                                if (!alertFlag) (menu == IO_MENU) ? io_togglePage() : io_select();
                                 break;
 
                             case KEY_RHYTHM:
@@ -3679,6 +3683,7 @@ void Controller::encoder_update() {
             if ((menuSafe == SONG_MENU) && (songPage == 1)) enc.function = kPerfFunction[i];
             if ((menuSafe == REVERB_MENU) && (reverbPage == 1)) enc.function = kReverbPage2Function[i];
             if ((menuSafe == RHYTHM_MENU) && (rhythmPage == 1)) enc.function = kRhythmPage2Function[i];
+            if ((menuSafe == IO_MENU) && (ioPage == 1)) enc.function = kIoPage2Function[i];
         }
 
         // 2. COUNTER STATE RESET
@@ -3984,7 +3989,15 @@ CTRL_COLD void Controller::encoder_incValue(uint8_t encoderNum_) {
             break;
 
         case ENC_IO_STEMS:
-            stem_turn(1);
+            io_togglePage();  // the STEMS page
+            break;
+
+        case ENC_STEMS_REC:
+        case ENC_STEMS_WHAT:
+        case ENC_STEMS_LENGTH:
+        case ENC_STEMS_STREAM:
+        case ENC_STEMS_IN:
+            stem_pageStep(encoder[encoderNum_].function, true);
             break;
 
             // Metronome functions
@@ -4734,7 +4747,15 @@ CTRL_COLD void Controller::encoder_decValue(uint8_t encoderNum_) {
             break;
 
         case ENC_IO_STEMS:
-            stem_turn(-1);
+            io_togglePage();  // the STEMS page
+            break;
+
+        case ENC_STEMS_REC:
+        case ENC_STEMS_WHAT:
+        case ENC_STEMS_LENGTH:
+        case ENC_STEMS_STREAM:
+        case ENC_STEMS_IN:
+            stem_pageStep(encoder[encoderNum_].function, false);
             break;
 
         case ENC_IO_MIDIIN:
@@ -10373,7 +10394,7 @@ void Controller::lcd_drawGlobalMenuFunction(uint8_t encoderNum_) {
     }
 }
 
-void Controller::lcd_drawGlobalMenuData(uint8_t encoderNum_) {
+CTRL_COLD void Controller::lcd_drawGlobalMenuData(uint8_t encoderNum_) {
     /// @brief Draws global-menu data value for selected encoder slot.
 
     char textData[kMenuDataTextSize + 12];  // formatted values; outlives the switch below (textPtr may point here)
@@ -11939,6 +11960,10 @@ void Controller::lcd_drawMetro_VolumeData() {
 
 void Controller::lcd_drawIoMenu() {
     /// @brief Draws I/O menu layout and sync/MIDI values.
+    if (ioPage == 1) {
+        lcd_drawIoPage2();
+        return;
+    }
 
     // 1. MENU ICON DRAW
     // Draw I/O menu icon area.
@@ -11960,6 +11985,13 @@ void Controller::lcd_drawIoMenu() {
     lcd.drawText("IN TONE   ", kMenuHeaderTextSize, kMenuHeaderX[5], kMenuHeaderY[5]);
     lcd.drawText("SD TEST   ", kMenuHeaderTextSize, kMenuHeaderX[kIoSdTestTab], kMenuHeaderY[kIoSdTestTab]);
     lcd.drawText("STEMS     ", kMenuHeaderTextSize, kMenuHeaderX[kIoStemsTab], kMenuHeaderY[kIoStemsTab]);
+    // what the STEMS page leaves: its signs and the stream's name
+    lcd_setMenuSignState(CYAN);
+    for (uint8_t f = 2; f < 8; f++) {
+        if ((f != 4) && (f != 5)) lcd.drawText("   ", kMenuSignTextSize, kMenuSignBoxX[f], kMenuSignBoxY[f]);
+    }
+    lcd_setMenuTextState(BLACK);
+    for (uint8_t f = 0; f < 8; f++) lcd.drawText("        ", kMenuTextBoxTextSize, kMenuTextBoxX[f], kMenuTextBoxY[f]);
 
     // 4. DATA DRAW
     // Draw current sync/MIDI values. Sign boxes 0 and 1 are managed by SyncInPpqnData/SyncOutPpqnData.
@@ -17327,6 +17359,7 @@ void Controller::io_select() {
         preMenuTab = menuTab;
         menuTab = 0;
         menu = IO_MENU;
+        ioPage = 0;  // the first page; the I/O key tapped again is STEMS
 
         // 2. CONTEXT CLEANUP
         // Clear layer/LFO selection artifacts from previously active menu.
@@ -17365,9 +17398,10 @@ void Controller::io_menuRight() {
     // 1. TAB STATE UPDATE
     // Advance tab index and wrap to first tab at upper boundary.
     preMenuTab = menuTab;
-    menuTab = (menuTab < kIoLastTab) ? (menuTab + 1) : kMinMenu4Tab;
+    const uint8_t lastTab = (ioPage == 1) ? kIoPage2LastTab : kIoLastTab;
+    menuTab = (menuTab < lastTab) ? (menuTab + 1) : kMinMenu4Tab;
     // SD TEST and STEMS both show a screen in the lanes: going from one to the other draws the other
-    if ((preMenuTab >= kIoSdTestTab) && (menuTab >= kIoSdTestTab)) laneViewShown = INIT_MENU;
+    if ((ioPage == 0) && (preMenuTab >= kIoSdTestTab) && (menuTab >= kIoSdTestTab)) laneViewShown = INIT_MENU;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -17380,9 +17414,9 @@ void Controller::io_menuLeft() {
     // 1. TAB STATE UPDATE
     // Decrement tab index and wrap to last tab at lower boundary.
     preMenuTab = menuTab;
-    menuTab = (menuTab > kMinMenu4Tab) ? (menuTab - 1) : kIoLastTab;
+    menuTab = (menuTab > kMinMenu4Tab) ? (menuTab - 1) : ((ioPage == 1) ? kIoPage2LastTab : kIoLastTab);
     // SD TEST and STEMS both show a screen in the lanes: going from one to the other draws the other
-    if ((preMenuTab >= kIoSdTestTab) && (menuTab >= kIoSdTestTab)) laneViewShown = INIT_MENU;
+    if ((ioPage == 0) && (preMenuTab >= kIoSdTestTab) && (menuTab >= kIoSdTestTab)) laneViewShown = INIT_MENU;
 
     // 2. UI TRANSITION
     // Trigger selection transition animation for tab change.
@@ -17392,6 +17426,10 @@ void Controller::io_menuLeft() {
 void Controller::io_menuUp() {
     /// @brief Increments the parameter mapped to active I/O tab.
     /// For MIDI tabs (2/3): ADD held → channel up; plain → mode up (wraps).
+    if (ioPage == 1) {
+        stem_pageStep(kIoPage2Function[(menuTab < 8) ? menuTab : 0], true);
+        return;
+    }
 
     // 1. TAB-BASED PARAMETER DISPATCH
     switch (menuTab) {
@@ -17466,7 +17504,7 @@ void Controller::io_menuUp() {
             break;
 
         case kIoStemsTab:
-            stem_turn(1);
+            io_togglePage();  // the STEMS page
             break;
     }
 }
@@ -17477,6 +17515,10 @@ void Controller::io_menuDown() {
     /// For MIDI tabs (2/3): ADD held → channel down; plain → mode down (wraps).
 
     // 1. TAB-BASED PARAMETER DISPATCH
+    if (ioPage == 1) {
+        stem_pageStep(kIoPage2Function[(menuTab < 8) ? menuTab : 0], false);
+        return;
+    }
     switch (menuTab) {
         case 0:
             if (keyboard.shiftKeyPress) {
@@ -17547,7 +17589,7 @@ void Controller::io_menuDown() {
             break;
 
         case kIoStemsTab:
-            stem_turn(-1);
+            io_togglePage();  // the STEMS page
             break;
     }
 }
@@ -24468,7 +24510,7 @@ bool Controller::laneViewHidden() const {
            (((menu == FILE_MENU) || (menu == DRUMKIT_MENU)) && (menuTab > 0)) ||  // the load, save and clear tabs show the slots
            ((menu == RHYTHM_MENU) && (menuTab >= 3)) ||                            // the QUANTIZE and STRENGTH fields show the grids
            ((menu == IO_MENU) && (menuTab == kIoSdTestTab)) ||                     // the SD TEST field shows its screen
-           ((menu == IO_MENU) && (menuTab == kIoStemsTab)) ||                      // and the STEMS field its own
+           ((menu == IO_MENU) && ((menuTab == kIoStemsTab) || (ioPage == 1))) ||   // and the STEMS field and page their own
            (fxViewNode() >= 0);                                                    // REVERB, and an EFFECT page while it is a DELAY (FxScreens.h)
 }
 
@@ -24549,7 +24591,7 @@ void Controller::lcd_drawLaneViewData() {
             lcd_drawQuantizeViewData();
             break;
         case IO_MENU:
-            if (menuTab == kIoStemsTab) {
+            if ((menuTab == kIoStemsTab) || (ioPage == 1)) {
                 lcd_drawStemViewData();
             } else {
                 lcd_drawSdTestViewData();
@@ -24766,7 +24808,7 @@ uint32_t Controller::songThumbState(uint8_t bank_, uint8_t color_) const {
     return (h == 0) ? 1 : h;
 }
 
-void Controller::lcd_drawSongViewData() {
+CTRL_COLD void Controller::lcd_drawSongViewData() {
     /// @brief Redraws the SONG view: the chain as boxes (each as wide as its repeats, the selected
     /// step in cyan), the status line, and the five banks as thumbnails of their ten lanes.
     songPlayShown = 0;
@@ -26459,7 +26501,7 @@ uint32_t Controller::lfoViewState() const {
     return h | 1u;
 }
 
-void Controller::lcd_drawLfoViewData() {
+CTRL_COLD void Controller::lcd_drawLfoViewData() {
     /// @brief The LFO overview from nothing: the ten rows, the selected LFO's title, wave and the list of what it moves.
     lfoViewStateDrawn = lfoViewState();
     if (selectedLfoNum < 0) return;
@@ -26745,7 +26787,7 @@ uint32_t Controller::perfViewState() const {
     return h | 1u;
 }
 
-void Controller::lcd_drawPerformViewData() {
+CTRL_COLD void Controller::lcd_drawPerformViewData() {
     /// @brief The PERFORM view: from nothing when it opens, then only the parts whose numbers changed.
     perfViewStateDrawn = perfViewState();
     GsLcd g{lcd};
@@ -26895,7 +26937,7 @@ void Controller::lcd_drawNoteViewBeat(uint8_t beatNum_, bool selected_) {
     }
 }
 
-void Controller::lcd_drawNoteViewData() {
+CTRL_COLD void Controller::lcd_drawNoteViewData() {
     /// @brief Redraws the step edit screen of the selected layer and bank: the beats across the full
     /// width with their velocity and chance. When only a few beats changed (a knob turn, another beat
     /// selected) just their columns are drawn again; a new layer, bank or beat count draws it all.
@@ -28068,7 +28110,7 @@ void Controller::lcd_drawEuclid_Data() {
     }
 }
 
-void Controller::lcd_drawEuclidOverview() {
+CTRL_COLD void Controller::lcd_drawEuclidOverview() {
     /// @brief Draws the pattern (x = hit) in the top-right area, with what the layer holds now.
 
     // Same area and 7x9 font as the ROUTING overview: 36 characters x 5 lines.
@@ -30033,6 +30075,7 @@ void Controller::lcd_drawMonitor() {
         lcd.drawText("MEM", 3, kMonitorX, kMonitorMemTextY);
         monitorCpuDrawn = 0xFFFFFFFFu;
         monitorMemDrawn = 0xFFFFFFFFu;
+        stemMonitorKey = (stemMonitorKey != 0) ? 1u : 0u;  // a take's row is drawn again too
     }
 
     // 2. CPU
@@ -30050,7 +30093,7 @@ void Controller::lcd_drawMonitor() {
     for (uint8_t i = 0; i < kSampleSectorLibrarySize; i++) {
         if (sampleSectorLibrary[i].active) poolUsed += sampleSectorLibrary[i].bytes;
     }
-    lcd_drawMonitorBar(kMonitorMemTextY, kMonitorMemBarY, samplePoolPermille(poolUsed, kSamplePoolBytes), monitorMemDrawn);
+    if (!stem_monitorRow()) lcd_drawMonitorBar(kMonitorMemTextY, kMonitorMemBarY, samplePoolPermille(poolUsed, kSamplePoolBytes), monitorMemDrawn);  // during a take: REC and its time
 
 #ifdef DSP_PROFILE
     // 4. MEASUREMENT BUILD (make PROFILE=1): the figures as text, and the I2S error counts.

@@ -1405,7 +1405,12 @@ typedef enum {
     ENC_GROOVE_LOOPEND                              = 0xB8,
     ENC_GROOVE_LAYER                                = 0xB9,  // ... the layer whose HUMANIZE is shown ...
     ENC_GROOVE_HUMANIZE                             = 0xBA,  // ... and its HUMANIZE, 0 to 100 % of 25 ms
-    ENC_IO_STEMS                                    = 0xBB,  // I/O page: STEMS (StemRecorder.h, V1.26): turning it asks to record (or to stop), SHIFT + turn: WHAT
+    ENC_IO_STEMS                                    = 0xBB,  // I/O page: STEMS (StemRecorder.h, V1.26): shows the take; turning it opens the STEMS page
+    ENC_STEMS_REC                                   = 0xBC,  // the STEMS page (the I/O key tapped again): REC, record (ADD confirms) or stop ...
+    ENC_STEMS_WHAT                                  = 0xBD,  // ... WHAT: PLAYED, ALL, MIX ONLY, CUSTOM ...
+    ENC_STEMS_LENGTH                                = 0xBE,  // ... LENGTH: 5 to 60 minutes ...
+    ENC_STEMS_STREAM                                = 0xBF,  // ... STREAM: one of the 17 streams ...
+    ENC_STEMS_IN                                    = 0xC0,  // ... and IN: whether CUSTOM records it
 
     kEncoderFuncCount                                        // table size check
 } EncoderFunc;
@@ -1488,6 +1493,9 @@ const uint8_t kReverbPage2LowCut = 5;    // the field of LOW CUT on REVERB page 
 const uint8_t kReverbPage2LastTab = 5;
 // RHYTHM page 2, GROOVE (the RHYTHM key tapped again, Groove.h): SWING and its grid, the loop, then HUMANIZE of one layer.
 const EncoderFunc kRhythmPage2Function[8] = {ENC_GROOVE_SWING, ENC_GROOVE_GRID, ENC_GROOVE_LOOPSTART, ENC_GROOVE_LOOPEND, ENC_GROOVE_LAYER, ENC_GROOVE_HUMANIZE, ENC_FNC_NONE, ENC_FNC_NONE};
+// I/O page 2, STEMS (the I/O key tapped again, StemRecorder.h): REC, WHAT, LENGTH, then the stream CUSTOM sets and whether it is IN.
+const EncoderFunc kIoPage2Function[8] = {ENC_STEMS_REC, ENC_STEMS_WHAT, ENC_STEMS_LENGTH, ENC_STEMS_STREAM, ENC_STEMS_IN, ENC_FNC_NONE, ENC_FNC_NONE, ENC_FNC_NONE};
+const uint8_t kIoPage2LastTab = 4;
 const uint8_t kRhythmPage2LastTab = 5;
 
 struct EncoderFuncData {
@@ -1716,7 +1724,12 @@ const EncoderFuncData kEncoderFuncDataLibrary[] = {
     {ENC_GROOVE_LOOPEND,      ENC_RES_S, "LOOP END  ", "RHY   ", "BAR", false},
     {ENC_GROOVE_LAYER,        ENC_RES_S, "LAYER     ", "RHY   ", "   ", false},
     {ENC_GROOVE_HUMANIZE,     ENC_RES_M, "HUMANIZE  ", "RHY   ", "  %", false},
-    {ENC_IO_STEMS,            ENC_RES_S, "STEMS     ", "I/O   ", "   ", false}
+    {ENC_IO_STEMS,            ENC_RES_S, "STEMS     ", "I/O   ", "   ", false},
+    {ENC_STEMS_REC,           ENC_RES_S, "REC       ", "STEMS ", "   ", false},
+    {ENC_STEMS_WHAT,          ENC_RES_S, "WHAT      ", "STEMS ", "   ", false},
+    {ENC_STEMS_LENGTH,        ENC_RES_S, "LENGTH    ", "STEMS ", "MIN", false},
+    {ENC_STEMS_STREAM,        ENC_RES_S, "STREAM    ", "STEMS ", "   ", false},
+    {ENC_STEMS_IN,            ENC_RES_S, "IN        ", "STEMS ", "   ", false}
 };
 
 static_assert(sizeof(kEncoderFuncDataLibrary) / sizeof(kEncoderFuncDataLibrary[0]) == kEncoderFuncCount, "kEncoderFuncDataLibrary is indexed by EncoderFunc: one entry per value");

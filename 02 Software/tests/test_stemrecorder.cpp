@@ -145,6 +145,8 @@ static void testStreams() {
     CHECK(m == (0x0205u | (1u << STEM_REV) | (1u << STEM_MIX)), "PLAYED %05x", m);
     CHECK(stemCount(m) == 5, "five");
     CHECK(stemStreamsFor(STEM_WHAT_MIX, s) == (1u << STEM_MIX), "MIX ONLY");
+    CHECK(stemStreamsFor(STEM_WHAT_CUSTOM, s, (1u << 2) | (1u << STEM_REV) | 0xFFF00000u) == ((1u << 2) | (1u << STEM_REV)), "CUSTOM: the chosen streams, nothing past MIX");
+    CHECK(stemStreamsFor(STEM_WHAT_CUSTOM, s) == 0, "CUSTOM with nothing chosen records nothing");
     CHECK(stemCount(stemStreamsFor(STEM_WHAT_ALL, s)) == kStemStreams, "ALL");
 }
 
@@ -355,6 +357,25 @@ static void testScreens() {
     cases.push_back({"stems_tail", v});
     v.state = STEM_FINISH;
     cases.push_back({"stems_saving", v});
+    // the STEMS page: CUSTOM with the cursor, the layers' names and live meters at every level
+    {
+        StemView p = v;
+        p.page = true;
+        p.state = STEM_REC;
+        p.what = STEM_WHAT_CUSTOM;
+        p.mask = (1u << 0) | (1u << 3) | (1u << 9) | (1u << STEM_FX1) | (1u << STEM_REV) | (1u << STEM_MIX);
+        const char* names[kStemLayers] = {"KICK", "SNARE", "HATCLOSE", "BIGBASSLINE", "", "RIM", "CLAP", "TOM", "PERC", "VOX"};
+        for (uint8_t i = 0; i < kStemLayers; i++) snprintf(p.names[i], sizeof p.names[i], "%.8s", names[i]);
+        const float levels[kStemStreams] = {-3, -99, -12, 2.5f, -40, -59, -61, -6.5f, 0, 6, 12, -20, -1, -30, -8, -70, -0.4f};
+        for (uint8_t s = 0; s < kStemStreams; s++) p.meterDb[s] = p.topDb[s] = levels[s];
+        for (uint8_t c = 0; c < kStemStreams; c += 4) {
+            p.cursor = c;
+            cases.push_back({"stems_page", p});
+        }
+        p.state = STEM_OFF;
+        p.cursor = STEM_MIX;
+        cases.push_back({"stems_page_idle", p});
+    }
     for (uint8_t r = STEM_END_STOP; r <= STEM_END_CANCEL; r++) {
         StemView d = v;
         d.state = STEM_DONE;
@@ -369,11 +390,12 @@ static void testScreens() {
         stemDraw(lcd, c.v);
         checkScreen(lcd, c.name);
         CHECK(hasText(lcd, "STEMS"), "%s: the title", c.name);
-        if (c.v.state == STEM_REC) {
+        if ((c.v.state == STEM_REC) && !c.v.page) {
             CHECK(hasText(lcd, "1:02:05") && hasText(lcd, " 34%") && hasText(lcd, "T123_128BPM"), "%s: the take's time, buffer and folder", c.name);
             CHECK(hasText(lcd, "ECHO") && hasText(lcd, "17 FILES") && hasText(lcd, "NEEDS 6.0 MB/S"), "%s: DUB names FX1 ECHO, ALL is 17 files at 6 MB/s", c.name);
         }
         if (c.v.hasLast) CHECK(hasText(lcd, stemResultText(c.v.result)), "%s: how the last take ended", c.name);
+        if (c.v.page) CHECK(hasText(lcd, "L04 BIGBASSL") && hasText(lcd, "  +3") && hasText(lcd, "REC: RECORD"), "%s: names cut to 8, the take's loudest, the page's help", c.name);
         std::string file = std::string(c.name) + ((c.v.state == STEM_DONE) ? std::to_string(c.v.result) : std::string());
         lcd.dump(file.c_str());
     }
@@ -390,6 +412,42 @@ static void testScreens() {
     for (int y = kGsAreaY; y < kGsAreaY + kGsAreaH; y++)
         for (int x = kGsAreaX; x < kGsAreaX + kGsAreaW; x++) differ += (over.pixels[y * FakeLcd::W + x] != fresh.pixels[y * FakeLcd::W + x]) ? 1 : 0;
     CHECK(differ == 0, "the take's line drawn over itself: %d pixels differ from a fresh draw", differ);
+    // the meters likewise
+    {
+        StemView m1 = a, m2 = a;
+        m1.page = m2.page = true;
+        m1.mask = m2.mask = (1u << kStemStreams) - 1u;
+        for (uint8_t s = 0; s < kStemStreams; s++) {
+            m1.meterDb[s] = m1.topDb[s] = 6.0f - s * 4.0f;
+            m2.meterDb[s] = m2.topDb[s] = -66.0f + s * 4.0f;
+        }
+        FakeLcd o2, f2;
+        stemDraw(o2, m1);
+        stemDrawMeters(o2, m2);
+        stemDraw(f2, m2);
+        int d2 = 0;
+        for (int y = kGsAreaY; y < kGsAreaY + kGsAreaH; y++)
+            for (int x = kGsAreaX; x < kGsAreaX + kGsAreaW; x++) d2 += (o2.pixels[y * FakeLcd::W + x] != f2.pixels[y * FakeLcd::W + x]) ? 1 : 0;
+        CHECK(d2 == 0, "the meters drawn over themselves: %d pixels differ from a fresh draw", d2);
+        // a cursor moved by drawing the two rows again
+        FakeLcd o3, f3;
+        m2.cursor = 2;
+        stemDraw(o3, m2);
+        m2.cursor = 13;
+        stemDrawCell(o3, m2, 2);
+        stemDrawCell(o3, m2, 13);
+        stemDraw(f3, m2);
+        int d3 = 0;
+        for (int y = kGsAreaY; y < kGsAreaY + kGsAreaH; y++)
+            for (int x = kGsAreaX; x < kGsAreaX + kGsAreaW; x++) d3 += (o3.pixels[y * FakeLcd::W + x] != f3.pixels[y * FakeLcd::W + x]) ? 1 : 0;
+        CHECK(d3 == 0, "the cursor moved: %d pixels differ from a fresh draw", d3);
+    }
+    // the meter's scale and fall
+    CHECK(stemMeterWidth(-99.0f, 260) == 0 && stemMeterWidth(-60.0f, 260) == 0 && stemMeterWidth(6.0f, 260) == 260 && stemMeterWidth(20.0f, 260) == 260, "meter ends");
+    CHECK(stemMeterWidth(-27.0f, 260) == 130, "meter middle %u", stemMeterWidth(-27.0f, 260));
+    CHECK(std::fabs(stemMeterFall(-99.0f, 1.0f)) < 0.01f, "a full-scale peak shows 0 dB at once");
+    CHECK(std::fabs(stemMeterFall(0.0f, 0.0f) + 6.0f) < 0.01f, "silence: falls 6 dB per drawing");
+    CHECK(stemMeterFall(-98.0f, 0.0f) == -99.0f, "and stops at the floor");
     // the field
     char buf[12];
     StemView f;
@@ -397,6 +455,11 @@ static void testScreens() {
     f.state = STEM_REC;
     f.frames = 44100u * 83u;
     CHECK(!strcmp(stemFieldText(f, buf), "     01:23"), "field recording '%s'", stemFieldText(f, buf));
+    CHECK(!strcmp(stemRecText(f, buf), "     01:23"), "REC recording");
+    f.state = STEM_DONE;
+    CHECK(!strcmp(stemRecText(f, buf), "       OFF"), "REC idle");
+    f.what = STEM_WHAT_CUSTOM;
+    CHECK(!strcmp(stemFieldText(f, buf), "    CUSTOM"), "field CUSTOM");
     for (uint8_t st = STEM_OFF; st <= STEM_DONE; st++) {
         f.state = st;
         CHECK(strlen(stemFieldText(f, buf)) == 10, "field text of state %u is 10 characters", st);

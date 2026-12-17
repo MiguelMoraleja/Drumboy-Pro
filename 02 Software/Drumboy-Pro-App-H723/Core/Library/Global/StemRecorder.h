@@ -19,6 +19,7 @@
 //
 // Hardware-free (02 Software/tests/test_stemrecorder.cpp).
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,14 +51,19 @@ enum : uint8_t {
     STEM_WHAT_PLAYED = 0,  // layers with a sample, the line-in in DUB mode, the click if on, returns of effects that are on, the hiss if on, the mix
     STEM_WHAT_ALL = 1,     // every stream
     STEM_WHAT_MIX = 2,     // the mix alone
+    STEM_WHAT_CUSTOM = 3,  // the streams chosen on the STEMS page (STREAM and IN, or a pad for its layer)
 };
-const uint8_t kStemWhatCount = 3;
-const char* const kStemWhatName[kStemWhatCount] = {"PLAYED", "ALL", "MIX ONLY"};
+const uint8_t kStemWhatCount = 4;
+const char* const kStemWhatName[kStemWhatCount] = {"PLAYED", "ALL", "MIX ONLY", "CUSTOM"};
 
 // The longest take: the files are made this long at the start (or as long as the card's free space allows, at least
 // kStemMinMinutes), then cut to what was recorded.
 const uint8_t kStemMaxMinutes = 60;
 const uint8_t kStemMinMinutes = 5;
+// LENGTH of the page: the longest take asked for (less to make at the start, less of the card taken).
+const uint8_t kStemLengthCount = 5;
+const uint8_t kStemLengthMinutes[kStemLengthCount] = {5, 10, 20, 30, 60};
+const uint8_t kStemLengthDefault = 4;
 
 // ---- the WAV header -------------------------------------------------------------------------------------------------
 // RIFF, fmt (IEEE float, 2 channels, 32 bits), fact, JUNK up to kStemDataOffset, data. out_ gets the first 512 bytes
@@ -191,10 +197,11 @@ struct StemSources {
     bool hiss;             // the hiss bed is on
 };
 
-// The streams a take records (bit per stream), for WHAT what_.
-inline uint32_t stemStreamsFor(uint8_t what_, const StemSources& s_) {
+// The streams a take records (bit per stream), for WHAT what_ (custom_: the streams chosen for CUSTOM).
+inline uint32_t stemStreamsFor(uint8_t what_, const StemSources& s_, uint32_t custom_ = 0) {
     if (what_ == STEM_WHAT_MIX) return 1u << STEM_MIX;
     if (what_ == STEM_WHAT_ALL) return (1u << kStemStreams) - 1u;
+    if (what_ == STEM_WHAT_CUSTOM) return custom_ & ((1u << kStemStreams) - 1u);
     uint32_t m = (s_.layerLoaded & ((1u << kStemLayers) - 1u)) | (1u << STEM_MIX);
     if (s_.lineIn) m |= 1u << STEM_LINE;
     if (s_.click) m |= 1u << STEM_CLICK;
@@ -532,7 +539,34 @@ struct StemView {
     bool hasLast = false;         // a take ended since start-up: its result
     uint32_t lastFrames = 0;
     uint8_t lastFiles = 0;
+    uint8_t length = kStemLengthDefault;  // LENGTH (index of kStemLengthMinutes)
+    bool page = false;            // shown on the STEMS page (the cursor and its help), not under the I/O page's field
+    uint8_t cursor = 0;           // STREAM: the stream IN sets
+    char names[kStemLayers][9] = {{0}};  // the layers' sounds, short
+    float meterDb[kStemStreams];  // each stream's level now (dBFS, falling), while a take runs
+    float topDb[kStemStreams];    // and the loudest of the take (or the last take)
+    StemView() {
+        for (uint8_t s = 0; s < kStemStreams; s++) meterDb[s] = topDb[s] = -99.0f;
+    }
 };
+
+// ---- the meters -------------------------------------------------------------------------------------------------------
+const float kStemMeterFloorDb = -60.0f, kStemMeterTopDb = 6.0f;
+inline float stemDb(float peak_) { return (peak_ > 1.0e-6f) ? 20.0f * log10f(peak_) : -99.0f; }
+// A meter drawn four times a second: rises to a new peak at once, falls 6 dB per drawing (24 dB a second) otherwise.
+inline float stemMeterFall(float shownDb_, float peak_) {
+    const float db = stemDb(peak_), fallen = shownDb_ - 6.0f;
+    float v = (db > fallen) ? db : fallen;
+    if (v < -99.0f) v = -99.0f;
+    if (v > 24.0f) v = 24.0f;
+    return v;
+}
+// The lit width of a meter w_ pixels wide: -60 dBFS to +6 dBFS.
+inline uint16_t stemMeterWidth(float db_, uint16_t w_) {
+    if (!(db_ > kStemMeterFloorDb)) return 0;
+    if (db_ >= kStemMeterTopDb) return w_;
+    return static_cast<uint16_t>((db_ - kStemMeterFloorDb) / (kStemMeterTopDb - kStemMeterFloorDb) * static_cast<float>(w_));
+}
 
 // The data rate a set of streams needs, MB/s x 100 (as the SD TEST measures: 10^6 bytes).
 inline uint32_t stemRate100(uint32_t mask_) { return (stemCount(mask_) * kStemBytesPerSecond + 5000u) / 10000u; }
@@ -569,8 +603,14 @@ STEMSMALL inline const char* stemFieldText(const StemView& v_, char* buf_) {
         case STEM_FINISH: return "    SAVING";
         default: break;
     }
-    static const char* const what[kStemWhatCount] = {"    PLAYED", "       ALL", "  MIX ONLY"};
+    static const char* const what[kStemWhatCount] = {"    PLAYED", "       ALL", "  MIX ONLY", "    CUSTOM"};
     return what[v_.what % kStemWhatCount];
+}
+
+// The STEMS page's REC field: OFF, or the take's state and time (10 characters).
+STEMSMALL inline const char* stemRecText(const StemView& v_, char* buf_) {
+    if ((v_.state == STEM_OFF) || (v_.state == STEM_DONE)) return "       OFF";
+    return stemFieldText(v_, buf_);
 }
 
 // How a take ended, for the screen and the message.

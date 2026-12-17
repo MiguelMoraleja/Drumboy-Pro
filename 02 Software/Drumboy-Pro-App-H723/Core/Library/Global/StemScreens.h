@@ -1,5 +1,6 @@
-// The STEMS screen (V1.26, backlog 79): what StemRecorder.h holds, put on the lane area of the I/O page while its STEMS
-// field is selected: what the next take records and needs, the take while it runs, how the last one ended.
+// The STEMS screen (V1.26, backlog 79): what StemRecorder.h holds, put on the lane area of the STEMS page (the I/O key
+// tapped again) and under the I/O page's STEMS field: what the next take records and needs, every stream with its level
+// meter while a take runs, the take's time and buffer, how the last one ended.
 // Header-only and templated on the LCD like the other screens (test: 02 Software/tests, test_stemrecorder).
 // Texts use only the characters of the firmware's font.
 #ifndef __STEMSCREENS_H
@@ -14,10 +15,13 @@
 
 const uint16_t kStemRed = 0xF800;
 const uint16_t kStemLeftX = 30;
-const uint16_t kStemTitleY = 138, kStemLine1Y = 164, kStemLine2Y = 182, kStemLine3Y = 200;
-const uint16_t kStemChipsY = 226, kStemChipW = 52, kStemChipH = 18;
-const uint16_t kStemTakeY = 262, kStemBarX = 30, kStemBarY = 284, kStemBarW = 870, kStemBarH = 8;
-const uint16_t kStemLastY = 306, kStemHelpY = 386, kStemHelp2Y = 400, kStemHelp3Y = 414;
+const uint16_t kStemTitleY = 138, kStemLine1Y = 162, kStemLine2Y = 180;
+// the streams: two columns, L01 to L09 on the left, L10 to MIX on the right
+const uint16_t kStemGridY = 204, kStemRowH = 19, kStemRows = 9;
+const uint16_t kStemColX[2] = {30, 485};
+const uint16_t kStemMeterDx = 116, kStemMeterW = 260, kStemMeterH = 7, kStemNumDx = 384;
+const uint16_t kStemTakeY = 376, kStemBarX = 30, kStemBarY = 390, kStemBarW = 870, kStemBarH = 6;
+const uint16_t kStemLastY = 401, kStemHelpY = 418, kStemHelp2Y = 429;
 
 inline bool stemRunning(uint8_t s_) { return (s_ != STEM_OFF) && (s_ != STEM_DONE); }
 
@@ -33,7 +37,7 @@ STEMSMALL inline void stemDrawTitle(G& g, const StemView& v_) {
     gsDraw(g, "STEMS", kStemLeftX, kStemTitleY);
     g.setFont(GS_FONT_07x09);
     g.setAlignment(GS_RIGHT);
-    const char* state = "READY - HOLD ADD AND TURN STEMS TO RECORD";
+    const char* state = v_.page ? "READY - TURN REC TO RECORD" : "READY - TAP I/O AGAIN FOR THE STEMS PAGE";
     uint16_t color = kGsGray50;
     switch (v_.state) {
         case STEM_PREPARE: state = v_.note ? v_.note : "MAKING THE FILES", color = kGsYellow; break;
@@ -55,15 +59,14 @@ template <class G>
 STEMSMALL inline void stemDrawPlan(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.setForeColor(kGsBlack);
-    g.fillRect(24, kStemLine1Y, 902, static_cast<uint32_t>(kStemChipsY + kStemChipH + 4 - kStemLine1Y));
+    g.fillRect(24, kStemLine1Y, 902, static_cast<uint32_t>(kStemLine2Y + 12 - kStemLine1Y));
     g.setFont(GS_FONT_07x09);
     g.setAlignment(GS_LEFT);
-    char t[96], a[16], b[16];
+    char t[112], a[16], b[16];
     const uint8_t n = stemCount(v_.mask);
-    if (v_.maxMinutes > 0)
-        snprintf(t, sizeof t, "WHAT: %s   %u FILES   UP TO %u MIN", kStemWhatName[v_.what % kStemWhatCount], static_cast<unsigned>(n), static_cast<unsigned>(v_.maxMinutes));
-    else
-        snprintf(t, sizeof t, "WHAT: %s   %u FILES", kStemWhatName[v_.what % kStemWhatCount], static_cast<unsigned>(n));
+    const unsigned minutes = (v_.maxMinutes > 0) ? static_cast<unsigned>(v_.maxMinutes) : kStemLengthMinutes[v_.length % kStemLengthCount];
+    snprintf(t, sizeof t, "WHAT: %s   %u FILES   UP TO %u MIN   32-BIT FLOAT WAV, STEREO, 44.1 KHZ", kStemWhatName[v_.what % kStemWhatCount], static_cast<unsigned>(n),
+             minutes);
     g.setForeColor(kGsWhite);
     gsDraw(g, t, kStemLeftX, kStemLine1Y);
     const uint32_t need = stemRate100(v_.mask);
@@ -77,20 +80,73 @@ STEMSMALL inline void stemDrawPlan(G& g, const StemView& v_) {
         g.setForeColor(kGsGray75);
     }
     gsDraw(g, t, kStemLeftX, kStemLine2Y);
-    g.setForeColor(kGsGray75);
-    gsDraw(g, "32-BIT FLOAT WAV, STEREO, 44.1 KHZ, IN STEMS/ ON THE CARD", kStemLeftX, kStemLine3Y);
-    // a chip per stream: recorded white on gray, left out dark
-    g.setAlignment(GS_CENTER);
-    for (uint8_t s = 0; s < kStemStreams; s++) {
-        const uint16_t x = static_cast<uint16_t>(kStemLeftX + s * kStemChipW);
-        const bool on = (v_.mask >> s) & 1u;
-        g.setForeColor(on ? kGsGray50 : kGsGray25);
-        g.drawRect(x, kStemChipsY, kStemChipW - 4, kStemChipH);
-        g.setForeColor(on ? kGsWhite : kGsGray50);
-        g.setFont(GS_FONT_05x07);
-        gsDraw(g, stemLabel(s, v_.dub), static_cast<uint16_t>(x + (kStemChipW - 4) / 2), static_cast<uint16_t>(kStemChipsY + 6));
+}
+
+// Where stream s_ sits: its column's left edge and its row's top.
+inline uint16_t stemCellX(uint8_t s_) { return kStemColX[(s_ < kStemRows) ? 0 : 1]; }
+inline uint16_t stemCellY(uint8_t s_) { return static_cast<uint16_t>(kStemGridY + ((s_ < kStemRows) ? s_ : (s_ - kStemRows)) * kStemRowH); }
+
+// A stream's meter and the loudest of its take: the bar green, yellow over -6 dBFS, red from 0 dBFS (the float file keeps
+// it, the number turns red so a layer to turn down shows). Drawn over itself four times a second.
+template <class G>
+STEMSMALL inline void stemDrawMeter(G& g, const StemView& v_, uint8_t s_) {
+    const uint16_t x = static_cast<uint16_t>(stemCellX(s_) + kStemMeterDx), y = static_cast<uint16_t>(stemCellY(s_) + 1);
+    const bool on = (v_.mask >> s_) & 1u;
+    const uint16_t w = on ? stemMeterWidth(v_.meterDb[s_], kStemMeterW) : 0;
+    const float db = v_.meterDb[s_];
+    if (w > 0) {
+        g.setForeColor((db >= 0.0f) ? kStemRed : ((db >= -6.0f) ? kGsYellow : kGsGreen));
+        g.fillRect(x, y, w, kStemMeterH);
     }
+    if (w < kStemMeterW) {
+        g.setForeColor(on ? kGsGray25 : kGsBlack);
+        g.fillRect(static_cast<uint16_t>(x + w), y, static_cast<uint32_t>(kStemMeterW - w), kStemMeterH);
+    }
+    char t[8] = "    ";
+    const float top = v_.topDb[s_];
+    if (on) {
+        if (top < kStemMeterFloorDb) {
+            snprintf(t, sizeof t, " ---");
+        } else {
+            const int r = static_cast<int>((top >= 0.0f) ? (top + 0.5f) : (top - 0.5f));
+            snprintf(t, sizeof t, "%+4d", (r < -99) ? -99 : ((r > 99) ? 99 : r));
+        }
+    }
+    g.setBackColor(kGsBlack);
+    g.setFont(GS_FONT_07x09);
     g.setAlignment(GS_LEFT);
+    g.setForeColor((on && (top > 0.0f)) ? kStemRed : kGsGray75);
+    gsDraw(g, t, static_cast<uint16_t>(stemCellX(s_) + kStemNumDx), stemCellY(s_));
+}
+
+// A stream's row: its name (white if the take records it, dim if not), the frame of the STREAM field's cursor, its meter.
+template <class G>
+STEMSMALL inline void stemDrawCell(G& g, const StemView& v_, uint8_t s_) {
+    const uint16_t x = stemCellX(s_), y = stemCellY(s_);
+    const bool on = (v_.mask >> s_) & 1u;
+    g.setForeColor((v_.page && (v_.cursor == s_)) ? kGsGray75 : kGsBlack);
+    g.drawRect(static_cast<uint16_t>(x - 6), static_cast<uint16_t>(y - 4), 434, 17);
+    char t[16];
+    if (s_ < kStemLayers)
+        snprintf(t, sizeof t, "%-3s %-8.8s", stemLabel(s_, v_.dub), v_.names[s_]);
+    else
+        snprintf(t, sizeof t, "%-12s", stemLabel(s_, v_.dub));
+    g.setBackColor(kGsBlack);
+    g.setFont(GS_FONT_07x09);
+    g.setAlignment(GS_LEFT);
+    g.setForeColor(on ? kGsWhite : kGsGray25);
+    gsDraw(g, t, x, y);
+    stemDrawMeter(g, v_, s_);
+}
+
+template <class G>
+STEMSMALL inline void stemDrawGrid(G& g, const StemView& v_) {
+    for (uint8_t s = 0; s < kStemStreams; s++) stemDrawCell(g, v_, s);
+}
+
+template <class G>
+STEMSMALL inline void stemDrawMeters(G& g, const StemView& v_) {
+    for (uint8_t s = 0; s < kStemStreams; s++) stemDrawMeter(g, v_, s);
 }
 
 // The take: folder, time, buffer. Drawn over itself (fixed widths), four times a second while it runs.
@@ -105,7 +161,7 @@ STEMSMALL inline void stemDrawTake(G& g, const StemView& v_) {
         snprintf(t, sizeof t, "TAKE %-16s %9s    BUFFER %3u%%", v_.dir, time, static_cast<unsigned>(v_.fill));
         g.setForeColor((v_.state == STEM_REC) || (v_.state == STEM_TAIL) ? kGsWhite : kGsGray75);
     } else {
-        snprintf(t, sizeof t, "%-58s", "NO TAKE RUNNING");
+        snprintf(t, sizeof t, "%-50s", "NO TAKE RUNNING");
         g.setForeColor(kGsGray50);
     }
     gsDraw(g, t, kStemLeftX, kStemTakeY);
@@ -124,23 +180,29 @@ template <class G>
 STEMSMALL inline void stemDrawFoot(G& g, const StemView& v_) {
     g.setBackColor(kGsBlack);
     g.setForeColor(kGsBlack);
-    g.fillRect(24, kStemLastY, 902, static_cast<uint32_t>(kStemHelp3Y + 12 - kStemLastY));
+    g.fillRect(24, kStemLastY, 902, static_cast<uint32_t>(kStemHelp2Y + 8 - kStemLastY));
     g.setFont(GS_FONT_07x09);
     g.setAlignment(GS_LEFT);
     char t[112], time[16];
     if (v_.hasLast) {
         stemTimeText(v_.lastFrames, time, sizeof time);
-        snprintf(t, sizeof t, "LAST TAKE: STEMS/%s - %u FILES, %s", v_.dir, static_cast<unsigned>(v_.lastFiles), time);
+        snprintf(t, sizeof t, "LAST: STEMS/%s - %u FILES, %s", v_.dir, static_cast<unsigned>(v_.lastFiles), time);
         g.setForeColor(kGsWhite);
         gsDraw(g, t, kStemLeftX, kStemLastY);
+        g.setAlignment(GS_RIGHT);
         g.setForeColor(((v_.result == STEM_END_STOP) || (v_.result == STEM_END_FULL)) ? kGsGreen : ((v_.result == STEM_END_CANCEL) ? kGsGray75 : kStemRed));
-        gsDraw(g, stemResultText(v_.result), kStemLeftX, static_cast<uint16_t>(kStemLastY + 18));
+        gsDraw(g, stemResultText(v_.result), kGsRightEdge, kStemLastY);
+        g.setAlignment(GS_LEFT);
     }
     g.setFont(GS_FONT_05x07);
     g.setForeColor(kGsGray75);
-    gsDraw(g, "TURN STEMS: WHAT. HOLD ADD AND TURN IT: RECORD, ADD CONFIRMS - THE TAKE STARTS ON A BAR WITH THE SONG PLAYING.", kStemLeftX, kStemHelpY);
-    gsDraw(g, "TURN IT WHILE RECORDING: STOP AT THE NEXT BAR. A STOPPED SONG KEEPS RECORDING UNTIL THE ECHOES AND REVERB END.", kStemLeftX, kStemHelp2Y);
-    gsDraw(g, "EACH LAYER WITH ITS EQ AND FILTERS, EACH EFFECT RETURN: TOGETHER THE MIX BEFORE VOLUME, OUT TONE AND LIMITER.", kStemLeftX, kStemHelp3Y);
+    if (v_.page) {
+        gsDraw(g, "REC: RECORD, ADD CONFIRMS, OR STOP - A TAKE STARTS AND ENDS ON A BAR, A STOPPED SONG RECORDS ITS TAIL.", kStemLeftX, kStemHelpY);
+        gsDraw(g, "CUSTOM: STREAM AND IN CHOOSE, OR A PAD PUTS ITS LAYER IN OR OUT. LAYERS + RETURNS MAKE THE MIX BEFORE THE LIMITER.", kStemLeftX, kStemHelp2Y);
+    } else {
+        gsDraw(g, "TURN STEMS OR TAP THE I/O KEY AGAIN: THE STEMS PAGE - REC, WHAT, LENGTH, THE STREAMS OF CUSTOM.", kStemLeftX, kStemHelpY);
+        gsDraw(g, "EACH LAYER WITH ITS EQ AND FILTERS, EACH EFFECT RETURN: TOGETHER THE MIX BEFORE VOLUME, OUT TONE AND LIMITER.", kStemLeftX, kStemHelp2Y);
+    }
 }
 
 template <class G>
@@ -149,6 +211,7 @@ STEMSMALL inline void stemDraw(G& g, const StemView& v_) {
     g.clearRect(kGsAreaX, kGsAreaY, kGsAreaW, kGsAreaH);
     stemDrawTitle(g, v_);
     stemDrawPlan(g, v_);
+    stemDrawGrid(g, v_);
     stemDrawTake(g, v_);
     stemDrawFoot(g, v_);
 }

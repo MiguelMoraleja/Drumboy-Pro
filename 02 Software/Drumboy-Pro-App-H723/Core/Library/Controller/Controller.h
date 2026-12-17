@@ -196,6 +196,16 @@ class Controller {
     StemMarker stemFiles{};                    // the take's folder and files (also the marker's content)
     StemView stemView{};
     const char* stemNote = nullptr;            // why the last attempt did not start
+    // the STEMS page (the I/O key tapped again): its settings (not saved: PLAYED and an hour at each start) and meters
+    uint8_t ioPage = 0;                        // the I/O key's pages: 0 as it always was, 1 STEMS
+    uint8_t stemLength = kStemLengthDefault;   // LENGTH (kStemLengthMinutes)
+    uint32_t stemCustom = 0;                   // the streams of CUSTOM
+    uint8_t stemCursor = 0;                    // STREAM: the stream IN sets
+    volatile bool stemSplitOn = false;         // this audio block is split (a take armed or running)
+    volatile float stemPeakNow[kStemStreams] = {0};  // each stream's loudest sample since the screen last looked (the audio sets, the screen clears)
+    volatile float stemPeakTop[kStemStreams] = {0};  // and since the take started
+    float stemMeterDb[kStemStreams] = {0};     // the meters as drawn (falling)
+    uint32_t stemMonitorKey = 0;               // what the monitor's second row shows during a take (0: MEM)
 
     /* Audio Buffers (I2s Block Processing) ---------------------- */
 
@@ -1123,7 +1133,14 @@ class Controller {
     void stem_mixBlock(const float* l_, const float* r_);
     bool stem_running() const;
     uint32_t stem_sourcesMask() const;
-    void stem_turn(int8_t dir_);
+    void stem_pageStep(EncoderFunc f_, bool up_);
+    bool stem_padToggle(uint8_t layer_);
+    bool stem_monitorRow();
+    void stem_meter(uint8_t stream_, const float* l_, const float* r_);
+    void io_togglePage();
+    void lcd_drawIoPage2();
+    void lcd_drawStemPageData(uint8_t field_);
+    void lcd_drawStemSettings();
     void stem_ask(uint8_t alert_);
     void stem_start();
     void stem_stop();

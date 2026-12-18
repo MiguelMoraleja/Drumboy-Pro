@@ -403,7 +403,7 @@ class Controller {
     uint8_t stageSilent[kLayerLibrarySize];     // readings without signal in a row
     uint8_t stagePanDrawn[kLayerLibrarySize];   // the pan the stage page drew for each layer (it follows an autopan)
     uint32_t stageTick = 0;
-    uint8_t chBlockSel = 0;                     // the block the chain page edits
+    uint8_t chBlockSel = 0;                     // the page the chain page edits (chPage: a block and up to six of its parameters)
     uint8_t songPage = 0;                       // the SONG key's pages: 0 the chain, 1 PERFORM (PerformView.h)
     uint8_t reverbPage = 0;                     // the REVERB key's pages: 0 as it always was, 1 the TYPE and the type's extra settings (ReverbTypes.h)
     uint8_t rhythmPage = 0;                     // the RHYTHM key's pages: 0 as it always was, 1 GROOVE (SWING, LOOP, HUMANIZE; Groove.h)

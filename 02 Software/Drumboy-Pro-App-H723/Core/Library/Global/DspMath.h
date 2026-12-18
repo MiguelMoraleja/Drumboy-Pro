@@ -104,4 +104,31 @@ DSPINLINE float overdriveShape(float drive, float threshold) {
     return threshold * (u - (u * u * u) * 0.33333333f);
 }
 
+// log2 and 2^x for levels and gains in the audio path (the channel strip's compressor and transient shaper work in log2 units,
+// 1 = 6.02 dB): the exponent from the bits and a polynomial on the mantissa, fitted for the smallest largest error with the ends
+// held exact, so the result is continuous across the powers of two. fastLog2 is within 1.2e-4 (0.0007 dB) for any positive
+// normal number; 0 gives -127 and a negative number the log2 of its magnitude (callers floor their input). fastExp2 is within
+// 3.4e-6 of 2^x (relative) and holds x to -126 .. +126; it needs a finite x (finiteOrZero).
+DSPINLINE float fastLog2(float x) {
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    const float e = static_cast<float>(static_cast<int32_t>((bits >> 23) & 0xFFu) - 127);
+    bits = (bits & 0x007FFFFFu) | 0x3F800000u;
+    float m;
+    memcpy(&m, &bits, sizeof m);
+    m -= 1.0f;
+    return e + m + m * (1.0f - m) * (0.43872575f + m * (-0.23905827f + m * 0.08213073f));
+}
+DSPINLINE float fastExp2(float x) {
+    if (x < -126.0f) x = -126.0f;
+    if (x > 126.0f) x = 126.0f;
+    const float whole = floorf(x), f = x - whole;
+    float p = 1.0f + f + f * (1.0f - f) * (-0.30696791f + f * (-0.06558801f - f * 0.01355586f));
+    uint32_t bits;
+    memcpy(&bits, &p, sizeof bits);
+    bits += static_cast<uint32_t>(static_cast<int32_t>(whole)) << 23;
+    memcpy(&p, &bits, sizeof p);
+    return p;
+}
+
 #endif

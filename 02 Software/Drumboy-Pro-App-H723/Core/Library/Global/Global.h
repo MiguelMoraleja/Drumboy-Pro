@@ -6899,6 +6899,7 @@ struct BeatPlayData {
     uint32_t stereoOffset;                          // bytes from the left plane to the right one; 0 = a mono sample
 
     float volumeMultiplier;
+    float faderMultiplier;                          // the part of it the faders make (LEVEL, its LFO, MASTER): the channel strip's trim (V1.26)
     uint32_t resolutionCoef;
 
     double counter;                                 // the read position in frames (a double: exact at any length, SampleRead.h)

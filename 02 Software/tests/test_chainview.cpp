@@ -97,14 +97,24 @@ int main() {
         v.envDecay = 100;
         CHECK(std::fabs(chvEnvSpanMs(v) - 1000.0f) < 0.1f && std::fabs(chvY01(CH_ENV, v, 0.5f) - 1.0f) < 1e-4f, "hold: the level stays");
     }
-    // DRIVE: odd symmetry, hard at the ends, a line at amount 0.
+    // DRIVE (V1.26: the axes span twice the nominal peak, which the curve keeps): odd symmetry at CHARACTER 0, flat past
+    // the nominal peak and bulging before it when driven, a line at amount 0; CHARACTER keeps silence and the peak to peak.
     {
         ChSettings d = chDefaults();
         d.driveAmount = 80;
         CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.5f) - 0.5f) < 1e-4f && std::fabs(chvY01(CH_DRIVE, d, 0.25f) + chvY01(CH_DRIVE, d, 0.75f) - 1.0f) < 1e-4f, "odd symmetry");
-        CHECK(chvY01(CH_DRIVE, d, 1.0f) > 0.99f && chvY01(CH_DRIVE, d, 0.0f) < 0.01f && chvY01(CH_DRIVE, d, 0.75f) > 0.85f, "saturated: the quarter point is already near the top");
+        CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.75f) - 0.75f) < 1e-3f, "the nominal peak is kept: %f", chvY01(CH_DRIVE, d, 0.75f));
+        CHECK(chvY01(CH_DRIVE, d, 1.0f) < 0.76f && chvY01(CH_DRIVE, d, 0.625f) > 0.7f, "saturated: flat past the peak, bulging before it");
         d.driveAmount = 0;
-        CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.75f) - 0.75f) < 0.01f, "amount 0 is a line");
+        CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.75f) - 0.75f) < 0.01f && std::fabs(chvY01(CH_DRIVE, d, 0.875f) - 0.875f) < 0.01f, "amount 0 is a line");
+        d.driveAmount = 80;
+        d.driveChar = 100;
+        CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.5f) - 0.5f) < 1e-4f, "character: silence stays silence");
+        CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.75f) - chvY01(CH_DRIVE, d, 0.25f) - 0.5f) < 1e-3f, "character: the nominal peak to peak is kept");
+        CHECK(chvY01(CH_DRIVE, d, 0.75f) - 0.5f < 0.25f * (0.5f - chvY01(CH_DRIVE, d, 0.25f)), "character: the halves differ");
+        d.driveChar = 0;
+        d.driveMix = 0;
+        CHECK(std::fabs(chvY01(CH_DRIVE, d, 0.625f) - 0.625f) < 1e-4f, "mix 0 is a line");
     }
     // IMAGE: the mid is flat at 0 dB; the side is the width, high-passed at the bass corner.
     {
@@ -171,8 +181,37 @@ int main() {
         CHECK(strcmp(t, "-18.0 DB") == 0, "threshold text: '%s'", t);
         chvValue(CH_IMAGE, 0, v, t, sizeof t);
         CHECK(strcmp(t, "160 PCT") == 0 && strchr(t, '%') == nullptr, "width text: '%s'", t);
-        chvValue(CH_COMP, 5, v, t, sizeof t);
+        chvValue(CH_COMP, 7, v, t, sizeof t);
         CHECK(strcmp(t, "SELF") == 0, "sidechain text: '%s'", t);
+        chvValue(CH_COMP, 5, v, t, sizeof t);
+        CHECK(strcmp(t, "100 PCT") == 0, "comp mix text: '%s'", t);
+        chvValue(CH_COMP, 6, v, t, sizeof t);
+        CHECK(strcmp(t, "6 DB") == 0, "knee text: '%s'", t);
+        chvValue(CH_COMP, 8, v, t, sizeof t);
+        CHECK(strcmp(t, "OFF") == 0, "sidechain filter off: '%s'", t);
+        v.compScHp = 100;
+        chvValue(CH_COMP, 8, v, t, sizeof t);
+        CHECK(strcmp(t, "500 HZ") == 0, "sidechain filter at its top: '%s'", t);
+        chvValue(CH_ENV, 2, v, t, sizeof t);
+        CHECK(strcmp(t, "0 PCT") == 0, "punch neutral: '%s'", t);
+        v.envPunch = 100;
+        chvValue(CH_ENV, 2, v, t, sizeof t);
+        CHECK(strcmp(t, "+100 PCT") == 0, "punch at its top: '%s'", t);
+        v.driveTone = 0;
+        chvValue(CH_DRIVE, 2, v, t, sizeof t);
+        CHECK(strcmp(t, "-6.0 DB") == 0, "tone at its bottom: '%s'", t);
+        v.eqHigh = 72;
+        chvValue(CH_EQ, 5, v, t, sizeof t);
+        CHECK(strcmp(t, "+18.0 DB") == 0, "high shelf at its top: '%s'", t);
+        // the pages: every parameter of every block on exactly one page, at most six on a page
+        int seen[CH_BLOCKS] = {0};
+        for (uint8_t pg = 0; pg < kChPages; pg++) {
+            const ChPage& q = chPage(pg);
+            CHECK(q.count >= 1 && q.count <= 6 && q.first + q.count <= chParamCount(static_cast<ChBlock>(q.block)), "page %u holds 1 to 6 of its block's parameters", pg);
+            CHECK(seen[q.block] == q.first && strlen(chPageName(pg)) <= 10, "page %u follows the one before it", pg);
+            seen[q.block] += q.count;
+        }
+        for (uint8_t b = 0; b < CH_BLOCKS; b++) CHECK(seen[b] == chParamCount(static_cast<ChBlock>(b)), "block %u: every parameter on a page", b);
         // The envelope axis always holds the whole attack.
         ChSettings e = chDefaults();
         e.envAttack = 100;  // 2 s
@@ -187,8 +226,9 @@ int main() {
     CHECK(kChvListY + 5 * kChvListStep + kChvListH <= kGsAreaY + kGsAreaH && kChvMiniX + kChvMiniW <= kChvBoxW && kChvMiniY + kChvMiniH <= kChvBoxH, "list and minis fit");
     CHECK(kChvValuesY - 4 >= kChvListY + 5 * kChvListStep + kChvListH && kChvValuesY + 5 * kChvValuesStep + 9 <= kGsAreaY + kGsAreaH, "the values panel fits under the list");
 
-    // The screens, for every block selected, on and off.
-    for (uint8_t sel = 0; sel < CH_BLOCKS; sel++) {
+    // The screens, for every page selected, on and off.
+    for (uint8_t sel = 0; sel < kChPages; sel++) {
+        const ChBlock pb = chPageBlock(sel);
         for (uint8_t mask : {0x3F, 0x00, 0x15}) {
             FakeLcd lcd;
             lcd.dirtyArea();
@@ -198,10 +238,10 @@ int main() {
             x.imgBass = 60;
             x.imgWidth = 80;
             chvDrawHeader(lcd, 2, "HAT CLOSED 01");
-            chvDrawList(lcd, x, sel);
-            chvDrawBoxes(lcd, x, sel);
-            chvDrawValues(lcd, static_cast<ChBlock>(sel), x);
-            chvDrawBig(lcd, static_cast<ChBlock>(sel), x);
+            chvDrawList(lcd, x, pb);
+            chvDrawBoxes(lcd, x, pb);
+            chvDrawValues(lcd, sel, x);
+            chvDrawBig(lcd, pb, x);
             char what[48];
             snprintf(what, sizeof what, "block %u mask %02X", sel, mask);
             checkScreen(lcd, what);
@@ -215,8 +255,8 @@ int main() {
     }
     // The labels and the panel at the ends of every parameter: each parameter at its lowest, at its highest, and one at a time at each end
     // with the rest in the middle (a marker at the left or the right edge, the longest texts), for every block.
-    for (uint8_t sel = 0; sel < CH_BLOCKS; sel++) {
-        const ChBlock b = static_cast<ChBlock>(sel);
+    for (uint8_t sel = 0; sel < kChPages; sel++) {
+        const ChBlock b = chPageBlock(sel);
         for (uint8_t variant = 0; variant < 2 + 2 * chParamCount(b) + 1; variant++) {
             ChSettings x = chDefaults();
             x.on = 0x3F;
@@ -235,9 +275,9 @@ int main() {
             FakeLcd lcd;
             lcd.dirtyArea();
             chvDrawHeader(lcd, 9, "TOM FLOOR 02");
-            chvDrawList(lcd, x, sel);
-            chvDrawBoxes(lcd, x, sel);
-            chvDrawValues(lcd, b, x);
+            chvDrawList(lcd, x, b);
+            chvDrawBoxes(lcd, x, b);
+            chvDrawValues(lcd, sel, x);
             chvDrawBig(lcd, b, x);
             char what[64];
             snprintf(what, sizeof what, "block %u variant %u", sel, variant);
@@ -248,16 +288,23 @@ int main() {
                 if ((t.x >= kChvListX) && (t.x < kChvListX + kChvListW) && (t.y >= kChvValuesY - 4)) panel++;
                 if ((t.x >= kChvPlotX) && (t.y > kChvPlotY) && (t.y < kChvPlotY + kChvPlotH) && (t.text != "100") && (t.text != "1K") && (t.text != "10K")) labels++;
             }
-            CHECK(panel == 2 * chParamCount(b), "%s: %d panel texts for %u parameters", what, panel, chParamCount(b));
+            CHECK(panel == 2 * chPage(sel).count, "%s: %d panel texts for %u parameters", what, panel, chPage(sel).count);
             CHECK(labels >= 1, "%s: the plot has its value labels", what);
         }
     }
     {   // One picture of each at typical settings, to look at.
-        for (uint8_t sel = 0; sel < CH_BLOCKS; sel++) {
+        for (uint8_t sel = 0; sel < kChPages; sel++) {
+            const ChBlock pb = chPageBlock(sel);
             FakeLcd lcd;
             lcd.dirtyArea();
             ChSettings x = chDefaults();
             x.on = 0x3F;
+            x.envPunch = 80;
+            x.driveChar = 30;
+            x.driveMix = 70;
+            x.eqLow = 44;
+            x.compMix = 60;
+            x.compKnee = 12;
             x.envAttack = 12;
             x.envDecay = 55;
             x.driveAmount = 40;
@@ -271,10 +318,10 @@ int main() {
             x.imgWidth = 70;
             x.imgBass = 40;
             chvDrawHeader(lcd, 2, "HAT CLOSED 01");
-            chvDrawList(lcd, x, sel);
-            chvDrawBoxes(lcd, x, sel);
-            chvDrawValues(lcd, static_cast<ChBlock>(sel), x);
-            chvDrawBig(lcd, static_cast<ChBlock>(sel), x);
+            chvDrawList(lcd, x, pb);
+            chvDrawBoxes(lcd, x, pb);
+            chvDrawValues(lcd, sel, x);
+            chvDrawBig(lcd, pb, x);
             char name[48];
             snprintf(name, sizeof name, "chainval_%u", sel);
             lcd.dump(name);

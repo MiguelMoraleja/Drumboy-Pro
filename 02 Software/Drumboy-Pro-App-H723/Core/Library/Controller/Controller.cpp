@@ -71,6 +71,7 @@ struct ChDsp {
     float side[kLayerLibrarySize][I2S_BLOCK_SIZE];  // a copy of each layer's block as it came out of the sample, for the sidechains
     uint16_t idle[kLayerLibrarySize];               // blocks of silence since the layer last sounded
     bool trig[kLayerLibrarySize];                   // a new note started in this layer: the envelope starts again
+    float fader[kLayerLibrarySize];                 // the faders of the layer's last note (BeatPlayData::faderMultiplier): the strip's trim, kept through the tail
     volatile bool meterOn;                          // the stereo stage page is open: measure each stereo layer's correlation
     volatile bool resetAll;                         // the main loop asks the audio interrupt to start every chain again (NEW, a song without a CHN block)
     float sumLL[kLayerLibrarySize], sumRR[kLayerLibrarySize], sumLR[kLayerLibrarySize];  // read and reset by the main loop
@@ -7586,6 +7587,14 @@ CTRL_COLD void Controller::file_readNotes(const char* fileName_) {
                                                                         uint8_t grvData[kGrooveFileSize] = {0};
                                                                         UINT grvGot = 0;
                                                                         if (f_read(&sd.file, grvData, kGrooveFileSize, &grvGot) == FR_OK) grooveReadBlock(grvLoaded, grvData, static_cast<uint16_t>(grvGot));
+                                                                        // The CHX block follows the GRV block (ChannelStrip.h): the strips' settings of V1.26 (neutral without it).
+                                                                        if (grvGot == kGrooveFileSize) {
+                                                                            uint8_t chxData[kChExtFileSize] = {0};
+                                                                            UINT chxGot = 0;
+                                                                            ChSettings chx[kLayerLibrarySize];
+                                                                            memcpy(chx, chSettings, sizeof chx);
+                                                                            if ((f_read(&sd.file, chxData, kChExtFileSize, &chxGot) == FR_OK) && chReadExtBlock(chx, chxData, static_cast<uint16_t>(chxGot))) chPublishSettings(chx);
+                                                                        }
                                                                     }
                                                                 }
                                                             }
@@ -7745,6 +7754,10 @@ CTRL_COLD SdResult Controller::sd_saveFile(uint8_t fileNum_) {
             uint8_t grvData[kGrooveFileSize];
             grooveWriteBlock(groove, grvData);
             out.write(grvData, kGrooveFileSize);
+            // and the CHX block after the GRV block (ChannelStrip.h): the strips' settings of V1.26
+            uint8_t chxData[kChExtFileSize];
+            chWriteExtBlock(chSettings, chxData);
+            out.write(chxData, kChExtFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -7942,6 +7955,12 @@ CTRL_COLD SdResult Controller::sd_loadDrumkit(uint8_t kitNum_) {
                                     uint8_t rvxData[kReverbInputFileSize] = {0};
                                     UINT rvxGot = 0;
                                     if (f_read(&sd.file, rvxData, kReverbInputFileSize, &rvxGot) == FR_OK) reverbInputReadBlock(kitLowCut, rvxData, static_cast<uint16_t>(rvxGot));
+                                    // the CHX block follows the RVX block (ChannelStrip.h): the strips' settings of V1.26 (neutral without it)
+                                    if (rvxGot == kReverbInputFileSize) {
+                                        uint8_t chxData[kChExtFileSize] = {0};
+                                        UINT chxGot = 0;
+                                        if (kitStripsRead && (f_read(&sd.file, chxData, kChExtFileSize, &chxGot) == FR_OK)) chReadExtBlock(kitStrips, chxData, static_cast<uint16_t>(chxGot));
+                                    }
                                 }
                             }
                         }
@@ -8441,6 +8460,10 @@ CTRL_COLD SdResult Controller::sd_saveDrumkit(uint8_t kitNum_) {
             uint8_t rvxData[kReverbInputFileSize];
             reverbInputWriteBlock(reverb.lowCut, rvxData);
             out.write(rvxData, kReverbInputFileSize);
+            // and the CHX block after the RVX block (ChannelStrip.h): the strips' settings of V1.26
+            uint8_t chxData[kChExtFileSize];
+            chWriteExtBlock(chSettings, chxData);
+            out.write(chxData, kChExtFileSize);
         }, saveWatchdogTick);
         if (saved) result = SD_OK;
     }
@@ -21715,6 +21738,7 @@ void Controller::layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_, uin
                         nLevel = layer.level;
                     }
                     tBD.volumeMultiplier = kLayerVolumeCoef * kNumberDataLibrary[nLevel].powMultiplier * fillVolMultiplier_ * normMultiplier * mixer.masterVolumeFloat;
+                    tBD.faderMultiplier = kNumberDataLibrary[nLevel].powMultiplier * mixer.masterVolumeFloat;
 
                     // calculate pitch with lfo
                     // (Pitch.h: semitone layers move +-12 semitones at full depth; layers loaded from
@@ -21813,6 +21837,7 @@ void Controller::layer_playBeat(uint8_t layerNum_, float fillVolMultiplier_, uin
                 } else {
                     // set default playback parameters
                     tBD.volumeMultiplier = kLayerVolumeCoef * kNumberDataLibrary[layer.level].powMultiplier * fillVolMultiplier_ * normMultiplier * mixer.masterVolumeFloat;
+                    tBD.faderMultiplier = kNumberDataLibrary[layer.level].powMultiplier * mixer.masterVolumeFloat;
                     tBD.increment = 1;
                     tBD.directionMode = 0;
                     tBD.directionPhase = 0;
@@ -21955,6 +21980,7 @@ void Controller::layer_playGen(uint8_t layerNum_, float fillVolMultiplier_, uint
     tBD.increment = 1.0f;
     tBD.mixerInMode = layer.mixerInMode;
     tBD.volumeMultiplier = kLayerVolumeCoef * kNumberDataLibrary[nLevel].powMultiplier * fillVolMultiplier_ * mixer.masterVolumeFloat;
+    tBD.faderMultiplier = kNumberDataLibrary[nLevel].powMultiplier * mixer.masterVolumeFloat;
     tBD.resolutionCoef = kLayerResolutionDataLibrary[nResolution].data;
     tBD.fadeFlag = true;  // the 50-sample fade at the end, as for a sample
     tBD.counterFadeStart = (length > 50) ? length - 50 : 0;
@@ -22122,8 +22148,10 @@ uint32_t Controller::file_genCrc(uint32_t crc_) {
     reverbInputWriteBlock(reverb.lowCut, rvxData);  // and LOW CUT
     uint8_t grvData[kGrooveFileSize];
     grooveWriteBlock(groove, grvData);  // and SWING, LOOP, HUMANIZE
+    uint8_t chxData[kChExtFileSize];
+    chWriteExtBlock(chSettings, chxData);  // and the strips' settings of V1.26
     const uint32_t crc = autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(autosaveCrc32(crc_, genData, kGenFileSize), quantData, kQuantizeFileSize), lfdData, kLfoModFileSize), linData, kDubLineFileSize), chnData, kChFileSize), apnData, kApanFileSize), rvbData, kReverbFileSize);
-    return autosaveCrc32(autosaveCrc32(crc, rvxData, kReverbInputFileSize), grvData, kGrooveFileSize);
+    return autosaveCrc32(autosaveCrc32(autosaveCrc32(crc, rvxData, kReverbInputFileSize), grvData, kGrooveFileSize), chxData, kChExtFileSize);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -26269,22 +26297,25 @@ void Controller::chain_select(uint8_t layerNum_) {
     encoder_update();
 }
 
-void Controller::lcd_drawChain_Slot(uint8_t slot_) {
-    /// @brief One of the eight fields of the chain page: its header, sign and value (slot 0 BLOCK, 1 ACTIVE, 2 to 7 the
-    /// block's parameters; a slot the block does not use is blank).
+CTRL_COLD void Controller::lcd_drawChain_Slot(uint8_t slot_) {
+    /// @brief One of the eight fields of the chain page: its header, sign and value (slot 0 BLOCK, the page: a block and up to
+    /// six of its parameters, COMP has two; 1 ACTIVE, the block's switch; 2 to 7 the page's parameters; a slot the page does not
+    /// use is blank).
     if (selectedLayerNum < 0) return;
     const ChSettings& s = chSettings[selectedLayerNum];
-    const ChBlock block = static_cast<ChBlock>(chBlockSel < CH_BLOCKS ? chBlockSel : 0);
+    const uint8_t page = (chBlockSel < kChPages) ? chBlockSel : static_cast<uint8_t>(0);
+    const ChPage& pg = chPage(page);
+    const ChBlock block = chPageBlock(page);
     char header[16] = "          ", sign[8] = "   ", text[24] = "          ";
     bool dim = false;
     if (slot_ == 0) {
         snprintf(header, sizeof header, "BLOCK     ");
-        snprintf(text, sizeof text, "%10s", chBlockName(block));
+        snprintf(text, sizeof text, "%10s", chPageName(page));
     } else if (slot_ == 1) {
         snprintf(header, sizeof header, "ACTIVE    ");
         snprintf(text, sizeof text, "%s", chOn(s, block) ? kDataOn : kDataOff);
-    } else if ((slot_ - 2) < chParamCount(block)) {
-        const uint8_t i = static_cast<uint8_t>(slot_ - 2);
+    } else if ((slot_ - 2) < pg.count) {
+        const uint8_t i = static_cast<uint8_t>(pg.first + slot_ - 2);
         snprintf(header, sizeof header, "%s", chParam(block, i).name);
         chParamText(block, i, s, text, sizeof text);
         chParamSign(block, i, s, sign, sizeof sign);
@@ -26298,7 +26329,7 @@ void Controller::lcd_drawChain_Slot(uint8_t slot_) {
     lcd.drawText(text, kMenuDataTextSize, kMenuDataX[slot_], kMenuDataY[slot_]);
 }
 
-void Controller::lcd_drawChainMenu() {
+CTRL_COLD void Controller::lcd_drawChainMenu() {
     /// @brief The chain page: the layer number next to the icon and the eight fields.
     lcd_drawMenuIcon(CHAIN_MENU);
     lcd_setMenuHeaderState(CYAN);
@@ -26307,7 +26338,7 @@ void Controller::lcd_drawChainMenu() {
 }
 
 uint32_t Controller::chainViewState() const {
-    /// @brief A fingerprint of what the chain page's pictures show: the layer, the selected block and every setting of the strip. Never 0.
+    /// @brief A fingerprint of what the chain page's pictures show: the layer, the selected page and every setting of the strip. Never 0.
     uint32_t h = 2166136261u;
     auto mix = [&h](uint32_t v) { h = (h ^ v) * 16777619u; };
     mix(static_cast<uint32_t>(selectedLayerNum + 2));
@@ -26321,7 +26352,7 @@ uint32_t Controller::chainViewState() const {
     return h | 1u;
 }
 
-void Controller::lcd_drawChainViewData() {
+CTRL_COLD void Controller::lcd_drawChainViewData() {
     /// @brief The chain page's pictures: the layer, the list of the blocks, the six boxes and the selected block big. Drawn
     /// again whenever a setting, the block or the layer changes.
     chainViewStateDrawn = chainViewState();
@@ -26330,12 +26361,13 @@ void Controller::lcd_drawChainViewData() {
     char name[16];
     layerShortName(static_cast<uint8_t>(selectedLayerNum), name, sizeof name);
     const ChSettings& s = chSettings[selectedLayerNum];
-    const uint8_t sel = (chBlockSel < CH_BLOCKS) ? chBlockSel : static_cast<uint8_t>(0);
+    const uint8_t page = (chBlockSel < kChPages) ? chBlockSel : static_cast<uint8_t>(0);
+    const ChBlock block = chPageBlock(page);
     chvDrawHeader(g, static_cast<uint8_t>(selectedLayerNum), name);
-    chvDrawList(g, s, sel);
-    chvDrawBoxes(g, s, sel);
-    chvDrawValues(g, static_cast<ChBlock>(sel), s);
-    chvDrawBig(g, static_cast<ChBlock>(sel), s);
+    chvDrawList(g, s, block);
+    chvDrawBoxes(g, s, block);
+    chvDrawValues(g, page, s);
+    chvDrawBig(g, block, s);
 }
 
 /* STAGE: the stereo stage, the fifth instrument page (StageView.h, StageScreens.h) --------------------*/
@@ -26503,14 +26535,16 @@ void Controller::lcd_drawStageViewPlay() {
     }
 }
 
-void Controller::chain_step(EncoderFunc function_, bool up_) {
-    /// @brief Turns one field of the chain page: BLOCK picks the block, ACTIVE switches it (right on, left off), the others
-    /// step the block's parameters.
+CTRL_COLD void Controller::chain_step(EncoderFunc function_, bool up_) {
+    /// @brief Turns one field of the chain page: BLOCK picks the page (a block, COMP has two pages), ACTIVE switches the block
+    /// (right on, left off), the others step the page's parameters.
     if (selectedLayerNum < 0) return;
     ChSettings& s = chSettings[selectedLayerNum];
-    ChBlock block = static_cast<ChBlock>(chBlockSel < CH_BLOCKS ? chBlockSel : 0);
+    if (chBlockSel >= kChPages) chBlockSel = 0;
+    const ChPage& pg = chPage(chBlockSel);
+    const ChBlock block = chPageBlock(chBlockSel);
     if (function_ == ENC_CH_BLOCK) {
-        if (up_ && (chBlockSel + 1 < CH_BLOCKS)) chBlockSel++;
+        if (up_ && (chBlockSel + 1 < kChPages)) chBlockSel++;
         if (!up_ && (chBlockSel > 0)) chBlockSel--;
         for (uint8_t f = 0; f < 8; f++) lcd_drawChain_Slot(f);
         return;
@@ -26521,10 +26555,10 @@ void Controller::chain_step(EncoderFunc function_, bool up_) {
         for (uint8_t f = 1; f < 8; f++) lcd_drawChain_Slot(f);  // the values turn gray or white with the switch
         return;
     }
-    const uint8_t i = static_cast<uint8_t>(function_ - ENC_CH_P1);
-    if (i >= chParamCount(block)) return;
-    chParamStep(s, block, i, up_);
-    lcd_drawChain_Slot(static_cast<uint8_t>(2 + i));
+    const uint8_t f = static_cast<uint8_t>(function_ - ENC_CH_P1);
+    if (f >= pg.count) return;
+    chParamStep(s, block, static_cast<uint8_t>(pg.first + f), up_);
+    lcd_drawChain_Slot(static_cast<uint8_t>(2 + f));
 }
 
 /* LFO overview: the full-area view of the LFO page (LfoView.h, LfoScreens.h) ---------------------*/
@@ -30709,20 +30743,31 @@ void Controller::processAudioChannelStrips() {
             chReset(chDsp.state[i]);
         }
     }
-    // The sidechains read the layers as they came out of the sample: copy the ones a COMP listens to first.
+    // The level trim (V1.26): a new note brings its faders; the strip works on the layer as at the nominal faders (ChannelStrip.h).
+    // The trim stays the last note's while its tail rings.
+    bool trig[kLayerLibrarySize];
+    float trim[kLayerLibrarySize];
+    for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
+        trig[i] = chDsp.trig[i];
+        chDsp.trig[i] = false;
+        const float f = layerPlayData[i].activeBeatPlayData.faderMultiplier;
+        if (trig[i] && (f > 1.0e-6f)) chDsp.fader[i] = f;  // (a silent note, or none, keeps the last one's: its tail may still ring)
+        trim[i] = chTrimFor(chDsp.fader[i]);
+    }
+    // The sidechains read the layers as they came out of the sample (at the nominal faders too): copy the ones a COMP listens to first.
     uint16_t wanted = 0;
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         const ChSettings& s = chSettings[i];
         if (chOn(s, CH_COMP) && (s.compSide >= 1) && (s.compSide <= kLayerLibrarySize)) wanted |= static_cast<uint16_t>(1u << (s.compSide - 1));
     }
     for (uint8_t j = 0; j < kLayerLibrarySize; j++) {
-        if (wanted & (1u << j)) memcpy(chDsp.side[j], audioLayer[j], I2S_BLOCK_SIZE * sizeof(float));
+        if (!(wanted & (1u << j))) continue;
+        for (uint16_t k = 0; k < I2S_BLOCK_SIZE; k++) chDsp.side[j][k] = audioLayer[j][k] * trim[j];
     }
     for (uint8_t i = 0; i < kLayerLibrarySize; i++) {
         const ChSettings s = chSettings[i];  // one copy per block: the page may change it between two blocks
         if (((s.on & ((1u << CH_BLOCKS) - 1u)) == 0) && !chBusy(chDsp.state[i])) {  // every block off and faded out
             chPassDry(chDsp.state[i]);  // a block switched on later fades in
-            chDsp.trig[i] = false;
             continue;
         }
         float* l = audioLayer[i];
@@ -30735,10 +30780,7 @@ void Controller::processAudioChannelStrips() {
                 break;
             }
         }
-        if (chDsp.trig[i]) {
-            chTrigger(chDsp.state[i]);
-            chDsp.trig[i] = false;
-        }
+        if (trig[i]) chTrigger(chDsp.state[i]);
         if (silent) {
             if (chDsp.idle[i] >= kIdleBlocks) {
                 if (chDsp.idle[i] == kIdleBlocks) {  // asleep: clean state for the next sound
@@ -30752,7 +30794,7 @@ void Controller::processAudioChannelStrips() {
             chDsp.idle[i] = 0;
         }
         const float* side = ((s.compSide >= 1) && (s.compSide <= kLayerLibrarySize)) ? chDsp.side[s.compSide - 1] : nullptr;
-        stereoDsp.layerStereo[i] = chProcess(s, chDsp.state[i], l, r, stereo, side, I2S_BLOCK_SIZE, AUDIO_SAMPLE_RATE);
+        stereoDsp.layerStereo[i] = chProcess(s, chDsp.state[i], l, r, stereo, side, I2S_BLOCK_SIZE, AUDIO_SAMPLE_RATE, trim[i]);
     }
     // The stereo stage page: the three sums of each stereo layer's block (the correlation is worked out in the main loop).
     if (chDsp.meterOn) {

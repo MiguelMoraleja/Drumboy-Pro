@@ -108,17 +108,20 @@ inline void chvDrawBoxes(G& g, const ChSettings& s_, uint8_t sel_) {
     }
 }
 
-// The values panel under the list: every parameter of the selected block, its name on the left and its value with the unit on the right
-// (the numbers the eight fields show, here next to the pictures). Gray while the block is off.
+// The values panel under the list: every parameter of the page the BLOCK field is on, its name on the left and its value with the unit on
+// the right (the numbers the six fields show, here next to the pictures). Gray while the block is off.
 template <class G>
-inline void chvDrawValues(G& g, ChBlock b_, const ChSettings& s_) {
+inline void chvDrawValues(G& g, uint8_t page_, const ChSettings& s_) {
+    const ChPage& pg = chPage(page_);
+    const ChBlock b_ = static_cast<ChBlock>(pg.block);
     const bool on = chOn(s_, b_);
     g.setBackColor(kGsBlack);
     g.setForeColor(kGsBlack);
     g.fillRect(kChvListX, kChvValuesY - 4, kChvListW, kChvValuesStep * 6 + 4);
     g.setFont(GS_FONT_07x09);
-    for (uint8_t i = 0; i < chParamCount(b_); i++) {
-        const uint16_t y = static_cast<uint16_t>(kChvValuesY + i * kChvValuesStep);
+    for (uint8_t row = 0; row < pg.count; row++) {
+        const uint8_t i = static_cast<uint8_t>(pg.first + row);
+        const uint16_t y = static_cast<uint16_t>(kChvValuesY + row * kChvValuesStep);
         char name[16], value[32];
         snprintf(name, sizeof name, "%.10s", chParam(b_, i).name);
         for (int k = static_cast<int>(strlen(name)) - 1; (k >= 0) && (name[k] == ' '); k--) name[k] = '\0';
@@ -180,15 +183,29 @@ inline void chvDrawPlotValues(G& g, ChBlock b_, const ChSettings& s_, bool on_) 
             chvValue(CH_ENV, 1, s_, v, sizeof v);
             snprintf(t, sizeof t, "DECAY %s", v);
             chvPlotLabel(g, t, xd, static_cast<uint16_t>(kChvPlotY + kChvPlotH - 22), c);
+            if ((s_.envPunch != 50) || (s_.envSustain != 50)) {  // the transient shaper: the start and the tail of every hit
+                chvValue(CH_ENV, 2, s_, v, sizeof v);
+                chvValue(CH_ENV, 3, s_, w, sizeof w);
+                snprintf(t, sizeof t, "PUNCH %s  SUSTAIN %s", v, w);
+                chvPlotLabel(g, t, 1.0f, top, kGsYellow);
+            }
             break;
         }
         case CH_DRIVE: {
-            const float gain = 20.0f * log10f(chDriveGain(s_.driveAmount));
+            // how much the curve lifts quiet sound (its slope at silence): the drive keeps the nominal peak, so this is how
+            // much denser it makes a layer
+            const float e = 1.0e-3f * kChRef, lift = 20.0f * log10f((chDriveCurve(s_, e) - chDriveCurve(s_, -e)) / (2.0f * e));
             chvValue(CH_DRIVE, 0, s_, v, sizeof v);
             char gt[16];
-            fixedText(gt, sizeof gt, gain, 1, true);
-            snprintf(t, sizeof t, "AMOUNT %s  GAIN IN %s DB", v, gt);
+            fixedText(gt, sizeof gt, finiteOrZero(lift), 1, true);
+            snprintf(t, sizeof t, "AMOUNT %s  QUIET PARTS %s DB", v, gt);
             chvPlotLabel(g, t, 1.0f, static_cast<uint16_t>(kChvPlotY + kChvPlotH - 12), c);
+            chvValue(CH_DRIVE, 1, s_, v, sizeof v);
+            chvValue(CH_DRIVE, 2, s_, w, sizeof w);
+            char m[32];
+            chvValue(CH_DRIVE, 3, s_, m, sizeof m);
+            snprintf(t, sizeof t, "CHARACTER %.12s  TONE %.12s  MIX %.12s", v, w, m);
+            chvPlotLabel(g, t, 0.0f, top, c);
             break;
         }
         case CH_FILTER: {
@@ -211,6 +228,12 @@ inline void chvDrawPlotValues(G& g, ChBlock b_, const ChSettings& s_, bool on_) 
             chvPlotLabel(g, t, chvMarker(b_, s_), top, kGsYellow);
             snprintf(t, sizeof t, "GAIN %s", w);
             chvPlotLabel(g, t, chvMarker(b_, s_), second, c);
+            if ((s_.eqLow != 36) || (s_.eqHigh != 36)) {
+                chvValue(CH_EQ, 4, s_, v, sizeof v);
+                chvValue(CH_EQ, 5, s_, w, sizeof w);
+                snprintf(t, sizeof t, "LOW SHELF %s  HIGH SHELF %s", v, w);
+                chvPlotLabel(g, t, 0.0f, static_cast<uint16_t>(kChvPlotY + kChvPlotH - 22), c);
+            }
             break;
         }
         case CH_COMP: {
@@ -218,8 +241,12 @@ inline void chvDrawPlotValues(G& g, ChBlock b_, const ChSettings& s_, bool on_) 
             snprintf(t, sizeof t, "THRESHOLD %s", v);
             chvPlotLabel(g, t, chvMarker(b_, s_), top, kGsYellow);
             chvValue(CH_COMP, 1, s_, v, sizeof v);
-            snprintf(t, sizeof t, "RATIO %s", v);
+            chvValue(CH_COMP, 6, s_, w, sizeof w);
+            snprintf(t, sizeof t, "RATIO %s  KNEE %s", v, w);
             chvPlotLabel(g, t, chvMarker(b_, s_), second, c);
+            chvValue(CH_COMP, 5, s_, v, sizeof v);
+            snprintf(t, sizeof t, "MIX %s", v);
+            chvPlotLabel(g, t, 0.0f, static_cast<uint16_t>(kChvPlotY + kChvPlotH - 22), c);
             break;
         }
         default: {  // IMAGE
@@ -305,7 +332,7 @@ inline void chvDrawBig(G& g, ChBlock b_, const ChSettings& s_) {
             snprintf(t, sizeof t, "TIME FROM 0 TO %s MS ACROSS, THE LEVEL OF THE NOTE UP", ms);
             break;
         }
-        case CHV_SIGNAL: snprintf(t, sizeof t, "LEVEL IN FROM -1 TO +1 ACROSS, LEVEL OUT UP"); break;
+        case CHV_SIGNAL: snprintf(t, sizeof t, "LEVEL IN ACROSS, LEVEL OUT UP, TWICE THE NOMINAL PEAK EITHER WAY, THE PEAK MARKED"); break;
         case CHV_LEVEL_IN: snprintf(t, sizeof t, "LEVEL IN FROM -60 TO 0 DB ACROSS, LEVEL OUT UP, THRESHOLD MARKED"); break;
         default: snprintf(t, sizeof t, (b_ == CH_IMAGE) ? "SIDE IN CYAN AND MID IN WHITE, DB, BASS MONO CORNER MARKED" : "RESPONSE IN DB, THE MAIN FREQUENCY MARKED"); break;
     }

@@ -5,7 +5,8 @@
 // in the order the sound runs, each with a small picture of what it does, and the selected block big below them. Every
 // picture is one function of x (chvY01) that the boxes and the big plot both use: the filter and the EQ draw the response
 // of the very coefficients the audio runs (FilterCurve.h's design and the EQ band's), the compressor its transfer curve,
-// the envelope its level over time, the drive its transfer curve, and IMAGE the mid and the side signal's response.
+// the envelope its level over time, the drive its transfer curve, and IMAGE the mid and the side signal's response. The values
+// panel shows the parameters of the page the BLOCK field is on (COMP has two pages, ChannelStrip.h's chPage).
 #ifndef __CHAINVIEW_H
 #define __CHAINVIEW_H
 
@@ -59,7 +60,7 @@ inline float chvEnvSpanMs(const ChSettings& s_) {
 inline float chvClamp01(float v_) { return (v_ < 0.0f) ? 0.0f : ((v_ > 1.0f) ? 1.0f : (v_ == v_ ? v_ : 0.0f)); }
 
 // The response in dB of a block at a frequency (FILTER, EQ and the side of IMAGE).
-inline float chvDbAt(ChBlock b_, const ChSettings& s_, float hz_, uint8_t curve_) {
+CHSMALL inline float chvDbAt(ChBlock b_, const ChSettings& s_, float hz_, uint8_t curve_) {
     float re = 1.0f, im = 0.0f;
     if (b_ == CH_FILTER) {
         BiquadCoef sec[3];
@@ -71,9 +72,11 @@ inline float chvDbAt(ChBlock b_, const ChSettings& s_, float hz_, uint8_t curve_
         if (m == 2) sec[n++] = b;
         biquadResponse(sec, n, hz_, kChvSampleRate, re, im);
     } else if (b_ == CH_EQ) {
-        BiquadCoef c;
-        chEqDesign(s_.eqType, chHz(s_.eqFreq), chEqDb(s_.eqGain), chQ(s_.eqQ), kChvSampleRate, c);
-        biquadResponse(&c, 1, hz_, kChvSampleRate, re, im);
+        BiquadCoef c[3];
+        chEqDesign(s_.eqType, chHz(s_.eqFreq), chEqDb(s_.eqGain), chQ(s_.eqQ), kChvSampleRate, c[0]);
+        chEqDesign(1, kChLowShelfHz, chEqDb(s_.eqLow), 0.70710678f, kChvSampleRate, c[1]);  // and the two shelves
+        chEqDesign(2, kChHighShelfHz, chEqDb(s_.eqHigh), 0.70710678f, kChvSampleRate, c[2]);
+        biquadResponse(c, 3, hz_, kChvSampleRate, re, im);
     } else if (b_ == CH_IMAGE) {
         if (curve_ == 1) return 0.0f;  // the mid is never touched
         float gain = static_cast<float>(s_.imgWidth > kChMaxIndex ? kChMaxIndex : s_.imgWidth) * 0.02f;
@@ -91,7 +94,7 @@ inline float chvDbAt(ChBlock b_, const ChSettings& s_, float hz_, uint8_t curve_
 }
 
 // A picture as a function of x (0..1): the height of the curve, 0 at the bottom and 1 at the top of its plot.
-inline float chvY01(ChBlock b_, const ChSettings& s_, float x01_, uint8_t curve_ = 0) {
+CHSMALL inline float chvY01(ChBlock b_, const ChSettings& s_, float x01_, uint8_t curve_ = 0) {
     x01_ = chvClamp01(x01_);
     float top, bottom;
     chvDbRange(b_, top, bottom);
@@ -102,13 +105,16 @@ inline float chvY01(ChBlock b_, const ChSettings& s_, float x01_, uint8_t curve_
             const float tail = ((dec > 0.0f) && (t > atk)) ? expf(-6.9077553f * (t - atk) / dec) : 1.0f;  // the decay follows the attack
             return chvClamp01(ramp * tail);
         }
-        case CH_DRIVE: {
-            const float g = chDriveGain(s_.driveAmount), x = x01_ * 2.0f - 1.0f;
-            return chvClamp01((chShape(g * x) / chShape(g) + 1.0f) * 0.5f);
+        case CH_DRIVE: {  // twice the nominal peak either way: in across, out up
+            const float x = (x01_ * 2.0f - 1.0f) * 2.0f * kChRef;
+            return chvClamp01((chDriveCurve(s_, x) / (2.0f * kChRef) + 1.0f) * 0.5f);
         }
-        case CH_COMP: {
-            const float in = -60.0f + x01_ * 60.0f, thr = chThreshDb(s_.compThresh), ratio = chRatio(s_.compRatio);
-            const float out = ((in <= thr) ? in : thr + (in - thr) / ratio) + chMakeupDb(s_.compMakeup);
+        case CH_COMP: {  // the gain computer with its knee, then makeup and MIX (the dry part in parallel)
+            const float in = -60.0f + x01_ * 60.0f, over = in - chThreshDb(s_.compThresh), knee = chKneeDb(s_.compKnee), slope = 1.0f / chRatio(s_.compRatio) - 1.0f;
+            float gc = 0.0f;
+            if (over >= 0.5f * knee) gc = slope * over;
+            else if (over > -0.5f * knee) gc = slope * (over + 0.5f * knee) * (over + 0.5f * knee) / (2.0f * knee);
+            const float m = chPct(s_.compMix), out = in + 20.0f * log10f((1.0f - m) + m * powf(10.0f, (gc + chMakeupDb(s_.compMakeup)) / 20.0f));
             return chvClamp01((out - bottom) / (top - bottom));
         }
         default: {
@@ -124,6 +130,7 @@ inline float chvMarker(ChBlock b_, const ChSettings& s_) {
     switch (b_) {
         case CH_FILTER: return log10f(chHz(s_.filterCutoff) / 20.0f) / 3.0f;
         case CH_EQ: return log10f(chHz(s_.eqFreq) / 20.0f) / 3.0f;
+        case CH_DRIVE: return 0.75f;  // the nominal peak
         case CH_COMP: return chvClamp01((chThreshDb(s_.compThresh) + 60.0f) / 60.0f);
         case CH_IMAGE: return (s_.imgBass > 0) ? log10f(chBassHz(s_.imgBass) / 20.0f) / 3.0f : -1.0f;
         default: return -1.0f;
@@ -131,7 +138,7 @@ inline float chvMarker(ChBlock b_, const ChSettings& s_) {
 }
 
 // A short text of what the block does now, for the list (up to 14 characters).
-inline void chvSummary(ChBlock b_, const ChSettings& s_, char* out_, size_t size_) {
+CHSMALL inline void chvSummary(ChBlock b_, const ChSettings& s_, char* out_, size_t size_) {
     char t[24];
     switch (b_) {
         case CH_ENV: {
@@ -142,7 +149,10 @@ inline void chvSummary(ChBlock b_, const ChSettings& s_, char* out_, size_t size
             else snprintf(t, sizeof t, "%.6sMS A%.6s", d, a);
             break;
         }
-        case CH_DRIVE: snprintf(t, sizeof t, "AMOUNT %u", static_cast<unsigned>(s_.driveAmount)); break;
+        case CH_DRIVE:
+            if (s_.driveMix < kChMaxIndex) snprintf(t, sizeof t, "AMOUNT %u M%u", static_cast<unsigned>(s_.driveAmount), static_cast<unsigned>(s_.driveMix));
+            else snprintf(t, sizeof t, "AMOUNT %u", static_cast<unsigned>(s_.driveAmount));
+            break;
         case CH_FILTER: {
             static const char* const kT[5] = {"-", "LP", "HP", "BP", "NOTCH"};
             static const char* const kS[3] = {"6", "12", "24"};
@@ -179,7 +189,7 @@ inline void chvSummary(ChBlock b_, const ChSettings& s_, char* out_, size_t size
 
 // The value of one parameter as a short text with its unit, for the values panel and the labels on the plot: "12.5 MS", "3.6 KHZ", "-18.0 DB",
 // "4.0:1", "HOLD". The font has no percent sign, so that unit is written out; a unit follows only a number.
-inline void chvValue(ChBlock b_, uint8_t i_, const ChSettings& s_, char* out_, size_t size_) {
+CHSMALL inline void chvValue(ChBlock b_, uint8_t i_, const ChSettings& s_, char* out_, size_t size_) {
     char v[24], u[8];
     chParamText(b_, i_, s_, v, sizeof v);
     chParamSign(b_, i_, s_, u, sizeof u);
@@ -195,7 +205,7 @@ inline void chvValue(ChBlock b_, uint8_t i_, const ChSettings& s_, char* out_, s
 
 // What the big picture is, for its title.
 inline const char* chvTitle(ChBlock b_) {
-    static const char* const kT[CH_BLOCKS] = {"ENV: THE LEVEL OF THE NOTE OVER TIME", "DRIVE: LEVEL IN AGAINST LEVEL OUT", "FILTER: THE RESPONSE FROM 20 HZ TO 20 KHZ", "EQ: THE BAND FROM 20 HZ TO 20 KHZ",
+    static const char* const kT[CH_BLOCKS] = {"ENV: THE LEVEL OF THE NOTE OVER TIME", "DRIVE: LEVEL IN AGAINST LEVEL OUT", "FILTER: THE RESPONSE FROM 20 HZ TO 20 KHZ", "EQ: THE RESPONSE FROM 20 HZ TO 20 KHZ",
                                               "COMP: LEVEL IN AGAINST LEVEL OUT", "IMAGE: MID AND SIDE FROM 20 HZ TO 20 KHZ"};
     return kT[b_ < CH_BLOCKS ? b_ : 0];
 }

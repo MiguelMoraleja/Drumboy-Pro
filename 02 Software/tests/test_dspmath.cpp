@@ -150,6 +150,31 @@ int main() {
         CHECK(historySanitize(k, 4) == false && k[4] == -infValue, "only the first n values are looked at");
     }
 
+    // fastLog2 and fastExp2 (V1.26, the compressor and the transient shaper): exact at the powers of two, and within 1.3e-4
+    // (log2) and 4e-6 relative (exp2) everywhere: 0.0008 dB and 0.00003 dB, far under what anyone hears in a gain.
+    {
+        double worstL = 0, worstE = 0;
+        for (double x = 1e-7; x < 1e6; x *= 1.0007) worstL = std::fmax(worstL, std::fabs(static_cast<double>(fastLog2(static_cast<float>(x))) - std::log2(static_cast<double>(static_cast<float>(x)))));
+        for (double x = -40.0; x < 40.0; x += 0.00037) {
+            const double want = std::exp2(static_cast<double>(static_cast<float>(x)));
+            worstE = std::fmax(worstE, std::fabs(static_cast<double>(fastExp2(static_cast<float>(x))) - want) / want);
+        }
+        std::printf("   fastLog2 off by %.2e at worst, fastExp2 by %.2e (relative)\n", worstL, worstE);
+        CHECK(worstL < 1.3e-4 && worstE < 4e-6, "fast log2 and exp2 accurate: %.2e %.2e", worstL, worstE);
+        bool exact = true;
+        for (int k = -20; k <= 20; k++) exact = exact && fastLog2(std::ldexp(1.0f, k)) == static_cast<float>(k) && fastExp2(static_cast<float>(k)) == std::ldexp(1.0f, k);
+        CHECK(exact, "exact at the powers of two");
+        float prev = fastLog2(1e-6f);
+        bool mono = true;
+        for (float x = 1e-6f; x < 100.0f; x *= 1.001f) {
+            const float y = fastLog2(x);
+            mono = mono && (y >= prev);
+            prev = y;
+        }
+        CHECK(mono, "fastLog2 never goes down");
+        CHECK(fastExp2(-1000.0f) > 0.0f && fastExp2(-1000.0f) < 1e-37f && std::isfinite(fastExp2(1000.0f)), "fastExp2 stays finite and positive far out");
+    }
+
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

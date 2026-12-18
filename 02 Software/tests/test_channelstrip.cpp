@@ -57,15 +57,18 @@ static double gainDb(const ChSettings& s, float hz, float amp = 0.3f) {
     return 20.0 * std::log10(rms(x, 20000) / in);
 }
 
-// The magnitude of one frequency in a signal (Goertzel), for the harmonics test.
-static double bin(const std::vector<float>& v, float hz, size_t from) {
-    double re = 0, im = 0;
+// The magnitude of one frequency in a signal, through a Hann window (the leakage of a strong tone falls fast, so a weak one
+// beside it can be read), for the harmonics test.
+static double binHann(const std::vector<float>& v, float hz, size_t from) {
+    double re = 0, im = 0, ws = 0;
+    const double n = static_cast<double>(v.size() - from);
     for (size_t i = from; i < v.size(); i++) {
-        const double w = 6.283185307 * hz * static_cast<double>(i) / kRate;
-        re += v[i] * std::cos(w);
-        im += v[i] * std::sin(w);
+        const double w = 6.283185307 * hz * static_cast<double>(i) / kRate, h = 0.5 - 0.5 * std::cos(6.283185307 * static_cast<double>(i - from) / n);
+        re += h * v[i] * std::cos(w);
+        im += h * v[i] * std::sin(w);
+        ws += h;
     }
-    return std::sqrt(re * re + im * im) / static_cast<double>(v.size() - from);
+    return std::sqrt(re * re + im * im) / ws;
 }
 
 static uint8_t idxOfHz(float hz) { return static_cast<uint8_t>(std::lround(100.0 * std::log10(hz / 20.0) / 3.0)); }
@@ -460,20 +463,256 @@ static void testGlides() {
         std::vector<float> l2(32, 0.3f), r2(32, -0.3f);  // all side: the side's gain shows the ramp
         chProcess(s, st, l2.data(), r2.data(), true, nullptr, 32, kRate);
         CHECK(l2[0] > 0.3f && l2[0] < 0.32f && std::fabs(l2[31] - 0.6f) < 1e-4f, "WIDTH ramps from 100 to 200 percent: %f .. %f", l2[0], l2[31]);
+        // DRIVE: a quiet tone (the curve's straight part) gains 11 dB from AMOUNT 0 to 100 (the slope at 0 of a curve that
+        // keeps the nominal peak): the gain rises through the block, never above where it ends (V1.26 work: the output gain
+        // in a line of its own swelled by 36 dB halfway)
+        // (the envelope from a sine and a cosine run through two strips: the drive is linear at this level)
         ChSettings d = chDefaults();
         d.on = 1u << CH_DRIVE;
         d.driveAmount = 0;
-        ChState sd;
-        std::vector<float> z(320, 0.1f);
-        run(d, sd, z);
-        d.driveAmount = 100;
-        std::vector<float> z2(64, 0.1f);
-        run(d, sd, z2);
-        // with AMOUNT 0 the drive is 0.1 in, 0.1 out; at 100 it is chShape(2.5); in between the gain rises sample by sample
+        ChState ss, sc;
+        std::vector<float> ys(640), yc(640);
+        for (size_t i = 0; i < 640; i++) {
+            const double ph = 6.283185307179586 * 1000.0 * static_cast<double>(i) / 44100.0;
+            ys[i] = static_cast<float>(0.005 * std::sin(ph));
+            yc[i] = static_cast<float>(0.005 * std::cos(ph));
+        }
+        for (size_t i = 0; i < 640; i += kBlock) {
+            if (i == 320) d.driveAmount = 100;
+            chProcess(d, ss, &ys[i], nullptr, false, nullptr, kBlock, kRate);
+            chProcess(d, sc, &yc[i], nullptr, false, nullptr, kBlock, kRate);
+        }
+        std::vector<float> env(640);
+        for (size_t i = 0; i < 640; i++) env[i] = std::sqrt(ys[i] * ys[i] + yc[i] * yc[i]) / 0.005f;
+        const float slope = chDriveNorm(chDriveGain(100), 0.0f) * chDriveGain(100);
         bool rises = true;
-        for (int i = 3; i < 24; i++) rises = rises && (z2[i + 1] > z2[i]);  // (the halfband filter ripples over the first samples)
-        std::printf("   DRIVE 0 -> 100 under a constant 0.1: %.3f %.3f %.3f %.3f ... %.3f\n", z2[0], z2[4], z2[8], z2[16], z2[50]);
-        CHECK(rises && (z2[0] < 0.2f) && std::fabs(z2[50] - chShape(2.5f)) < 1e-3f, "DRIVE's gain rises through the block, from %f to %f", z2[0], z2[50]);
+        float top = 0;
+        for (size_t i = 320; i < 350; i++) rises = rises && (env[i + 1] >= env[i] - 1e-3f);  // (then the halfbands settle, within 1 %)
+        for (size_t i = 320; i < 640; i++) top = std::fmax(top, env[i]);
+        std::printf("   DRIVE 0 -> 100 under a quiet tone, the gain: %.2f | %.2f %.2f %.2f %.2f %.2f | %.2f (its slope %.2f)\n", env[316], env[320], env[328], env[336], env[344], env[352], env[600], slope);
+        CHECK(std::fabs(env[316] - 1.0f) < 0.01f && rises && env[328] > 1.1f && env[336] < 0.6f * slope, "DRIVE's gain rises through the block, not in a step");
+        CHECK(std::fabs(env[600] - slope) < 0.02f * slope && top <= env[600] * 1.01f, "and ends at its slope without swelling past it: %f, top %f", env[600], top);
+    }
+}
+
+// ---- V1.26 (backlog 83): PUNCH and SUSTAIN, the drive's CHARACTER, TONE and MIX, the shelves, the compressor's KNEE, MIX and
+// sidechain filter, the level trim, switching without clicks, and the CHX file block ---------------------------------------
+static double rmsOf(const std::vector<float>& v, size_t from, size_t n) {
+    double s = 0;
+    for (size_t i = from; i < from + n; i++) s += static_cast<double>(v[i]) * v[i];
+    return std::sqrt(s / static_cast<double>(n));
+}
+static double maxD2(const std::vector<float>& v, size_t from, size_t to) {
+    double m = 0;
+    for (size_t i = from + 1; i + 1 < to; i++) m = std::fmax(m, std::fabs(static_cast<double>(v[i + 1]) - 2.0 * v[i] + v[i - 1]));
+    return m;
+}
+// Runs in blocks, with the settings of each block from a function of the sample index, and a trim.
+template <typename F>
+static void runWith(std::vector<float>& x, F set, float trim = 1.0f) {
+    ChState st;
+    for (size_t i = 0; i + kBlock <= x.size(); i += kBlock) chProcess(set(i), st, &x[i], nullptr, false, nullptr, kBlock, kRate, trim);
+}
+// A hit: a 1 kHz tone from 100 ms, decaying with a time constant of 150 ms, silence before.
+static std::vector<float> hit(size_t n, float amp = 0.1f) {
+    std::vector<float> v(n, 0.0f);
+    for (size_t i = 4410; i < n; i++) {
+        const double t = static_cast<double>(i - 4410) / 44100.0;
+        v[i] = static_cast<float>(amp * std::exp(-t / 0.15) * std::sin(6.283185307179586 * 1000.0 * t));
+    }
+    return v;
+}
+
+static void testV126() {
+    const double db = 20.0 / std::log(10.0);
+    // PUNCH and SUSTAIN: neutral is a bypass to the bit; PUNCH lifts the start of a hit and not what follows, SUSTAIN lifts
+    // what follows and not the start; a steady tone keeps its level.
+    {
+        ChSettings s = chDefaults();
+        s.on = 1u << CH_ENV;
+        s.envAttack = 0;
+        s.envDecay = 100;  // HOLD
+        auto x = hit(44100), x0 = x;
+        runWith(x, [&s](size_t) { return s; });
+        CHECK(memcmp(x.data(), x0.data(), x.size() * sizeof(float)) == 0, "ENV at attack 0, HOLD, PUNCH and SUSTAIN neutral: the layer to the bit");
+        auto shaped = [&s](uint8_t punch, uint8_t sustain, std::vector<float> v) {
+            ChSettings t = s;
+            t.envPunch = punch;
+            t.envSustain = sustain;
+            runWith(v, [&t](size_t) { return t; });
+            return v;
+        };
+        const auto p = shaped(100, 50, x0), q = shaped(0, 50, x0), su = shaped(50, 100, x0), sd = shaped(50, 0, x0);
+        auto ratio = [&](const std::vector<float>& y, double ms, double lenMs) {
+            const size_t from = 4410 + static_cast<size_t>(ms * 44.1), n = static_cast<size_t>(lenMs * 44.1);
+            return db * std::log(rmsOf(y, from, n) / rmsOf(x0, from, n));
+        };
+        std::printf("   PUNCH +100 on a hit: %+.1f dB at 0-2 ms, %+.1f at 15 ms, %+.1f at 60 ms; -100: %+.1f at 0-2 ms\n", ratio(p, 0, 2), ratio(p, 15, 2), ratio(p, 60, 5), ratio(q, 0, 2));
+        std::printf("   SUSTAIN +100: %+.1f dB at 0-2 ms, %+.1f at 100 ms, %+.1f at 300 ms; -100: %+.1f at 300 ms\n", ratio(su, 0, 2), ratio(su, 100, 5), ratio(su, 300, 5), ratio(sd, 300, 5));
+        CHECK(ratio(p, 0, 2) > 10.0 && std::fabs(ratio(p, 60, 5)) < 1.0, "PUNCH lifts the start (by %.1f dB) and leaves the body (%.1f dB)", ratio(p, 0, 2), ratio(p, 60, 5));
+        CHECK(ratio(q, 0, 2) < -6.0 && std::fabs(ratio(q, 60, 5)) < 1.0, "PUNCH at its bottom softens the start: %.1f dB", ratio(q, 0, 2));
+        CHECK(ratio(su, 300, 5) > 6.0 && std::fabs(ratio(su, 0, 2)) < 2.0, "SUSTAIN lifts the tail (by %.1f dB) and leaves the start", ratio(su, 300, 5));
+        CHECK(ratio(sd, 300, 5) < -6.0, "SUSTAIN at its bottom cuts the tail: %.1f dB", ratio(sd, 300, 5));
+        // a steady tone, all the way up
+        ChSettings t = s;
+        t.envPunch = 100;
+        t.envSustain = 100;
+        auto steady = sine(60, 0.1f, 44100), st0 = steady;
+        runWith(steady, [&t](size_t) { return t; });
+        const double change = db * std::log(rmsOf(steady, 22050, 22050) / rmsOf(st0, 22050, 22050));
+        CHECK(std::fabs(change) < 0.1, "a steady 60 Hz tone keeps its level under PUNCH and SUSTAIN: %.3f dB", change);
+    }
+    // DRIVE: TONE tilts around 1 kHz, MIX 0 is the dry layer, CHARACTER makes even harmonics and no DC.
+    {
+        ChSettings s = chDefaults();
+        s.on = 1u << CH_DRIVE;
+        s.driveAmount = 0;
+        s.driveTone = 0;
+        const double lo = gainDb(s, 100, 0.01f), hi = gainDb(s, 10000, 0.01f);
+        CHECK(lo > 5.0 && lo < 6.1 && hi < -4.0 && hi > -6.1, "TONE 0: the lows up and the highs down by about 6 dB: %+.2f %+.2f", lo, hi);
+        s.driveTone = 100;
+        CHECK(gainDb(s, 100, 0.01f) < -5.0 && gainDb(s, 10000, 0.01f) > 4.0, "TONE 100: the other way: %+.2f %+.2f", gainDb(s, 100, 0.01f), gainDb(s, 10000, 0.01f));
+        s.driveTone = 50;
+        s.driveAmount = 100;
+        s.driveMix = 0;
+        for (float hz : {40.0f, 1000.0f, 16000.0f}) CHECK(std::fabs(gainDb(s, hz, kChRef)) < 0.05, "MIX 0: the dry layer at %.0f Hz: %f", hz, gainDb(s, hz, kChRef));
+        s.driveMix = 100;
+        s.driveAmount = 60;
+        for (uint8_t ch : {0, 100}) {
+            s.driveChar = ch;
+            ChState st;
+            auto x = sine(100, kChRef, 44100);
+            run(s, st, x);
+            double mean = 0;  // over whole periods (441 samples)
+            for (size_t i = 20000; i < 20000 + 441 * 50; i++) mean += x[i];
+            mean /= 441.0 * 50.0;
+            const double h2 = binHann(x, 200, 20000) / binHann(x, 100, 20000);
+            std::printf("   DRIVE 60, CHARACTER %u: H2 %.1f dB, DC %.2e\n", ch, db * std::log(h2 + 1e-30), mean);
+            if (ch == 0) CHECK(h2 < 1e-5, "CHARACTER 0: no even harmonics: %g", h2);
+            else CHECK(h2 > 0.03 && std::fabs(mean) < 1e-3 * kChRef, "CHARACTER 100: even harmonics (%g) and no DC (%g)", h2, mean);
+        }
+    }
+    // EQ: the shelves at 100 Hz and 8 kHz are the RBJ shelves (Q 0.71); the band at 0 dB stays out of the way.
+    {
+        ChSettings s = chDefaults();
+        s.on = 1u << CH_EQ;
+        s.eqLow = 72;
+        double worst = 0;
+        for (float hz : {30.0f, 100.0f, 300.0f, 3000.0f}) worst = std::fmax(worst, std::fabs(gainDb(s, hz, 0.01f) - db * std::log(exactEqMag(1, 100.0, 18.0, 0.70710678, hz))));
+        s.eqLow = 36;
+        s.eqHigh = 0;
+        for (float hz : {1000.0f, 4000.0f, 8000.0f, 16000.0f}) worst = std::fmax(worst, std::fabs(gainDb(s, hz, 0.01f) - db * std::log(exactEqMag(2, 8000.0, -18.0, 0.70710678, hz))));
+        CHECK(worst < 0.1, "the shelves have the RBJ response: %.3f dB off at worst", worst);
+    }
+    // COMP: the KNEE starts the reduction under the threshold, MIX 0 is the dry layer, the SC FILTER keeps the lows out of the detector.
+    {
+        ChSettings s = chDefaults();
+        s.on = 1u << CH_COMP;
+        s.compThresh = 67;  // -19.8 dB
+        s.compRatio = 6;    // 4:1
+        s.compAttack = 20;
+        s.compRelease = 30;
+        s.compMakeup = 0;
+        const float atThr = std::pow(10.0f, -19.8f / 20.0f);
+        s.compKnee = 0;
+        const double k0 = gainDb(s, 1000, atThr), k0far = gainDb(s, 1000, atThr * 10.0f);
+        s.compKnee = 24;
+        const double k24 = gainDb(s, 1000, atThr), k24far = gainDb(s, 1000, atThr * 10.0f);
+        std::printf("   COMP 4:1, a tone peaking at the threshold: KNEE 0 %+.2f dB, KNEE 24 %+.2f dB; 20 dB over: %+.2f, %+.2f\n", k0, k24, k0far, k24far);
+        CHECK(k0 > -0.05 && k24 < -0.8, "KNEE 24 compresses at the threshold, KNEE 0 does not: %+.2f %+.2f", k24, k0);
+        CHECK(std::fabs(k0far - k24far) < 0.3, "far over the threshold the knee does not matter: %+.2f %+.2f", k0far, k24far);
+        s.compKnee = 6;
+        s.compMix = 0;
+        s.compMakeup = 50;
+        auto x = sine(1000, 0.5f, 8820), x0 = x;
+        runWith(x, [&s](size_t) { return s; });
+        CHECK(memcmp(x.data(), x0.data(), x.size() * sizeof(float)) == 0, "MIX 0: the dry layer to the bit (makeup and all)");
+        s.compMix = 100;
+        s.compMakeup = 0;
+        s.compThresh = 60;  // -24 dB
+        s.compRatio = 13;   // 20:1
+        const double full = gainDb(s, 60, 0.5f);
+        s.compScHp = 100;  // 500 Hz
+        const double filtered = gainDb(s, 60, 0.5f);
+        CHECK(full < -10.0 && filtered > -1.5, "SC FILTER at 500 Hz: a 60 Hz tone no longer pulls the compressor: %+.1f dB without, %+.1f with", full, filtered);
+        s.compScHp = 0;
+        s.compMix = 50;
+        const double half = gainDb(s, 60, 0.5f);
+        CHECK(half > full + 4.0 && half < -2.0, "MIX 50 lies between: %+.1f", half);
+    }
+    // The level trim: the strip works on the layer at the nominal faders, so the faders no longer change its sound, only its
+    // level. Every block that hears the level, with a trim, sounds as the layer scaled by it, then scaled back.
+    {
+        ChSettings s = chDefaults();
+        s.on = (1u << CH_ENV) | (1u << CH_DRIVE) | (1u << CH_FILTER) | (1u << CH_EQ) | (1u << CH_COMP);
+        s.envAttack = 10, s.envDecay = 60, s.envPunch = 80, s.envSustain = 30;
+        s.driveAmount = 60, s.driveChar = 40, s.driveTone = 70, s.driveMix = 80;
+        s.filterType = 1, s.filterCutoff = idxOfHz(5000), s.filterReson = 30;
+        s.eqGain = 48, s.eqLow = 44, s.eqHigh = 30;
+        s.compThresh = 60, s.compRatio = 6, s.compKnee = 6, s.compMix = 80, s.compScHp = 20;
+        const auto x0 = hit(22050, 0.3f);
+        const float faders[2] = {0.05f, 0.4f};
+        std::vector<float> y[2];
+        for (int k = 0; k < 2; k++) {
+            y[k] = x0;
+            for (auto& v : y[k]) v *= faders[k];
+            ChState st;
+            chTrigger(st);
+            for (size_t i = 0; i + kBlock <= y[k].size(); i += kBlock) chProcess(s, st, &y[k][i], nullptr, false, nullptr, kBlock, kRate, chTrimFor(faders[k]));
+            for (auto& v : y[k]) v /= faders[k];
+        }
+        double worst = 0, peak = 0;
+        for (size_t i = 0; i < x0.size(); i++) worst = std::fmax(worst, std::fabs(y[0][i] - y[1][i])), peak = std::fmax(peak, std::fabs(y[1][i]));
+        CHECK(worst < 1e-5 * peak, "two faders 18 dB apart: the same sound, scaled (%.2e of the peak apart)", worst / peak);
+        CHECK(chTrimFor(kChRefFader) == 1.0f && chTrimFor(0.0f) == 1.0f && chTrimFor(1e-9f) == 1.0f && chTrimFor(kChRefFader / 100.0f) == 32.0f, "the trim: 1 at the nominal faders and for a silent note, 32 at most");
+    }
+    // DRIVE and COMP switched on and off in the middle of a tone: no click. The second difference of a step of 1 % of the tone
+    // would be 12 times the tone's own; the 10 ms fades stay under twice it (the COMP's 18 dB of reduction come and go in them,
+    // with the ripple a fast attack has on a loud tone).
+    {
+        for (int blk = 0; blk < 2; blk++) {
+            ChSettings off = chDefaults(), on = chDefaults();
+            on.on = 1u << (blk ? CH_COMP : CH_DRIVE);
+            on.driveAmount = 60;
+            on.compThresh = 40, on.compRatio = 13, on.compAttack = 0;
+            auto x = sine(200, kChRef, 13230);
+            runWith(x, [&](size_t i) { return (i >= 4416 && i < 8832) ? on : off; });
+            const double before = maxD2(x, 1000, 4400), during = maxD2(x, 6000, 8800), after = maxD2(x, 10500, 13200);
+            const double sw = std::fmax(maxD2(x, 4400, 6000), maxD2(x, 8800, 10500)), ref = std::fmax(before, std::fmax(during, after));
+            CHECK(sw < 2.0 * ref, "%s on and off: no click (%.2e at the switches, %.2e steady)", blk ? "COMP" : "DRIVE", sw, ref);
+        }
+    }
+    // The file: CHN of V1.25 leaves the new settings at their defaults; CHX carries them; a bad CHX changes nothing.
+    {
+        ChSettings a[10], b[10];
+        for (int l = 0; l < 10; l++) {
+            a[l] = chDefaults();
+            a[l].driveAmount = static_cast<uint8_t>(l * 9);
+            a[l].envPunch = static_cast<uint8_t>(l * 11), a[l].envSustain = static_cast<uint8_t>(100 - l * 7), a[l].driveChar = static_cast<uint8_t>(l * 3);
+            a[l].driveTone = static_cast<uint8_t>(l * 10), a[l].driveMix = static_cast<uint8_t>(100 - l), a[l].eqLow = static_cast<uint8_t>(l * 8), a[l].eqHigh = static_cast<uint8_t>(72 - l * 8);
+            a[l].compKnee = static_cast<uint8_t>(l * 2), a[l].compMix = static_cast<uint8_t>(l * 5), a[l].compScHp = static_cast<uint8_t>(l * 10);
+        }
+        uint8_t chn[kChFileSize], chx[kChExtFileSize];
+        chWriteBlock(a, chn);
+        chWriteExtBlock(a, chx);
+        CHECK(chReadBlock(b, chn, kChFileSize), "CHN reads");
+        const ChSettings d = chDefaults();
+        bool defaults = true;
+        for (int l = 0; l < 10; l++)
+            defaults = defaults && b[l].driveAmount == a[l].driveAmount && b[l].envPunch == d.envPunch && b[l].envSustain == d.envSustain && b[l].driveChar == d.driveChar && b[l].driveTone == d.driveTone && b[l].driveMix == d.driveMix &&
+                       b[l].eqLow == d.eqLow && b[l].eqHigh == d.eqHigh && b[l].compKnee == d.compKnee && b[l].compMix == d.compMix && b[l].compScHp == d.compScHp;
+        CHECK(defaults, "a song of V1.25 (no CHX): the new settings at their defaults");
+        CHECK(d.envPunch == 50 && d.envSustain == 50 && d.driveChar == 0 && d.driveTone == 50 && d.driveMix == 100 && d.eqLow == 36 && d.eqHigh == 36 && d.compMix == 100 && d.compScHp == 0, "the defaults are neutral");
+        CHECK(chReadExtBlock(b, chx, kChExtFileSize) && memcmp(a, b, sizeof a) == 0, "CHX round trip");
+        ChSettings c[10];
+        for (int l = 0; l < 10; l++) c[l] = d;
+        uint8_t bad[kChExtFileSize];
+        memcpy(bad, chx, sizeof bad);
+        bad[4 + 9 * kChExtBytes + 7] = kChKneeMax + 1;
+        CHECK(!chReadExtBlock(c, bad, kChExtFileSize) && c[9].compKnee == d.compKnee && c[0].envPunch == d.envPunch, "a value out of range in the last layer: nothing changes");
+        memcpy(bad, chx, sizeof bad);
+        bad[3] = 2;
+        CHECK(!chReadExtBlock(c, bad, kChExtFileSize) && !chReadExtBlock(c, chx, kChExtFileSize - 1) && !chReadExtBlock(c, chn, kChFileSize), "another version, a short block or another tag: refused");
     }
 }
 
@@ -640,30 +879,43 @@ int main() {
         run(s, st2, z);
         CHECK(z[0] < 0.05f && z[319] > 0.2f, "a new note restarts the ramp");
     }
-    // DRIVE: unity for small signals, peaks held at full scale, flat, and it aliases less than the same curve at the sample rate.
+    // DRIVE (V1.26): unity for small signals at AMOUNT 0 and flat to 20 kHz, the nominal peak kept at any AMOUNT, a hot input
+    // held near it, and it aliases far less than the same curve at the sample rate.
     {
         ChSettings s = chDefaults();
         s.on = 1u << CH_DRIVE;
         s.driveAmount = 0;
-        for (float hz : {200.0f, 1000.0f, 4000.0f, 8000.0f}) CHECK(std::fabs(gainDb(s, hz, 0.01f)) < 0.5, "drive 0: unity gain at %.0f Hz: %f", hz, gainDb(s, hz, 0.01f));
+        for (float hz : {40.0f, 200.0f, 1000.0f, 4000.0f, 8000.0f, 16000.0f, 20000.0f}) CHECK(std::fabs(gainDb(s, hz, 0.01f)) < 0.05, "drive 0: unity gain at %.0f Hz: %f", hz, gainDb(s, hz, 0.01f));
+        for (uint8_t amt : {30, 60, 100}) {
+            s.driveAmount = amt;
+            ChState st;
+            auto x = sine(1000, kChRef, 8820);
+            run(s, st, x);
+            float peak = 0;
+            for (size_t i = 3000; i < x.size(); i++) peak = std::fmax(peak, std::fabs(x[i]));
+            CHECK(peak / kChRef > 0.97f && peak / kChRef < 1.15f, "AMOUNT %u: a hit at the nominal peak keeps it (within the halfbands' ripple on a clipped wave): %f", amt, peak / kChRef);
+        }
         s.driveAmount = 100;
-        ChState st;
-        auto x = sine(1000, 1.0f, 8820);
-        run(s, st, x);
-        float peak = 0;
-        for (size_t i = 3000; i < x.size(); i++) peak = std::fmax(peak, std::fabs(x[i]));
-        CHECK(peak <= 1.12f && peak > 0.9f, "full drive: peaks stay within about 1 dB of full scale (the halfband filter overshoots a clipped wave): %f", peak);
+        {
+            ChState st;
+            auto x = sine(1000, 1.0f, 8820);  // 17 dB over the nominal peak
+            run(s, st, x);
+            float peak = 0;
+            for (size_t i = 3000; i < x.size(); i++) peak = std::fmax(peak, std::fabs(x[i]));
+            CHECK(peak / kChRef < 1.5f, "full drive holds a hot input near the nominal peak (the halfbands ring on the near-square wave it makes, as any band-limited square does): %f", peak / kChRef);
+        }
         // Harmonics: a sine at 7 kHz driven hard: the 5th harmonic (35 kHz) folds to 9.1 kHz at the sample rate.
         s.driveAmount = 60;
-        const float g = chDriveGain(60), norm = 1.0f / chShape(g);
-        auto a = sine(7000, 0.9f, 44100), naive = a;
+        const float g = chDriveGain(60), norm = chDriveNorm(g, 0.0f);
+        auto a = sine(7000, 2.0f * kChRef, 44100), naive = a;
         for (auto& v : naive) v = chShape(v * g) * norm;
         ChState st2;
         run(s, st2, a);
-        const double over = bin(a, 9100, 20000), plain = bin(naive, 9100, 20000);
-        CHECK(over < plain * 0.4, "oversampling: the folded harmonic is at least 8 dB lower: %g vs %g", over, plain);
-        CHECK(bin(a, 7000, 20000) > 0.3, "the fundamental is still there");
-        // The delay of the oversampling filters is seven samples.
+        const double over = binHann(a, 9100, 20000), plain = binHann(naive, 9100, 20000), fund = binHann(a, 7000, 20000);
+        std::printf("   DRIVE 60 on a 7 kHz sine 6 dB over the nominal peak: the fold at 9.1 kHz %.1f dB (at the sample rate %.1f dB)\n", 20.0 * std::log10(over / fund), 20.0 * std::log10(plain / fund));
+        CHECK(over < plain * 0.0001, "oversampling: the folded harmonic is at least 80 dB lower: %g vs %g", over, plain);
+        CHECK(fund > 0.4 * kChRef, "the fundamental is still there: %g", fund);
+        // The delay of the oversampling filters is five samples.
         ChSettings d = chDefaults();
         d.on = 1u << CH_DRIVE;
         d.driveAmount = 0;
@@ -674,7 +926,7 @@ int main() {
         size_t peakAt = 0;
         for (size_t i = 0; i < imp.size(); i++)
             if (std::fabs(imp[i]) > std::fabs(imp[peakAt])) peakAt = i;
-        CHECK(peakAt == 7, "the drive delays by 7 samples: %zu", peakAt);
+        CHECK(peakAt == 5, "the drive delays by 5 samples: %zu", peakAt);
     }
     // COMP: reduction by the threshold and ratio, nothing below the threshold, makeup, and the sidechain.
     {
@@ -755,9 +1007,10 @@ int main() {
         bool ok = true;
         for (float v : x) ok = ok && std::isfinite(v);
         CHECK(ok, "no non-number leaves the strip");
+        chTrigger(st);  // a new note (the first one's envelope has decayed)
         std::vector<float> y = sine(1000, 0.3f, 8820);
         run(s, st, y);
-        CHECK(rms(y, 4000) > 0.01 && std::isfinite(rms(y, 4000)), "and the chain still makes sound afterwards");
+        CHECK(rms(y, 4000) > 0.01 && std::isfinite(rms(y, 4000)), "and the chain still makes sound afterwards: %g", rms(y, 4000));
     }
     // Changing a setting changes the response within a few milliseconds (the filter glides there).
     {
@@ -853,8 +1106,11 @@ int main() {
             sx += static_cast<double>(noise[i]) * nr[i];
             si += static_cast<double>(n0[i]) * n0[i];
         }
-        const double corr = sx / std::sqrt(sl * sr);
-        CHECK(std::fabs(std::sqrt(sl / si) - 1.0) < 0.1 && std::fabs(std::sqrt(sr / si) - 1.0) < 0.1, "spread keeps the level of each side: %g %g", std::sqrt(sl / si), std::sqrt(sr / si));
+        const double corr = sx / std::sqrt(sl * sr), side = std::sqrt(1.0 + 0.64);  // the side at 0.8 of the middle
+        CHECK(std::fabs(std::sqrt(sl / si) - side) < 0.06 && std::fabs(std::sqrt(sr / si) - side) < 0.06, "spread: each side is the middle and the side signal: %g %g", std::sqrt(sl / si), std::sqrt(sr / si));
+        double monoErr = 0;
+        for (size_t i = 0; i < noise.size(); i++) monoErr = std::fmax(monoErr, std::fabs(0.5 * (static_cast<double>(noise[i]) + nr[i]) - n0[i]));
+        CHECK(monoErr < 1e-6, "spread: the mono sum is the layer itself: %g", monoErr);
         CHECK(std::fabs(corr) < 0.6, "spread decorrelates the pair: %g", corr);
         sp.imgSpread = 0;
         auto n1 = n0;
@@ -886,7 +1142,7 @@ int main() {
         // Every parameter of every block: its byte is inside ChSettings, its range holds, stepping stays inside it, the text is 10 characters of legal font.
         const char* legal = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ !#%+,-./:<>?[]_|";
         for (uint8_t b = 0; b < CH_BLOCKS; b++) {
-            CHECK(chParamCount(static_cast<ChBlock>(b)) >= 1 && chParamCount(static_cast<ChBlock>(b)) <= 6, "block %u has 1 to 6 parameters", b);
+            CHECK(chParamCount(static_cast<ChBlock>(b)) >= 1 && chParamCount(static_cast<ChBlock>(b)) <= 9, "block %u has 1 to 9 parameters", b);
             for (uint8_t i = 0; i < chParamCount(static_cast<ChBlock>(b)); i++) {
                 const ChParamInfo& p = chParam(static_cast<ChBlock>(b), i);
                 CHECK(p.offset < sizeof(ChSettings) && strlen(p.name) == 10 && p.min <= p.max, "param %u.%u", b, i);
@@ -975,6 +1231,7 @@ int main() {
         CHECK(!chReadBlock(back, bad, kChFileSize), "an unknown block switch rejects the block");
     }
     testGlides();
+    testV126();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

@@ -84,15 +84,16 @@ int main() {
         CHECK(std::fabs(dbOf(chvY01(CH_COMP, cc, 1.0f), top, bottom) - (-19.8f + 19.8f / 4.0f + 6.0f)) < 0.3f, "with 6 dB of makeup");
         CHECK(std::fabs(chvMarker(CH_COMP, cc) - (67 * 0.6f) / 60.0f) < 0.01f, "the threshold marker");
     }
-    // ENV: -60 dB at the decay time, the ramp up, and hold.
+    // ENV: the ramp up, then -60 dB at the decay time after it, and hold.
     {
         ChSettings v = chDefaults();
-        v.envAttack = 20;  // 10 ms
+        v.envAttack = 31;  // 10 ms
         v.envDecay = 38;   // 100 ms
         const float span = chvEnvSpanMs(v);
-        CHECK(std::fabs(span - 125.0f) < 1.0f, "the axis is 1.25 times the decay: %f", span);
+        CHECK(std::fabs(span - 135.0f) < 1.0f, "the axis is the attack and 1.25 times the decay: %f", span);
         CHECK(chvY01(CH_ENV, v, 0.0f) < 0.01f, "the ramp starts at 0");
-        CHECK(std::fabs(chvY01(CH_ENV, v, 100.0f / span) - 0.001f) < 0.0006f, "-60 dB at the decay time: %f", chvY01(CH_ENV, v, 100.0f / span));
+        CHECK(std::fabs(chvY01(CH_ENV, v, 10.0f / span) - 1.0f) < 0.01f, "full level at the attack's end: %f", chvY01(CH_ENV, v, 10.0f / span));
+        CHECK(std::fabs(chvY01(CH_ENV, v, 110.0f / span) - 0.001f) < 0.0006f, "-60 dB at the decay time after the attack: %f", chvY01(CH_ENV, v, 110.0f / span));
         v.envDecay = 100;
         CHECK(std::fabs(chvEnvSpanMs(v) - 1000.0f) < 0.1f && std::fabs(chvY01(CH_ENV, v, 0.5f) - 1.0f) < 1e-4f, "hold: the level stays");
     }
@@ -141,7 +142,7 @@ int main() {
     // The value texts of the panel and the plot: a number with its unit, no percent sign, words stay words.
     {
         ChSettings v = chDefaults();
-        v.envAttack = 24;
+        v.envAttack = 40;  // 20 ms
         v.envDecay = 60;
         v.filterCutoff = 70;
         v.compThresh = 70;
@@ -149,11 +150,11 @@ int main() {
         v.imgBass = 30;
         char t[32];
         chvValue(CH_ENV, 0, v, t, sizeof t);
-        CHECK(strcmp(t, "12 MS") == 0, "attack text: '%s'", t);
+        CHECK(strcmp(t, "20 MS") == 0, "attack text: '%s'", t);
         ChSettings f = chDefaults();
-        f.envAttack = 5;
+        f.envAttack = 21;  // 4.6 ms
         chvValue(CH_ENV, 0, f, t, sizeof t);
-        CHECK(strcmp(t, "2.5 MS") == 0, "attack text below 10 ms: '%s'", t);
+        CHECK(strcmp(t, "4.6 MS") == 0, "attack text below 10 ms: '%s'", t);
         chvValue(CH_ENV, 1, v, t, sizeof t);
         CHECK(strcmp(t, "378 MS") == 0, "decay text: '%s'", t);
         v.envDecay = 100;
@@ -174,9 +175,11 @@ int main() {
         CHECK(strcmp(t, "SELF") == 0, "sidechain text: '%s'", t);
         // The envelope axis always holds the whole attack.
         ChSettings e = chDefaults();
-        e.envAttack = 100;  // 50 ms
+        e.envAttack = 100;  // 2 s
         e.envDecay = 0;     // 10 ms
-        CHECK(chvEnvSpanMs(e) >= 100.0f, "the axis shows the whole attack: %f", chvEnvSpanMs(e));
+        CHECK(chvEnvSpanMs(e) >= 2010.0f, "the axis shows the whole attack and the decay after it: %f", chvEnvSpanMs(e));
+        e.envDecay = 100;   // hold
+        CHECK(chvEnvSpanMs(e) >= 4000.0f, "without a decay the axis is the attack twice over: %f", chvEnvSpanMs(e));
     }
     // Geometry: the boxes, the list and the plot are inside the lane area and clear of each other.
     CHECK(chvBoxX(5) + kChvBoxW <= kGsAreaX + kGsAreaW && chvBoxX(0) > kChvListX + kChvListW, "boxes fit and leave the list");

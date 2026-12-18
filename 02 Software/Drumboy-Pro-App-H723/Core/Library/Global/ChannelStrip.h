@@ -3,7 +3,9 @@
 //
 // The order is fixed: ENV, DRIVE, FILTER, EQ, COMP, IMAGE. Each block has its own switch (bit in ChSettings::on); a block that is
 // off costs nothing and a strip with every block off leaves the buffer untouched, bit for bit.
-//   ENV     attack (a ramp up) and decay (an exponential tail: the time to -60 dB); decay 100 = no decay
+//   ENV     attack (a ramp up, 1 ms to 2 s) and then decay (an exponential tail from the end of the attack: the time to -60 dB);
+//           decay 100 = no decay. Until V1.26 the attack went up to 50 ms only and the decay ran from the note's start, so the
+//           attack could not be heard (owner, 2026-12-18) and a long one met a sound already decayed
 //   DRIVE   a soft saturation, run at twice the sample rate (halfband filters) so it does not alias; a full-scale input stays
 //           within about 1 dB of full scale (the filter overshoots a clipped wave by up to 9 %); the oversampling filters
 //           delay the layer by 7 samples (0.16 ms)
@@ -92,7 +94,8 @@ inline bool chOn(const ChSettings& s_, ChBlock b_) { return (s_.on & (1u << b_))
 // --- The parameter scales -------------------------------------------------------------------------------------
 inline float chHz(uint8_t i_) { return 20.0f * powf(10.0f, 3.0f * static_cast<float>(i_ > kChMaxIndex ? kChMaxIndex : i_) / 100.0f); }  // 20 Hz .. 20 kHz
 inline float chQ(uint8_t i_) { return 0.5f * powf(20.0f, static_cast<float>(i_ > kChMaxIndex ? kChMaxIndex : i_) / 100.0f); }           // 0.5 .. 10
-inline float chAttackMs(uint8_t i_) { return 0.5f * static_cast<float>(i_ > kChMaxIndex ? kChMaxIndex : i_); }                          // 0 .. 50 ms
+// noinline: one copy instead of one per caller saves about 1.5 KB of flash; it runs once per block, not per sample
+__attribute__((noinline)) inline float chAttackMs(uint8_t i_) { return (i_ == 0) ? 0.0f : powf(2000.0f, static_cast<float>((i_ > kChMaxIndex ? kChMaxIndex : i_) - 1) / 99.0f); }  // 0 = none, 1 ms .. 2 s
 inline float chDecayMs(uint8_t i_) { return (i_ >= kChMaxIndex) ? 0.0f : 10.0f * powf(400.0f, static_cast<float>(i_) / 99.0f); }       // 10 ms .. 4 s; 0 = none
 inline float chEqDb(uint8_t i_) { return (static_cast<float>(i_ > kChEqGainSteps ? kChEqGainSteps : i_) - 36.0f) * 0.5f; }              // -18 .. +18 dB
 inline float chThreshDb(uint8_t i_) { return -60.0f + 0.6f * static_cast<float>(i_ > kChMaxIndex ? kChMaxIndex : i_); }                 // -60 .. 0 dB
@@ -397,7 +400,7 @@ inline bool chProcess(const ChSettings& s_, ChState& st_, float* l_, float* r_, 
         if (st_.eq.mode == CH_EQ_FRESH) st_.eq.mode = CH_EQ_PARKED;
     }
 
-    // ENV: the ramp and the tail multiply both channels alike
+    // ENV: the ramp, then the tail, multiply both channels alike
     if (chOn(s_, CH_ENV)) {
         const float atkMs = chAttackMs(s_.envAttack), decMs = chDecayMs(s_.envDecay);
         const float atkStep = (atkMs > 0.0f) ? 1000.0f / (atkMs * rate_) : 1.0f;
@@ -408,9 +411,12 @@ inline bool chProcess(const ChSettings& s_, ChState& st_, float* l_, float* r_, 
         for (uint16_t i = 0; i < n_; i++) {
             const float g = ramp * gain;
             for (uint8_t c = 0; c < chans; c++) buf[c][i] *= g;
-            ramp += atkStep;
-            if (ramp > 1.0f) ramp = 1.0f;
-            gain *= decMul;
+            if (ramp < 1.0f) {
+                ramp += atkStep;
+                if (ramp > 1.0f) ramp = 1.0f;
+            } else {
+                gain *= decMul;  // the decay starts where the attack ends
+            }
         }
         if (gain < 1.0e-9f) gain = 0.0f;
         st_.envAttackRamp = ramp;

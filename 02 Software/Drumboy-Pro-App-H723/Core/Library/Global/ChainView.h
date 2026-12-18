@@ -47,12 +47,12 @@ inline void chvDbRange(ChBlock b_, float& top_, float& bottom_) {
         default: top_ = 12.0f, bottom_ = -48.0f; break;  // IMAGE
     }
 }
-// The length of the time axis of the envelope picture (ms): the decay (to -60 dB) with a fifth to spare, and always long enough
-// to show the whole attack.
+// The length of the time axis of the envelope picture (ms): the attack, then the decay (to -60 dB) with a quarter to spare;
+// without a decay, the attack twice over (at least a second).
 inline float chvEnvSpanMs(const ChSettings& s_) {
     const float dec = chDecayMs(s_.envDecay), atk = chAttackMs(s_.envAttack);
-    float span = (dec > 0.0f) ? dec * 1.25f : 1000.0f;
-    if (span < atk * 2.0f) span = atk * 2.0f;
+    float span = (dec > 0.0f) ? atk + dec * 1.25f : 1000.0f;
+    if ((dec <= 0.0f) && (span < atk * 2.0f)) span = atk * 2.0f;
     return (span < 20.0f) ? 20.0f : span;
 }
 
@@ -99,7 +99,7 @@ inline float chvY01(ChBlock b_, const ChSettings& s_, float x01_, uint8_t curve_
         case CH_ENV: {
             const float t = x01_ * chvEnvSpanMs(s_), atk = chAttackMs(s_.envAttack), dec = chDecayMs(s_.envDecay);
             const float ramp = (atk > 0.0f) ? ((t < atk) ? t / atk : 1.0f) : 1.0f;
-            const float tail = (dec > 0.0f) ? expf(-6.9077553f * t / dec) : 1.0f;
+            const float tail = ((dec > 0.0f) && (t > atk)) ? expf(-6.9077553f * (t - atk) / dec) : 1.0f;  // the decay follows the attack
             return chvClamp01(ramp * tail);
         }
         case CH_DRIVE: {

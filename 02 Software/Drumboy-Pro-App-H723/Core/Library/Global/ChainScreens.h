@@ -171,7 +171,7 @@ inline void chvDrawPlotValues(G& g, ChBlock b_, const ChSettings& s_, bool on_) 
     switch (b_) {
         case CH_ENV: {
             const float span = chvEnvSpanMs(s_), atk = chAttackMs(s_.envAttack), dec = chDecayMs(s_.envDecay);
-            const float xa = (atk > 0.0f) ? chvClamp01(atk / span) : 0.0f, xd = (dec > 0.0f) ? chvClamp01(dec / span) : 0.8f;
+            const float xa = (atk > 0.0f) ? chvClamp01(atk / span) : 0.0f, xd = (dec > 0.0f) ? chvClamp01((atk + dec) / span) : 0.8f;  // -60 dB, a decay after the attack
             if (atk > 0.0f) chvPlotLine(g, xa, kGsYellow);
             if (dec > 0.0f) chvPlotLine(g, xd, kGsGray75);
             chvValue(CH_ENV, 0, s_, v, sizeof v);

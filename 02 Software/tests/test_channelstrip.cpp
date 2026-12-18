@@ -2,6 +2,7 @@
 // bypass, NaN safety and the file block; since V1.24 also that the FILTER, EQ and BASS MONO have at rest exactly the
 // response of the biquads they ran as until V1.23, and that moving them clicks far less than those did.
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -480,7 +481,7 @@ int main() {
     // The scales.
     CHECK(std::fabs(chHz(0) - 20.0f) < 0.01f && std::fabs(chHz(100) - 20000.0f) < 1.0f && std::fabs(chHz(50) - 632.5f) < 1.0f, "Hz scale");
     CHECK(std::fabs(chQ(0) - 0.5f) < 1e-4f && std::fabs(chQ(100) - 10.0f) < 1e-3f, "Q scale");
-    CHECK(chAttackMs(0) == 0.0f && chAttackMs(100) == 50.0f && chDecayMs(100) == 0.0f && std::fabs(chDecayMs(0) - 10.0f) < 1e-3f && std::fabs(chDecayMs(99) - 4000.0f) < 1.0f, "ENV scales");
+    CHECK(chAttackMs(0) == 0.0f && std::fabs(chAttackMs(1) - 1.0f) < 1e-4f && std::fabs(chAttackMs(40) - 20.0f) < 0.1f && std::fabs(chAttackMs(100) - 2000.0f) < 0.5f && chDecayMs(100) == 0.0f && std::fabs(chDecayMs(0) - 10.0f) < 1e-3f && std::fabs(chDecayMs(99) - 4000.0f) < 1.0f, "ENV scales");
     CHECK(chEqDb(36) == 0.0f && chEqDb(0) == -18.0f && chEqDb(72) == 18.0f && chThreshDb(0) == -60.0f && std::fabs(chThreshDb(100)) < 1e-4f && chRatio(0) == 1.0f && chRatio(13) == 20.0f && chRatio(200) == 20.0f, "EQ and COMP scales");
 
     // Everything off: the buffers are untouched, bit for bit, even with odd values.
@@ -557,7 +558,7 @@ int main() {
         s.eqGain = 36;
         CHECK(std::fabs(gainDb(s, 1000)) < 0.05, "EQ at 0 dB is transparent");
     }
-    // ENV: the ramp, the tail (-60 dB at the decay time) and no decay.
+    // ENV: the ramp, then the tail (-60 dB at the decay time after the attack), and no decay.
     {
         ChSettings s = chDefaults();
         s.on = 1u << CH_ENV;
@@ -568,13 +569,37 @@ int main() {
         chTrigger(st);
         std::vector<float> x(44100, 1.0f);
         run(s, st, x);
-        const size_t at10 = static_cast<size_t>(0.010 * kRate), at20 = static_cast<size_t>(0.020 * kRate), at100 = static_cast<size_t>(0.100 * kRate);
-        const double d10 = std::exp(-6.9077553 * 0.010 / 0.100), d100 = std::exp(-6.9077553);
+        const double atk = chAttackMs(40) / 1000.0;
+        const size_t at10 = static_cast<size_t>(0.010 * kRate), atkEnd = static_cast<size_t>(atk * kRate), at50 = static_cast<size_t>((atk + 0.050) * kRate),
+                     at100 = static_cast<size_t>((atk + 0.100) * kRate);
         CHECK(x[0] < 0.01f, "the ramp starts at 0: %f", x[0]);
-        CHECK(std::fabs(x[at10] - 0.5 * d10) < 0.03, "half way up the ramp at 10 ms: %f vs %f", x[at10], 0.5 * d10);
-        CHECK(std::fabs(x[at20 + 5] - std::exp(-6.9077553 * 0.020 / 0.100)) < 0.03, "the ramp is up at 20 ms and the tail follows its curve: %f", x[at20 + 5]);
-        CHECK(std::fabs(x[at100] / d100 - 1.0) < 0.12, "-60 dB at the decay time: %f", x[at100]);
+        CHECK(std::fabs(x[at10] - 0.010 / atk) < 0.02, "half way up the ramp at 10 ms, no decay yet: %f vs %f", x[at10], 0.010 / atk);
+        CHECK(x[atkEnd + 2] > 0.995f, "the ramp reaches full level at the attack's end (the decay waits for it): %f", x[atkEnd + 2]);
+        CHECK(std::fabs(x[at50] - std::exp(-6.9077553 * 0.5)) < 0.01, "the tail follows its curve from the attack's end: %f", x[at50]);
+        CHECK(std::fabs(x[at100] / std::exp(-6.9077553) - 1.0) < 0.12, "-60 dB at the decay time after the attack: %f", x[at100]);
         CHECK(x[40000] < 1e-6f, "the tail ends");
+        // A long attack (owner, 2026-12-18: the attack did nothing, it went up to 50 ms only): 2 s, heard as a slow fade-in.
+        {
+            ChSettings l = s;
+            l.envAttack = 100;  // 2 s
+            l.envDecay = 100;   // hold
+            ChState sl;
+            chTrigger(sl);
+            std::vector<float> y(static_cast<size_t>(2.1 * kRate), 1.0f);
+            run(l, sl, y);
+            CHECK(std::fabs(y[static_cast<size_t>(0.5 * kRate)] - 0.25f) < 0.01f && std::fabs(y[static_cast<size_t>(1.0 * kRate)] - 0.5f) < 0.01f, "2 s attack: a quarter at 0.5 s, half at 1 s: %f %f",
+                  y[static_cast<size_t>(0.5 * kRate)], y[static_cast<size_t>(1.0 * kRate)]);
+            CHECK(std::fabs(y[static_cast<size_t>(2.05 * kRate)] - 1.0f) < 1e-3f, "2 s attack: full level after it: %f", y[static_cast<size_t>(2.05 * kRate)]);
+            // with the shortest decay the note still reaches full level before it falls
+            l.envDecay = 0;  // 10 ms
+            ChState sd;
+            chTrigger(sd);
+            std::vector<float> z(static_cast<size_t>(2.1 * kRate), 1.0f);
+            run(l, sd, z);
+            float peak = 0.0f;
+            for (float v : z) peak = std::max(peak, v);
+            CHECK(peak > 0.999f && z.back() < 1e-6f, "2 s attack, 10 ms decay: the peak is whole, then the tail: %f", peak);
+        }
         s.envDecay = 100;
         ChState st2;
         chTrigger(st2);
@@ -599,12 +624,12 @@ int main() {
             run(a, sa, z2);
             CHECK(std::fabs(z2[0] - 1.0f) < 1e-6f, "attack 0 again: %f", z2[0]);
             ChSettings b = a;
-            b.envAttack = 100;  // 50 ms ramp, only started
+            b.envAttack = 100;  // 2 s ramp, only started
             ChState sb;
             chTrigger(sb);
             std::vector<float> w(64, 1.0f);
             run(b, sb, w);
-            CHECK(w[0] < 0.01f, "attack 50 ms: still ramps from 0: %f", w[0]);
+            CHECK(w[0] < 0.01f, "attack 2 s: ramps from 0: %f", w[0]);
             std::vector<float> w2(64, 1.0f);
             run(a, sb, w2);
             CHECK(w2[0] > 0.5f, "turned to attack 0 in the middle of a ramp: the level is whole at once: %f", w2[0]);

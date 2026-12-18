@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "DspMath.h"
+#include "RoomReverb.h"
 #include "SpaceReverb.h"
 #include "SpringReverb.h"
 
@@ -33,6 +34,13 @@ const uint8_t REVERB_SPRING = 1;
 const uint8_t REVERB_SPACE = 2;
 const uint8_t kReverbTypeCount = 3;
 const uint8_t kReverbExtras = 4;
+
+// The memory every engine shares (Reverb::pool, in the DTCM): the largest type's, the SPACE's 20,644 floats (81 KB).
+const uint32_t kReverbPoolFloats = 20650;
+static_assert((spaceMemoryFloats() <= kReverbPoolFloats) && (springMemoryFloats() <= kReverbPoolFloats) && (roomMemoryFloats() <= kReverbPoolFloats), "the pool holds every type");
+
+// The ROOM's SURROUND at start: 14 = 70 % wide (until V1.26 it was 5, a delay of the right channel of 5 ms; Global.h's kInitialReverbSurround).
+const uint8_t kInitialReverbSurroundRoom = 14;
 
 const uint8_t kReverbSetMax = 100;      // SIZE, DECAY, DAMPING and the extras: 0 to 100
 const uint8_t kReverbSurroundMax = 20;  // SURROUND: 0 to 20 (a step is 5 %)
@@ -50,7 +58,7 @@ inline ReverbSet reverbDefaultSet(uint8_t type_) {
         case REVERB_SPACE:
             return ReverbSet{40, 65, 50, 20, {78, 50, 35, 0}};
         default:
-            return ReverbSet{25, 50, 30, 5, {0, 0, 0, 0}};  // ROOM: kInitialReverbSize ... Surround
+            return ReverbSet{25, 50, 30, kInitialReverbSurroundRoom, {0, 0, 0, 0}};  // ROOM: kInitialReverbSize ... Surround
     }
 }
 
@@ -75,11 +83,29 @@ DSPNOINLINE inline SpringSettings springFromSet(const ReverbSet& s_) {
     r.loopLen[1] = static_cast<uint16_t>((static_cast<uint32_t>(len0) * 1176u + 500u) / 1000u);
     r.loopGain = 0.78f + 0.19f * reverbUnit(s_.decay);                              // 0.78 .. 0.97
     r.lossHz = 7000.0f * expf(-1.5404f * reverbUnit(s_.damping));                   // 7000 .. 1500 Hz (more damping: duller)
-    r.disp = -(0.45f + 0.35f * reverbUnit(s_.x[0]));                                // TWANG: -0.45 .. -0.80
-    r.stages = static_cast<uint8_t>(24 + (72u * ((s_.x[1] > kReverbSetMax) ? kReverbSetMax : s_.x[1]) + 50u) / 100u);  // DRIP: 24 .. 96
+    r.disp = 0.35f + 0.40f * reverbUnit(s_.x[0]);                                   // TWANG: 0.35 .. 0.75 (until V1.26 -0.45 .. -0.80, K = 1)
+    r.stages = static_cast<uint8_t>(20 + (60u * ((s_.x[1] > kReverbSetMax) ? kReverbSetMax : s_.x[1]) + 50u) / 100u);  // DRIP: 20 .. 80
     r.drive = 1.0f + 2.5f * reverbUnit(s_.x[2]);                                    // CRACK: 1 .. 3.5
-    r.inLpHz = 2500.0f * powf(3.2f, reverbUnit(s_.x[3]));                           // TONE: 2500 .. 8000 Hz
+    r.inLpHz = 2500.0f * powf(2.4f, reverbUnit(s_.x[3]));                           // TONE: 2500 .. 6000 Hz (the tank gives little above 4.4 kHz)
     r.inHpHz = 140.0f;
+    return r;
+}
+
+// Room: SIZE and DECAY set the reverb time as the old ROOM's comb feedback did (fb = 0.70 + 0.15 size + 0.13 decay over combs of 31 ms
+// on average: RT60 = -3 x 0.0313 / log10(fb), 0.6 s to 10.7 s), DAMPING how much sooner the highs die as its comb lowpass did (the gain
+// at Nyquist (1 - d) / (1 + d), d = 0.05 + 0.45 damping), and SIZE the lines' and the reflections' spacing (0.5 to 1).
+DSPNOINLINE inline RoomSettings roomFromSet(const ReverbSet& s_, float sampleRate_ = 44100.0f) {
+    RoomSettings r;
+    const float fb = 0.70f + 0.15f * reverbUnit(s_.size) + 0.13f * reverbUnit(s_.decay);
+    const float lfb = log10f(fb);
+    const float d1 = 0.05f + 0.45f * reverbUnit(s_.damping);
+    r.tail.decaySec = -3.0f * 0.03125f / lfb;
+    r.tail.highRatio = lfb / (lfb + log10f((1.0f - d1) / (1.0f + d1)));
+    r.tail.sizeScale = kRoomLayout.scaleMin + (1.0f - kRoomLayout.scaleMin) * reverbUnit(s_.size);
+    r.tail.diffusion = 0.6f;
+    r.tail.modDepth = 3.5f;
+    r.tail.modRateHz = 0.7f;
+    r.erCoef = 1.0f - expf(-6.2831853f * (9000.0f - 5000.0f * reverbUnit(s_.damping)) / sampleRate_);  // the reflections: 9 to 4 kHz
     return r;
 }
 
@@ -90,7 +116,7 @@ DSPNOINLINE inline SpaceSettings spaceFromSet(const ReverbSet& s_) {
     r.decaySec = 0.4f * powf(25.0f, reverbUnit(s_.decay));                          // 0.4 .. 10 s
     r.highRatio = powf(0.08f, reverbUnit(s_.damping));                              // 1 .. 0.08
     r.diffusion = 0.8f * reverbUnit(s_.x[0]);                                       // DIFFUSE: 0 .. 0.8
-    r.modDepth = 8.0f * reverbUnit(s_.x[1]);                                        // DRIFT: 0 .. 8 samples
+    r.modDepth = 24.0f * reverbUnit(s_.x[1]);                                       // DRIFT: 0 .. 24 samples (until V1.26 0 .. 8)
     r.modRateHz = 0.1f * powf(15.0f, reverbUnit(s_.x[2]));                          // SPEED: 0.1 .. 1.5 Hz
     return r;
 }
@@ -98,16 +124,16 @@ DSPNOINLINE inline SpaceSettings spaceFromSet(const ReverbSet& s_) {
 // The width of the new types' stereo pair: the side signal's share (SURROUND 0..20 = 0..100 %).
 inline float reverbWidth(uint8_t surround_) { return static_cast<float>((surround_ > kReverbSurroundMax) ? kReverbSurroundMax : surround_) * (1.0f / static_cast<float>(kReverbSurroundMax)); }
 
-// What the engine's output is multiplied by so that at the default settings a type is as loud as the ROOM at its own (test_reverbtypes
+// What the engine's output is multiplied by so that at the default settings a type is as loud as the ROOM until V1.26 at its own (test_reverbtypes
 // measures the tail of each, 0.35 to 1.35 s after a click, and compares them). Changing a mapping above means measuring these again.
 inline float reverbOutScale(uint8_t type_) {
     switch (type_) {
         case REVERB_SPRING:
-            return 0.160f;
+            return 0.189f;   // (0.160 until V1.26)
         case REVERB_SPACE:
             return 0.0755f;
         default:
-            return 1.0f;
+            return 0.445f;   // the ROOM rebuilt in V1.26, as loud as the old one (which was 1.0)
     }
 }
 

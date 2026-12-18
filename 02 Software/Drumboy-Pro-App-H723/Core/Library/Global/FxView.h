@@ -92,8 +92,6 @@ inline float fvLoopT60(float tau_, float gain_) {
 
 // ---- REVERB -----------------------------------------------------------------------------------------------------------------
 
-// The ROOM's combs and their mean length (Global.h, struct Reverb: comb1Size .. comb8Size; test_reverbtypes' RoomRef has them too).
-const uint16_t kFvRoomComb[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
 
 struct FvTail {
     float preSec;      // PREDELAY
@@ -103,43 +101,60 @@ struct FvTail {
     float boingSec;    // the SPRING's round trip at the lows (its repeats); 0 for the others
 };
 
-// The ROOM (Global.h: updateFeedback, updateDamping; processReverbComb): per comb, what goes round is feedback x the damping lowpass
-// filterState = out (1 - d1) + filterState d1.
-FVSMALL inline FvTail fvRoomTail(const ReverbSet& s_) {
+// A feedback delay network (SpaceReverb.h: the SPACE, and the ROOM's tail): every line loses the same dB per second at DC (the decay
+// set); the highs follow each line's lowpass.
+FVSMALL inline FvTail fvFdnTail(const SpaceSettings& sp_, const FdnLayout& lay_) {
     FvTail t;
-    const float fb = 0.70f + reverbUnit(s_.size) * 0.15f + reverbUnit(s_.decay) * 0.13f;
-    const float d1 = 0.05f + reverbUnit(s_.damping) * 0.45f;
+    const float scale = fvClamp(sp_.sizeScale, lay_.scaleMin, 1.0f);
+    const float rtLow = !(sp_.decaySec > 0.05f) ? 0.05f : sp_.decaySec;
+    const float ratio = !(sp_.highRatio > 0.02f) ? 0.02f : ((sp_.highRatio > 1.0f) ? 1.0f : sp_.highRatio);
     const float hz[2] = {kFvLowHz, kFvHighHz};
     for (uint8_t k = 0; k < 2; k++) {
-        // each comb falls at its own rate; the tail is their sum, which the slower (longer) ones carry: the mean of the rates
-        float rate = 0.0f;  // dB per second
-        for (uint8_t c = 0; c < 8; c++) {
-            const float tau = static_cast<float>(kFvRoomComb[c]) / kFvRate;
-            rate += 20.0f * log10f(fb * fvOnePoleMag(1.0f - d1, hz[k])) / tau;
+        float rate = 0.0f;
+        for (uint8_t i = 0; i < kSpaceLines; i++) {
+            const float tau = static_cast<float>(lay_.line[i]) * scale / kFvRate;
+            const float gDc = powf(10.0f, -3.0f * tau / rtLow);
+            const float gNy = powf(10.0f, -3.0f * tau / (rtLow * ratio));
+            const float r = gNy / gDc, p = (1.0f - r) / (1.0f + r);
+            rate += 20.0f * log10f(gDc * fvOnePoleMag(1.0f - p, hz[k])) / tau;
         }
-        rate /= 8.0f;
+        rate /= static_cast<float>(kSpaceLines);
         t.t60[k] = (rate < -0.6f) ? -kFvRangeDb / rate : kFvForever;
         t.startDb[k] = 0.0f;
     }
-    t.firstSec = static_cast<float>(kFvRoomComb[0]) / kFvRate;
+    t.firstSec = static_cast<float>(lay_.line[0]) * scale / kFvRate;
     t.boingSec = 0.0f;
     t.preSec = 0.0f;
     return t;
 }
 
-// The SPRING (SpringReverb.h): the loop is the delay, `stages` allpass sections, the loss lowpass and the gain; the input goes through
-// the transducer's band (a high-pass at inHpHz, a lowpass at inLpHz: TONE).
+// The ROOM (RoomReverb.h, V1.26): the network with the room's lines; the first reflection comes before the tail.
+FVSMALL inline FvTail fvRoomTail(const ReverbSet& s_) {
+    const RoomSettings rs = roomFromSet(s_, kFvRate);
+    FvTail t = fvFdnTail(rs.tail, kRoomLayout);
+    t.firstSec = 97.0f * fvClamp(rs.tail.sizeScale, kRoomLayout.scaleMin, 1.0f) / kFvRate;
+    return t;
+}
+
+// The SPACE (SpaceReverb.h).
+FVSMALL inline FvTail fvSpaceTail(const ReverbSet& s_) { return fvFdnTail(spaceFromSet(s_), kSpaceLayout); }
+
+// The SPRING (SpringReverb.h): the loop is the delay, `stages` stretched allpass sections, the lowpass at fC, the loss lowpass and the
+// gain; the input goes through the transducer's band (a high-pass at inHpHz, a lowpass at inLpHz: TONE).
 FVSMALL inline FvTail fvSpringTail(const ReverbSet& s_) {
     FvTail t;
     const SpringSettings sp = springFromSet(s_);
-    const float a = fvClamp(sp.disp, -0.95f, -0.05f);
+    const float a = fvClamp(sp.disp, 0.05f, 0.9f);
     const float g = fvClamp(sp.loopGain, 0.0f, 0.99f);
     const float loss = fvOnePoleCoef(sp.lossHz), inLp = fvOnePoleCoef(sp.inLpHz), inHp = fvOnePoleCoef(sp.inHpHz);
     const float len = 0.5f * (static_cast<float>(sp.loopLen[0]) + static_cast<float>(sp.loopLen[1]));
     const float hz[2] = {kFvLowHz, kFvHighHz};
     for (uint8_t k = 0; k < 2; k++) {
-        const float trip = (len + static_cast<float>(sp.stages) * fvAllpassDelay(a, hz[k])) / kFvRate;
-        t.t60[k] = fvLoopT60(trip, g * fvOnePoleMag(loss, hz[k]));
+        // a stretched section (z^-K for z^-1) delays K times what a first-order one does at K times the frequency
+        const float trip = (len + static_cast<float>(sp.stages) * kSpringStretch * fvAllpassDelay(a, hz[k] * kSpringStretch)) / kFvRate;
+        const float fcRatio = hz[k] / (0.1f * kFvRate);
+        const float fcMag = 1.0f / sqrtf(1.0f + fcRatio * fcRatio * fcRatio * fcRatio * fcRatio * fcRatio * fcRatio * fcRatio);  // the loop's lowpass at fC
+        t.t60[k] = fvLoopT60(trip, g * fvOnePoleMag(loss, hz[k]) * fcMag);
         // the band: lowpass, then the high-pass that takes the lowpass's own low part away (x - lp(x))
         const float lpMag = fvOnePoleMag(inLp, hz[k]);
         const float hpLow = fvOnePoleMag(inHp, hz[k]);  // the part the high-pass removes, roughly in phase at these frequencies
@@ -150,33 +165,6 @@ FVSMALL inline FvTail fvSpringTail(const ReverbSet& s_) {
             t.firstSec = trip;
         }
     }
-    t.preSec = 0.0f;
-    return t;
-}
-
-// The SPACE (SpaceReverb.h): every line loses the same dB per second at DC (the decay set); the highs follow each line's lowpass.
-FVSMALL inline FvTail fvSpaceTail(const ReverbSet& s_) {
-    FvTail t;
-    const SpaceSettings sp = spaceFromSet(s_);
-    const float scale = SpaceReverb::clampScale(sp.sizeScale);
-    const float rtLow = !(sp.decaySec > 0.05f) ? 0.05f : sp.decaySec;
-    const float ratio = !(sp.highRatio > 0.02f) ? 0.02f : ((sp.highRatio > 1.0f) ? 1.0f : sp.highRatio);
-    const float hz[2] = {kFvLowHz, kFvHighHz};
-    for (uint8_t k = 0; k < 2; k++) {
-        float rate = 0.0f;
-        for (uint8_t i = 0; i < kSpaceLines; i++) {
-            const float tau = static_cast<float>(kSpaceLayout.line[i]) * scale / kFvRate;
-            const float gDc = powf(10.0f, -3.0f * tau / rtLow);
-            const float gNy = powf(10.0f, -3.0f * tau / (rtLow * ratio));
-            const float r = gNy / gDc, p = (1.0f - r) / (1.0f + r);
-            rate += 20.0f * log10f(gDc * fvOnePoleMag(1.0f - p, hz[k])) / tau;
-        }
-        rate /= static_cast<float>(kSpaceLines);
-        t.t60[k] = (rate < -0.6f) ? -kFvRangeDb / rate : kFvForever;
-        t.startDb[k] = 0.0f;
-    }
-    t.firstSec = static_cast<float>(kSpaceLayout.line[0]) * scale / kFvRate;
-    t.boingSec = 0.0f;
     t.preSec = 0.0f;
     return t;
 }

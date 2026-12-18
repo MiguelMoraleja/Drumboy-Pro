@@ -2,7 +2,7 @@
 // on a pixel buffer with the firmware's own font tables: every pixel inside the lane area, only characters the font has, no overlapping
 // texts, the lines and bars where the numbers put them, and the pictures with GS_DUMP_DIR.
 //
-// The tails: the ROOM (a copy of the firmware's Freeverb, mock/roomref.h), the SPRING and the SPACE (their headers) get a burst of
+// The tails: the ROOM (RoomReverb.h since V1.26), the SPRING and the SPACE (their headers) get a burst of
 // noise; the output through a band filter at 250 Hz and at 4 kHz gives the time to fall 60 dB (Schroeder), which the view's lines
 // must match. The repeats: the firmware's delay loop on a 250 Hz and a 4 kHz tone burst.
 
@@ -75,17 +75,20 @@ static void render(uint8_t type, const ReverbSet& s, float seconds, std::vector<
     const size_t n = static_cast<size_t>(seconds * kFs);
     out.assign(n, 0.0f);
     rngState = 4242;
-    std::vector<float> mem(springMemoryFloats() > spaceMemoryFloats() ? springMemoryFloats() : spaceMemoryFloats(), 0.0f);
-    RoomRef room;
+    std::vector<float> mem(kReverbPoolFloats, 0.0f);
+    RoomReverb room;  // the ROOM as the unit runs it since V1.26
     SpringPair sp;
     SpaceReverb sr;
-    if (type == REVERB_ROOM) room.init(s);
+    if (type == REVERB_ROOM) room.init(mem.data(), roomFromSet(s, kFs), kFs);
     else if (type == REVERB_SPRING) sp.init(mem.data(), springFromSet(s), kFs);
     else sr.init(mem.data(), spaceFromSet(s), kFs);
     for (size_t i = 0; i < n; i++) {
         const float in = (i < 441) ? 0.5f * rnd() : 0.0f;
         float l = 0.0f, r = 0.0f;
-        if (type == REVERB_ROOM) l = r = room.process(in);
+        if (type == REVERB_ROOM) {
+            room.process(in, l, r);
+            if ((i & 31) == 31) room.renorm();
+        }
         else if (type == REVERB_SPRING) sp.process(in, l, r);
         else {
             sr.process(in, l, r);

@@ -20992,12 +20992,10 @@ void Controller::reverb_setLowCut(uint8_t lowCut_) {
 }
 
 void Controller::reverb_setSurround(uint8_t surround_) {
-    /// @brief Sets reverb surround. ROOM: the delay of the right channel, which the audio path crossfades to (20 ms, V1.23; until
-    /// V1.22 the reverb faded out and back). SPRING and SPACE: their width, read by the audio path at once.
+    /// @brief Sets reverb surround: the width of the type's stereo pair, read by the audio path at once (V1.26 for the ROOM too;
+    /// until then the ROOM's was the delay of its right channel).
     if ((surround_ < kMinReverbSurround) || (surround_ > kMaxReverbSurround)) return;
     reverb.surround = surround_;
-    if (reverb.type == REVERB_ROOM) reverb.setSurround(kReverbSurroundDataLibrary[surround_].data);
-    if (loadAction && (reverb.type == REVERB_ROOM)) return;
     if (menu == REVERB_MENU) lcd_drawReverb_SurroundData();
     lcd_updateGlobalMenuData(ENC_REVERB_SURROUND);
 }
@@ -31080,127 +31078,43 @@ void Controller::processAudioReverb() {
             revIn[i] = finiteOrZero(reverbTapRun(reverb.preTap, reverb.preDelayBuffer, reverb.kPreDelayBufferSize, reverb.preDelay_recordInterval, revIn[i] + REVERB_ANTI_DENORMAL));
         }
 
-        float apFB = reverb.apassFeedback;
-
-        // Pre-calculate scaler for comb filter inputs to prevent clipping
-        const float kCombInputScale = 0.015f;
-
         // The reverb runs once on the mid signal (L+R)/2; the difference between the channels (the pan
         // of the dry signal) goes around it with the reverb's dry level (centred: no difference).
         const float revDry = (reverb.genTransition.active ? ((reverb.dryFloat * reverb.genTransition.activeWet) + reverb.genTransition.activeDry) : reverb.dryFloat) * fxDryScale;
-        if (reverb.engineType != REVERB_ROOM) {
-            // SPRING or SPACE (ReverbTypes.h): the engine gives a stereo pair of its own; SURROUND is its width (the side signal's share).
-            float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE];
-            const float* dryIn = monoIn;
-            const bool spring = (reverb.engineType == REVERB_SPRING);
-            const float outScale = reverbOutScale(reverb.engineType);
-            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
-                const float reverbInput = revIn[i];
-                float l, r;
-                if (spring) {
-                    reverb.spring.process(reverbInput, l, r);
-                } else {
-                    reverb.space.process(reverbInput, l, r);
-                }
-                wetL[i] = l * outScale;
-                wetR[i] = r * outScale;
-            }
-            if (!spring) reverb.space.renorm();
-            const float width = reverbWidth(reverb.surround);
-            const float wetGain = reverb.wetFloat * dubReverbGain(dubMix.on);
-            const float dryGain = reverb.dryFloat * fxDryScale;
-            const bool gt = reverb.genTransition.active;
-            const float aW = reverb.genTransition.activeWet, aD = reverb.genTransition.activeDry;
-            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
-                const float side = 0.5f * (audioReverb_L[i] - audioReverb_R[i]) * revDry;
-                const float mid = 0.5f * (wetL[i] + wetR[i]);
-                const float sd = 0.5f * (wetL[i] - wetR[i]) * width;
-                const float wg = wetGain * nextFade();
-                wetPeak = fmaxf(wetPeak, (fabsf(mid) + fabsf(sd)) * wg);  // the louder of mid + sd and mid - sd
-                float outL = (mid + sd) * wg + dryIn[i] * dryGain;
-                float outR = (mid - sd) * wg + dryIn[i] * dryGain;
-                if (gt) {  // the fade of ACTIVE or PREDELAY: the same crossfade as the ROOM's (the dry of a transition is off in DUB too)
-                    outL = (outL * aW) + (dryIn[i] * aD * fxDryScale);
-                    outR = (outR * aW) + (dryIn[i] * aD * fxDryScale);
-                }
-                audioReverb_L[i] = outL + side;
-                audioReverb_R[i] = outR - side;
-            }
-            reverb.typeFade = fade;
-            fxPeak[2][0] = fmaxf(fxPeak[2][0], finiteOrZero(inPeak));
-            fxPeak[2][1] = fmaxf(fxPeak[2][1], finiteOrZero(wetPeak));
-            return;
+        // ROOM, SPRING or SPACE (ReverbTypes.h): the engine gives a stereo pair of its own; SURROUND is its width (the side signal's share).
+        float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE];
+        const float* dryIn = monoIn;
+        const float outScale = reverbOutScale(reverb.engineType);
+        switch (reverb.engineType) {
+            case REVERB_SPRING:
+                for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) reverb.spring.process(revIn[i], wetL[i], wetR[i]);
+                break;
+            case REVERB_SPACE:
+                for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) reverb.space.process(revIn[i], wetL[i], wetR[i]);
+                reverb.space.renorm();
+                break;
+            default:
+                for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) reverb.room.process(revIn[i], wetL[i], wetR[i]);
+                reverb.room.renorm();
+                break;
         }
-        // The ROOM's comb coefficients glide to the ones set (SIZE, DECAY, DAMPING: 30 ms, V1.23), ramped through the block; the
-        // right channel's delay (SURROUND) crossfades to a new one (20 ms) instead of fading the reverb out and back.
-        const float fb0 = reverb.runFeedback, d10 = reverb.runDecay1;
-        reverb.runFeedback = reverbGlide(fb0, reverb.combFeedback, reverb.roomGlide);
-        reverb.runDecay1 = reverbGlide(d10, reverb.combDecay1, reverb.roomGlide);
-        const float dFB = (reverb.runFeedback - fb0) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
-        const float dD1 = (reverb.runDecay1 - d10) * (1.0f / static_cast<float>(I2S_BLOCK_SIZE));
-        float cFB = fb0, cD1 = d10;
-        reverbTapBlock(reverb.surTap, reverb.surround_lag, reverb.kSurroundBufferSize);
+        const float width = reverbWidth(reverb.surround);
+        const float wetGain = reverb.wetFloat * dubReverbGain(dubMix.on) * outScale;
+        const float dryGain = reverb.dryFloat * fxDryScale;
+        const bool gt = reverb.genTransition.active;
+        const float aW = reverb.genTransition.activeWet, aD = reverb.genTransition.activeDry;
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
-            const float inL = audioReverb_L[i], inR = audioReverb_R[i];
-            const float inputSample = monoIn[i];
-            const float side = 0.5f * (inL - inR) * revDry;
-            cFB += dFB;
-            cD1 += dD1;
-            const float cD2 = 1.0f - cD1;
-
-            // 3.1 PRE-DELAY: done for the block above (LOW CUT, then the delay line)
-            const float reverbInput = revIn[i];
-
-            // 3.2 COMB FILTERS (Parallel)
-            float inputComb = reverbInput * kCombInputScale;
-
-            reverb.comb1Out = processReverbComb(reverb.comb1Buffer, reverb.comb1Index, reverb.comb1Size, reverb.comb1Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb2Out = processReverbComb(reverb.comb2Buffer, reverb.comb2Index, reverb.comb2Size, reverb.comb2Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb3Out = processReverbComb(reverb.comb3Buffer, reverb.comb3Index, reverb.comb3Size, reverb.comb3Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb4Out = processReverbComb(reverb.comb4Buffer, reverb.comb4Index, reverb.comb4Size, reverb.comb4Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb5Out = processReverbComb(reverb.comb5Buffer, reverb.comb5Index, reverb.comb5Size, reverb.comb5Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb6Out = processReverbComb(reverb.comb6Buffer, reverb.comb6Index, reverb.comb6Size, reverb.comb6Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb7Out = processReverbComb(reverb.comb7Buffer, reverb.comb7Index, reverb.comb7Size, reverb.comb7Filter, inputComb, cFB, cD1, cD2);
-            reverb.comb8Out = processReverbComb(reverb.comb8Buffer, reverb.comb8Index, reverb.comb8Size, reverb.comb8Filter, inputComb, cFB, cD1, cD2);
-
-            float combSum = reverb.comb1Out + reverb.comb2Out + reverb.comb3Out + reverb.comb4Out + reverb.comb5Out + reverb.comb6Out + reverb.comb7Out + reverb.comb8Out;
-
-            // 3.3 ALL-PASS FILTERS (Serial Diffusion)
-            reverb.apass1Out = processReverbAllpass(reverb.apass1Buffer, reverb.apass1Index, reverb.apass1Size, combSum, apFB);
-            reverb.apass2Out = processReverbAllpass(reverb.apass2Buffer, reverb.apass2Index, reverb.apass2Size, reverb.apass1Out, apFB);
-            reverb.apass3Out = processReverbAllpass(reverb.apass3Buffer, reverb.apass3Index, reverb.apass3Size, reverb.apass2Out, apFB);
-            reverb.apass4Out = processReverbAllpass(reverb.apass4Buffer, reverb.apass4Index, reverb.apass4Size, reverb.apass3Out, apFB);
-
-            float processedSignal = reverb.apass4Out;
-
-            // 3.4 OUTPUT MIXING & SURROUND
-            float finalReverb;
-            float outL, outR;
-
-            // Apply manual wet/dry mix
-            const float wetSample = processedSignal * reverb.wetFloat * dubReverbGain(dubMix.on) * nextFade();
-            wetPeak = fmaxf(wetPeak, fabsf(wetSample));
-            float mixedSignal = wetSample + (inputSample * reverb.dryFloat * fxDryScale);
-
-            // Handle Parameter Transitions
-            if (reverb.genTransition.active) {
-                finalReverb = (mixedSignal * reverb.genTransition.activeWet) + (inputSample * reverb.genTransition.activeDry * fxDryScale);  // the dry of a transition is off in DUB too
-                const float delayed = reverbTapRun(reverb.surTap, reverb.surroundBuffer, reverb.kSurroundBufferSize, reverb.surround_recordInterval, finalReverb);
-
-                if ((reverb.genTransition.mode == REV_MODE_ACTIVE) || (reverb.genTransition.mode == REV_MODE_SURROUND)) {
-                    outL = finalReverb;
-                    outR = (delayed * reverb.genTransition.activeWet) + (finalReverb * reverb.genTransition.activeDry);
-                } else {
-                    outL = finalReverb;
-                    outR = delayed;
-                }
-            } else {
-                finalReverb = mixedSignal;
-                outL = finalReverb;
-                outR = reverbTapRun(reverb.surTap, reverb.surroundBuffer, reverb.kSurroundBufferSize, reverb.surround_recordInterval, finalReverb);
+            const float side = 0.5f * (audioReverb_L[i] - audioReverb_R[i]) * revDry;
+            const float mid = 0.5f * (wetL[i] + wetR[i]);
+            const float sd = 0.5f * (wetL[i] - wetR[i]) * width;
+            const float wg = wetGain * nextFade();
+            wetPeak = fmaxf(wetPeak, (fabsf(mid) + fabsf(sd)) * wg);  // the louder of mid + sd and mid - sd
+            float outL = (mid + sd) * wg + dryIn[i] * dryGain;
+            float outR = (mid - sd) * wg + dryIn[i] * dryGain;
+            if (gt) {  // the fade of ACTIVE or PREDELAY (the dry of a transition is off in DUB too)
+                outL = (outL * aW) + (dryIn[i] * aD * fxDryScale);
+                outR = (outR * aW) + (dryIn[i] * aD * fxDryScale);
             }
-
-            // Final block output write
             audioReverb_L[i] = outL + side;
             audioReverb_R[i] = outR - side;
         }
@@ -31399,39 +31313,19 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
 
                 uint32_t recIdx = chorus_.recordInterval;
                 float dataChorusAccum = 0.0f;
+                float voice[2];
 
                 // 1. DUAL VOICE PROCESSING LOOP
-                // We process two independent delay taps modulated by triangle LFOs.
+                // Two delay taps, each swept by a sine (EffectDsp.h, V1.26: until then a triangle, whose turn at each end jumped the pitch
+                // from sharp to flat) and read between four samples (cubic: the linear read dulled the highs as the point moved).
                 for (uint8_t i = 0; i < 2; i++) {
                     ChorusDelay& cD = chorus_.chorusDelay[i];
-
-                    // --- LFO Management ---
-                    cD.shiftInterval += cD.shiftInc;
-                    if (cD.shiftInterval <= cD.shiftMin) {
-                        cD.shiftInc = fabsf(cD.shiftInc);
-                        cD.shiftInterval = cD.shiftMin;
-                    } else if (cD.shiftInterval >= cD.shiftMax) {
-                        cD.shiftInc = -fabsf(cD.shiftInc);
-                        cD.shiftInterval = cD.shiftMax;
-                    }
-
-                    // --- Fractional Delay Calculation ---
-                    float readPos = (float)cD.playInterval + cD.shiftInterval;
+                    cD.shiftInterval = fxSineShift(cD.phase, cD.shiftMin, cD.shiftMax, cD.shiftInc, sinFast);
 
                     // Circular Wrap (constant time: a loop here never ended for an infinity)
-                    readPos = wrapRange(readPos, bufSizeFloat);
-
-                    // Linear Interpolation
-                    int32_t indexA = (int32_t)readPos;
-                    int32_t indexB = (indexA + 1) % bufSizeInt;
-                    float frac = readPos - (float)indexA;
-
-                    float sampleA = chorusBuffer[indexA];
-                    float sampleB = chorusBuffer[indexB];
-                    float interpolated = sampleA + ((sampleB - sampleA) * frac);
-
-                    // Accumulate voice output
-                    dataChorusAccum += interpolated * cD.mix;
+                    const float readPos = wrapRange((float)cD.playInterval + cD.shiftInterval, bufSizeFloat);
+                    voice[i] = fxReadCubic(chorusBuffer, bufSizeInt, readPos) * cD.mix;
+                    dataChorusAccum += voice[i];
                 }
 
                 // 2. FEEDBACK & BUFFER WRITE
@@ -31455,10 +31349,15 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                 // Mix the modulated signal (Wet) with the pure original input (Dry).
                 float mixData = (dataChorusAccum * wetLevel) + (input * dryLevel);
 
+                // Stereo (V1.26): the first voice on the left, the second on the right (until then both in the middle). Their sum, the
+                // mid, is as before, so the chorus sounds the same in mono.
+                const float spread = (voice[0] - voice[1]) * wetLevel;
                 if (effect_.genTransition.active) {
-                    output = (mixData * effect_.genTransition.activeWet) + (input * effect_.genTransition.activeDry * fxDryScale);
+                    output = ((mixData + spread) * effect_.genTransition.activeWet) + (input * effect_.genTransition.activeDry * fxDryScale);
+                    effectDelta = -2.0f * spread * effect_.genTransition.activeWet;
                 } else {
-                    output = mixData;
+                    output = mixData + spread;
+                    effectDelta = -2.0f * spread;
                 }
 
                 // 4. INDEX MANAGEMENT
@@ -31493,18 +31392,9 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                 // Circular Wrap for the fractional read position (constant time: a loop here never ended for an infinity)
                 readPos = wrapRange(readPos, bufSizeF);
 
-                // Calculate Interpolation Indices
-                int32_t indexA = (int32_t)readPos;
-                int32_t indexB = indexA + 1;
-                if (indexB >= bufSizeInt) indexB = 0;
-
-                // Fractional component for linear interpolation
-                float frac = readPos - (float)indexA;
-
-                // Perform Linear Interpolation between two buffer samples
-                float sampleA = flangerBuf[indexA];
-                float sampleB = flangerBuf[indexB];
-                float dataFlanger = sampleA + ((sampleB - sampleA) * frac);
+                // Read between four samples (cubic, EffectDsp.h, V1.26: the linear read dulled the highs as the point moved, a flutter
+                // of the top end on every sweep)
+                float dataFlanger = fxReadCubic(flangerBuf, bufSizeInt, readPos);
 
                 // 3. FEEDBACK & WRITE
                 // Apply feedback and store the sum in the buffer at the write head
@@ -31805,7 +31695,9 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                 float driveSignal = hp_output * gain;
                 float shapedSignal;
 
-                shapedSignal = overdriveShape(driveSignal, threshold);  // continuous at the threshold (DspMath.h)
+                // continuous at the threshold (DspMath.h); since V1.26 the mean of the curve between the last input and this one
+                // (EffectDsp.h): the harmonics above the top of the band no longer fold back as tones that are not in the music
+                shapedSignal = fxOverdriveAdaa(ov_.adaa, driveSignal, threshold);
 
                 // 4. POST-FILTER (Tone Shaping)
                 // Direct Form II Biquad Filter.
@@ -31858,7 +31750,9 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                     // ARCTAN SOFT CLIPPER:
                     // (2/PI) * atan(x) provides a smooth, musical transition into distortion.
                     // We multiply by threshold to set the final ceiling level.
-                    shapedSignal = ((2.0f / M_PI) * atanFast(driveSignal)) * threshold;
+                    // Since V1.26 the mean of the curve between the last input and this one (EffectDsp.h): the harmonics above the
+                    // top of the band no longer fold back as tones that are not in the music (the harsh part of the old sound)
+                    shapedSignal = ((2.0f / M_PI) * fxAtanAdaa(dist_.adaa, driveSignal)) * threshold;
 
                     // COMPENSATE DC OFFSET:
                     // Asymmetric clipping shifts the waveform's center.
@@ -31867,6 +31761,8 @@ float Controller::processAudioEffectHelper(uint8_t effectNum_, float audio_) {
                 } else {
                     // Passthrough behavior if gain is nearly zero.
                     shapedSignal = input * threshold;
+                    dist_.adaa.x1 = driveSignal;
+                    dist_.adaa.f1 = fxAtanF(driveSignal);
                 }
 
                 // 3. BIQUAD FILTER STAGE (Direct Form II)
@@ -33147,7 +33043,6 @@ void Controller::interruptTransition() {
                             break;
 
                         case REV_PHASE_A:
-                            reverb.setSurround(kReverbSurroundDataLibrary[reverb.surround].data);
                             gTransition.phase = REV_PHASE_B;
                             gTransition.activeDry = 1.0;
                             gTransition.targetDry = 0.0;

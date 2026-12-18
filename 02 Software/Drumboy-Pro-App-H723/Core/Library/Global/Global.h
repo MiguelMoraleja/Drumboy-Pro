@@ -43,6 +43,7 @@
 #include "FxScreens.h"
 #include "Groove.h"
 #include "OutputTone.h"
+#include "EffectDsp.h"
 #include "NoteView.h"
 #include "Pan.h"
 #include "UndoLog.h"
@@ -3730,6 +3731,7 @@ struct ChorusDelay {
     float shiftMin;
     float shiftInterval;
     float shiftInc;
+    float phase;                                    // the sine sweep's cycle, 0..1 (EffectDsp.h fxSineShift, V1.26)
 };
 
 struct Chorus {
@@ -3769,8 +3771,9 @@ struct Chorus {
 
         update();
 
-        // Initialize second voice at a different LFO position
-        chorusDelay[1].shiftInterval = chorusDelay[1].shiftMax * 0.5f; 
+        // The second voice starts a quarter of a cycle on (its rate is 3/4 of the first one's, so they drift apart anyway)
+        chorusDelay[0].phase = 0.0f;
+        chorusDelay[1].phase = 0.25f;
         recordInterval = 0;
     }
 
@@ -3799,7 +3802,7 @@ struct Chorus {
 
             // LFO Bounds
             cD.shiftFreq = cD.rate * 2.0f;
-            cD.shiftMax = (cD.depth * (float)cD.lag) - 2.0f;
+            cD.shiftMax = (cD.depth * (float)cD.lag) - 3.0f;  // (3: the cubic read takes one sample newer than the point)
             if (cD.shiftMax < 1.0f) cD.shiftMax = 1.0f; // Safety minimum
             cD.shiftMin = -cD.shiftMax;
             
@@ -4796,6 +4799,7 @@ struct Overdrive {
     float lp_x1, lp_x2;                             // Low-pass input history (z^-1, z^-2)
     float lp_y1, lp_y2;                             // Low-pass output history (z^-1, z^-2)
     float hp_z1;                                    // One-pole High-Pass state for Drive Color
+    FxAdaa adaa;                                    // the curve's anti-aliasing (EffectDsp.h, V1.26)
 
     // --- Hardcoded Constraints ---
     const bool limitMix = true;
@@ -4866,6 +4870,7 @@ struct Overdrive {
     void cleanMemory() {
         lp_x1 = lp_x2 = lp_y1 = lp_y2 = 0.0f;
         hp_z1 = 0.0f;
+        adaa.reset();
     }
 };
 
@@ -5041,6 +5046,7 @@ struct Distortion {
     // --- Filter State Buffers ---
     float x1, x2;                                   // Input history (z^-1, z^-2)
     float y1, y2;                                   // Output history (z^-1, z^-2)
+    FxAdaa adaa;                                    // the curve's anti-aliasing (EffectDsp.h, V1.26)
 
     // --- Hardcoded Constraints ---
     const bool limitMix                             = true;
@@ -5113,6 +5119,7 @@ struct Distortion {
     void cleanMemory() {
         x1 = x2 = 0.0f;
         y1 = y2 = 0.0f;
+        adaa.reset();
     }
 };
 
@@ -5954,7 +5961,7 @@ const uint8_t kInitialReverbSize                    = 25;
 const uint8_t kInitialReverbDecay                   = 50;
 const uint8_t kInitialReverbDamping                 = 30;
 const uint8_t kInitialReverbPreDelay                = 5;
-const uint8_t kInitialReverbSurround                = 5;
+const uint8_t kInitialReverbSurround                = kInitialReverbSurroundRoom;  // 14 = 70 % wide (ReverbTypes.h; 5 until V1.26)
 const uint8_t kInitialReverbDry                     = 100;
 const uint8_t kInitialReverbWet                     = 50;
 
@@ -6103,119 +6110,13 @@ struct Reverb {
     const static uint16_t kPreDelayBufferSize       = 4500;
     float preDelayBuffer[kPreDelayBufferSize]       = {0.0f};
 
-    // Surround (the ROOM's): surround_lag is the delay of the right channel set, in samples; the audio path crossfades to it (surTap)
-    uint16_t surround_lag;
-    uint16_t surround_recordInterval;
-    ReverbTap surTap;
-
-    const static uint16_t kSurroundBufferSize       = 900;
-    float* surroundBuffer                           = nullptr;  // in the pool (layoutRoom)
-
-    // Comb filters
-    const static uint16_t comb1Size                 = 1116;
-    const static uint16_t comb2Size                 = 1188;
-    const static uint16_t comb3Size                 = 1277;
-    const static uint16_t comb4Size                 = 1356;
-    const static uint16_t comb5Size                 = 1422;
-    const static uint16_t comb6Size                 = 1491;
-    const static uint16_t comb7Size                 = 1557;
-    const static uint16_t comb8Size                 = 1617;
-
-    uint16_t comb1Index                             = 0;
-    uint16_t comb2Index                             = 0; 
-    uint16_t comb3Index                             = 0; 
-    uint16_t comb4Index                             = 0;
-    uint16_t comb5Index                             = 0; 
-    uint16_t comb6Index                             = 0; 
-    uint16_t comb7Index                             = 0; 
-    uint16_t comb8Index                             = 0;
-
-    // Filter states
-    float comb1Filter                               = 0.0f; 
-    float comb2Filter                               = 0.0f; 
-    float comb3Filter                               = 0.0f; 
-    float comb4Filter                               = 0.0f;
-    float comb5Filter                               = 0.0f; 
-    float comb6Filter                               = 0.0f; 
-    float comb7Filter                               = 0.0f; 
-    float comb8Filter                               = 0.0f;
-
-    // Comb filter outputs
-    float comb1Out                                  = 0.0f; 
-    float comb2Out                                  = 0.0f; 
-    float comb3Out                                  = 0.0f; 
-    float comb4Out                                  = 0.0f;
-    float comb5Out                                  = 0.0f; 
-    float comb6Out                                  = 0.0f; 
-    float comb7Out                                  = 0.0f; 
-    float comb8Out                                  = 0.0f;
-
-    float* comb1Buffer                             = nullptr;
-    float* comb2Buffer                             = nullptr;
-    float* comb3Buffer                             = nullptr;
-    float* comb4Buffer                             = nullptr;
-    float* comb5Buffer                             = nullptr;
-    float* comb6Buffer                             = nullptr;
-    float* comb7Buffer                             = nullptr;
-    float* comb8Buffer                             = nullptr;
-
-    // Internal coefficients: the ones set (main loop) and the ones the audio path runs, which glide to them (30 ms, V1.23)
-    float combFeedback;                             // Controlled by Size and Decay
-    float combDecay1;                               // Damping (Filter state)
-    float combDecay2;                               // Damping (Input gain)
-    float runFeedback                               = 0.0f;
-    float runDecay1                                 = 0.0f;
-    float roomGlide                                 = 0.0f;  // glideBlockCoef(kReverbRoomGlideMs)
-
-    // All-Pass filters 
-    const static uint16_t apass1Size                = 225;
-    const static uint16_t apass2Size                = 556;
-    const static uint16_t apass3Size                = 441;
-    const static uint16_t apass4Size                = 341;
-
-    uint16_t apass1Index                            = 0; 
-    uint16_t apass2Index                            = 0; 
-    uint16_t apass3Index                            = 0; 
-    uint16_t apass4Index                            = 0;
-
-    // All-pass filter outputs
-    float apass1Out                                 = 0.0f; 
-    float apass2Out                                 = 0.0f; 
-    float apass3Out                                 = 0.0f; 
-    float apass4Out                                 = 0.0f;
-
-    float* apass1Buffer                            = nullptr;
-    float* apass2Buffer                            = nullptr;
-    float* apass3Buffer                            = nullptr;
-    float* apass4Buffer                            = nullptr;
-    float apassFeedback                             = 0.35f;
-
-    // ---- memory: one pool for the three types ---------------------------------------------------------------------------------
-    // The ROOM's combs, allpass filters and surround delay, or the SPRING's two loops, or the SPACE's lines and diffusers: the type that
-    // runs has the pool (startEngine clears it and lays it out). The pre-delay is the same for all and has its own buffer.
-    const static uint32_t kRoomPoolFloats           = comb1Size + comb2Size + comb3Size + comb4Size + comb5Size + comb6Size + comb7Size + comb8Size +
-                                                      apass1Size + apass2Size + apass3Size + apass4Size + kSurroundBufferSize;
-    const static uint32_t kPoolFloats               = 20350;
+    // SURROUND is the width of every type's stereo pair (V1.26: until then the ROOM's was the delay of its right channel, dry included).
+    // The memory every engine shares: one type runs at a time (backlog 77, 82).
+    const static uint32_t kPoolFloats               = kReverbPoolFloats;
     float pool[kPoolFloats];
+    RoomReverb room;
     SpringPair spring;
     SpaceReverb space;
-
-    void layoutRoom() {
-        float* p = pool;
-        comb1Buffer = p; p += comb1Size;
-        comb2Buffer = p; p += comb2Size;
-        comb3Buffer = p; p += comb3Size;
-        comb4Buffer = p; p += comb4Size;
-        comb5Buffer = p; p += comb5Size;
-        comb6Buffer = p; p += comb6Size;
-        comb7Buffer = p; p += comb7Size;
-        comb8Buffer = p; p += comb8Size;
-        apass1Buffer = p; p += apass1Size;
-        apass2Buffer = p; p += apass2Size;
-        apass3Buffer = p; p += apass3Size;
-        apass4Buffer = p; p += apass4Size;
-        surroundBuffer = p;
-    }
 
     // ---- the type's settings -------------------------------------------------------------------------------------------------
     ReverbSet current() const { return ReverbSet{size, decay, damping, surround, {x[0], x[1], x[2], x[3]}}; }
@@ -6276,17 +6177,7 @@ struct Reverb {
                 space.init(pool, spaceFromSet(current()), AUDIO_SAMPLE_RATE);
                 break;
             default:
-                layoutRoom();
-                comb1Index = comb2Index = comb3Index = comb4Index = comb5Index = comb6Index = comb7Index = comb8Index = 0;
-                comb1Filter = comb2Filter = comb3Filter = comb4Filter = 0.0f;
-                comb5Filter = comb6Filter = comb7Filter = comb8Filter = 0.0f;
-                apass1Index = apass2Index = apass3Index = apass4Index = 0;
-                updateFeedback();
-                updateDamping();
-                runFeedback = combFeedback;  // from silence: nothing to glide
-                runDecay1 = combDecay1;
-                setSurround(kReverbSurroundDataLibrary[surround].data);
-                reverbTapSnap(surTap, surround_lag, kSurroundBufferSize);
+                room.init(pool, roomFromSet(current(), AUDIO_SAMPLE_RATE), AUDIO_SAMPLE_RATE);
                 break;
         }
     }
@@ -6307,10 +6198,12 @@ struct Reverb {
                 space.set(s);
                 break;
             }
-            default:
-                updateFeedback();
-                updateDamping();
+            default: {
+                const RoomSettings s = roomFromSet(current(), AUDIO_SAMPLE_RATE);
+                IrqGuard guard;
+                room.set(s);
                 break;
+            }
         }
     }
 
@@ -6330,30 +6223,14 @@ struct Reverb {
 
         lowCut = 0;
         reverbLowCutInit(lowCutDsp, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);
-        roomGlide = glideBlockCoef(kReverbRoomGlideMs, AUDIO_SAMPLE_RATE, I2S_BLOCK_SIZE);
 
         preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbPreDelayDataLibrary[preDelay].data);
         preDelay_recordInterval = 0;
         reverbTapInit(preTap, preDelay_lag, AUDIO_SAMPLE_RATE);
 
-        surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * kReverbSurroundDataLibrary[surround].data);
-        surround_recordInterval = 0;
-        reverbTapInit(surTap, surround_lag, AUDIO_SAMPLE_RATE);
 
         cleanPreDelayBuffer();
         startEngine();
-    }
-
-    void updateFeedback() {
-        float s = (float)size / 100.0f;
-        float d = (float)decay / 100.0f;
-        combFeedback = 0.70f + (s * 0.15f) + (d * 0.13f);
-    }
-
-    void updateDamping() {
-        float d = (float)damping / 100.0f;
-        combDecay1 = 0.05f + (d * 0.45f);
-        combDecay2 = 1.0f - combDecay1;
     }
 
     void setSize(uint8_t size_) {
@@ -6381,8 +6258,6 @@ struct Reverb {
     // of the whole reverb).
     void setPreDelay(float preDelay_) { preDelay_lag = (uint16_t)(AUDIO_SAMPLE_RATE * preDelay_); }
 
-    void setSurround(float surround_) { surround_lag = (uint16_t)(AUDIO_SAMPLE_RATE * surround_); }
-
     void cleanPreDelayBuffer() { memset(preDelayBuffer, 0, sizeof(preDelayBuffer)); }
 
     void cleanMemory() {
@@ -6392,30 +6267,6 @@ struct Reverb {
         startEngine();
     }
 };
-
-static_assert(Reverb::kPoolFloats >= Reverb::kRoomPoolFloats, "the pool holds the ROOM");
-static_assert(Reverb::kPoolFloats >= springMemoryFloats(), "the pool holds the SPRING");
-static_assert(Reverb::kPoolFloats >= spaceMemoryFloats(), "the pool holds the SPACE");
-
-static inline float processReverbComb(float* buffer, uint16_t& index, const uint16_t size, float& filterState, float input, float feedback, float decay1, float decay2) {
-    float output = buffer[index];
-
-    // Damping LPF
-    filterState = (output * decay2) + (filterState * decay1);
-
-    // Write back with feedback
-    buffer[index] = input + (filterState * feedback);
-    if (++index >= size) index = 0;
-    return output;
-}
-
-static inline float processReverbAllpass(float* buffer, uint16_t& index, const uint16_t size, float input, float feedback) {
-    float bufferedValue = buffer[index];
-    float output = bufferedValue - input;
-    buffer[index] = input + (bufferedValue * feedback);
-    if (++index >= size) index = 0;
-    return output;
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 /* Lfo Constants -------------------------------------------------------------*/

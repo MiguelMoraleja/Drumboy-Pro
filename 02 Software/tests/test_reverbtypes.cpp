@@ -1,6 +1,7 @@
-// Host-side test of the reverb types (Global/ReverbTypes.h, SpringReverb.h, SpaceReverb.h): the mapping of each type's settings, the file
-// block, stability at every extreme, decay, no clicks when a setting moves, the width of the tail, and the loudness of each type against
-// the ROOM (a copy of the firmware's Freeverb). Run with REVERB_CAL=1 to print the measured levels (how reverbOutScale was found).
+// Host-side test of the reverb types (Global/ReverbTypes.h, RoomReverb.h, SpringReverb.h, SpaceReverb.h): the mapping of each type's
+// settings, the file block, stability at every extreme, decay, no clicks when a setting moves, the width of the tail, and the loudness of
+// each type against the ROOM the unit had until V1.26 (a copy of its Freeverb, roomref.h), so that a song keeps its balance. Run with
+// REVERB_CAL=1 to print the measured levels (how reverbOutScale was found).
 
 #include <cmath>
 #include <cstdio>
@@ -32,28 +33,36 @@ static float rnd() {  // -1 .. 1
 }
 
 // ---- one engine of the new types, with its output scale ----
+const uint8_t kRoomRef = 0xFF;  // burstRender's name for the ROOM until V1.26 (roomref.h)
+
 struct Engine {
     uint8_t type = REVERB_SPRING;
     std::vector<float> mem;
     SpringPair sp;
     SpaceReverb sr;
+    RoomReverb rm;
     int n = 0;
     void init(uint8_t t, const ReverbSet& s) {
         type = t;
-        mem.assign(springMemoryFloats() > spaceMemoryFloats() ? springMemoryFloats() : spaceMemoryFloats(), 0.0f);
+        mem.assign(kReverbPoolFloats, 0.0f);
         if (t == REVERB_SPRING) sp.init(mem.data(), springFromSet(s), kFs);
-        else sr.init(mem.data(), spaceFromSet(s), kFs);
+        else if (t == REVERB_SPACE) sr.init(mem.data(), spaceFromSet(s), kFs);
+        else rm.init(mem.data(), roomFromSet(s, kFs), kFs);
         n = 0;
     }
     void set(const ReverbSet& s) {
         if (type == REVERB_SPRING) sp.set(springFromSet(s), kFs);
-        else sr.set(spaceFromSet(s));
+        else if (type == REVERB_SPACE) sr.set(spaceFromSet(s));
+        else rm.set(roomFromSet(s, kFs));
     }
     void process(float in, float& l, float& r) {
         if (type == REVERB_SPRING) sp.process(in, l, r);
-        else {
+        else if (type == REVERB_SPACE) {
             sr.process(in, l, r);
             if ((++n & 31) == 0) sr.renorm();
+        } else {
+            rm.process(in, l, r);
+            if ((++n & 31) == 0) rm.renorm();
         }
         l *= reverbOutScale(type);
         r *= reverbOutScale(type);
@@ -72,7 +81,7 @@ static void burstRender(uint8_t type, const ReverbSet& s, float seconds, std::ve
     l.assign(n, 0.0f);
     r.assign(n, 0.0f);
     rngState = 777;
-    if (type == REVERB_ROOM) {
+    if (type == kRoomRef) {
         RoomRef room;
         room.init(s);
         for (size_t i = 0; i < n; i++) {
@@ -114,7 +123,7 @@ static double t60(const std::vector<float>& l, const std::vector<float>& r) {  /
 static void testSets() {
     for (uint8_t t = 0; t < kReverbTypeCount; t++) CHECK(reverbSetValid(reverbDefaultSet(t)), "default set %u is valid", t);
     const ReverbSet room = reverbDefaultSet(REVERB_ROOM);
-    CHECK(room.size == 25 && room.decay == 50 && room.damping == 30 && room.surround == 5, "ROOM keeps the unit's old defaults");
+    CHECK(room.size == 25 && room.decay == 50 && room.damping == 30 && room.surround == kInitialReverbSurroundRoom, "ROOM keeps the unit's old defaults, SURROUND now a width (70 %%)");
     ReverbSet bad = room;
     bad.surround = 21;
     CHECK(!reverbSetValid(bad), "surround past 20");
@@ -146,17 +155,27 @@ static void testMapping() {
             const SpringSettings a = springFromSet(s);
             const SpaceSettings b = spaceFromSet(p);
             CHECK(a.loopLen[0] >= kSpringMinLen && a.loopLen[0] <= kSpringLenMax[0] && a.loopLen[1] >= kSpringMinLen && a.loopLen[1] <= kSpringLenMax[1], "spring lengths %u %u", a.loopLen[0], a.loopLen[1]);
-            CHECK(a.stages >= 24 && a.stages <= 96 && a.stages <= kSpringMaxStages, "spring stages %u", a.stages);
-            CHECK(a.disp <= -0.45f + 1e-6f && a.disp >= -0.80f - 1e-6f, "spring dispersion %f", a.disp);
+            CHECK(a.stages >= 20 && a.stages <= 80 && a.stages <= kSpringMaxStages, "spring stages %u", a.stages);
+            CHECK(a.disp >= 0.35f - 1e-6f && a.disp <= 0.75f + 1e-6f, "spring dispersion %f", a.disp);
             CHECK(a.loopGain >= 0.78f - 1e-6f && a.loopGain <= 0.97f + 1e-6f, "spring gain %f", a.loopGain);
             CHECK(a.lossHz >= 1499.0f && a.lossHz <= 7001.0f, "spring loss %f", a.lossHz);
             CHECK(a.drive >= 1.0f && a.drive <= 3.5f + 1e-6f, "spring drive %f", a.drive);
-            CHECK(a.inLpHz >= 2499.0f && a.inLpHz <= 8001.0f, "spring tone %f", a.inLpHz);
+            CHECK(a.inLpHz >= 2499.0f && a.inLpHz <= 6001.0f, "spring tone %f", a.inLpHz);
             CHECK(b.sizeScale >= kSpaceScaleMin - 1e-6f && b.sizeScale <= 1.0f + 1e-6f, "space scale %f", b.sizeScale);
             CHECK(b.decaySec >= 0.399f && b.decaySec <= 10.01f, "space decay %f", b.decaySec);
             CHECK(b.highRatio >= 0.0799f && b.highRatio <= 1.0001f, "space ratio %f", b.highRatio);
             CHECK(b.diffusion >= 0.0f && b.diffusion <= 0.8001f, "space diffusion %f", b.diffusion);
-            CHECK(b.modDepth >= 0.0f && b.modDepth <= 8.0001f, "space depth %f", b.modDepth);
+            CHECK(b.modDepth >= 0.0f && b.modDepth <= 24.0001f && b.modDepth <= kSpaceLayout.depthMax(), "space depth %f", b.modDepth);
+            {
+                ReverbSet q = reverbDefaultSet(REVERB_ROOM);
+                uint8_t* fq[8] = {&q.size, &q.decay, &q.damping, &q.surround, &q.x[0], &q.x[1], &q.x[2], &q.x[3]};
+                *fq[pass] = static_cast<uint8_t>((pass == 3) ? v / 5 : v);
+                const RoomSettings c = roomFromSet(q, kFs);
+                CHECK(c.tail.decaySec >= 0.55f && c.tail.decaySec <= 11.0f, "room decay %f", c.tail.decaySec);
+                CHECK(c.tail.highRatio >= 0.1f && c.tail.highRatio <= 0.8f, "room ratio %f", c.tail.highRatio);
+                CHECK(c.tail.sizeScale >= kRoomLayout.scaleMin - 1e-6f && c.tail.sizeScale <= 1.0f + 1e-6f, "room scale %f", c.tail.sizeScale);
+                CHECK(c.tail.modDepth <= kRoomLayout.depthMax() && c.erCoef > 0.3f && c.erCoef < 0.8f, "room drift %f, reflections %f", c.tail.modDepth, c.erCoef);
+            }
             CHECK(b.modRateHz >= 0.0999f && b.modRateHz <= 1.5001f, "space rate %f", b.modRateHz);
             // direction: size and decay and the like only grow (damping makes the loss and the ratio smaller)
             if (pass == 0) { CHECK(v == 0 || a.loopLen[0] >= lastSpring[0], "spring size grows"); lastSpring[0] = a.loopLen[0]; }
@@ -203,8 +222,10 @@ static void testBlock() {
 }
 
 static void testMemory() {
-    CHECK(springMemoryFloats() == 1700u + 2000u + 16u, "spring memory floats %u", static_cast<unsigned>(springMemoryFloats()));
-    CHECK(spaceMemoryFloats() == 20350u, "space memory floats %u", static_cast<unsigned>(spaceMemoryFloats()));
+    CHECK(springMemoryFloats() == 1700u + 2000u + 16u + 2u * 128u * 5u, "spring memory floats %u", static_cast<unsigned>(springMemoryFloats()));
+    CHECK(spaceMemoryFloats() == 20644u, "space memory floats %u", static_cast<unsigned>(spaceMemoryFloats()));
+    CHECK(roomMemoryFloats() == 7170u + 64u + 538u + 2112u, "room memory floats %u", static_cast<unsigned>(roomMemoryFloats()));
+    CHECK(springMemoryFloats() <= kReverbPoolFloats && spaceMemoryFloats() <= kReverbPoolFloats && roomMemoryFloats() <= kReverbPoolFloats, "the pool holds every type");
     CHECK(static_cast<uint32_t>(kSpaceLayout.line[7]) + kSpaceModHeadroom < 65535u, "line sizes fit 16 bits");
 }
 
@@ -212,7 +233,7 @@ static void testStability() {
     // Every combination of the lowest and the highest value of every setting, loud noise in, then silence: finite, bounded, and quiet again.
     int worst = 0;
     double peakAll = 0.0;
-    for (uint8_t type = REVERB_SPRING; type <= REVERB_SPACE; type++) {
+    for (uint8_t type = REVERB_ROOM; type <= REVERB_SPACE; type++) {
         for (int mask = 0; mask < 256; mask++) {
             ReverbSet s = reverbDefaultSet(type);
             uint8_t* f[8] = {&s.size, &s.decay, &s.damping, &s.surround, &s.x[0], &s.x[1], &s.x[2], &s.x[3]};
@@ -237,7 +258,7 @@ static void testStability() {
     }
     std::printf("stability: peak over all extremes %.2f\n", peakAll);
     // The longest tail dies out: after 40 s of silence the output is down at least 60 dB from the peak.
-    for (uint8_t type = REVERB_SPRING; type <= REVERB_SPACE; type++) {
+    for (uint8_t type = REVERB_ROOM; type <= REVERB_SPACE; type++) {
         ReverbSet s = reverbDefaultSet(type);
         s.decay = 100;
         s.damping = 0;
@@ -258,7 +279,7 @@ static void testStability() {
 
 static void testDecay() {
     // Longer DECAY, longer tail, for each type; and DAMPING shortens it.
-    for (uint8_t type = REVERB_SPRING; type <= REVERB_SPACE; type++) {
+    for (uint8_t type = REVERB_ROOM; type <= REVERB_SPACE; type++) {
         double last = 0.0;
         for (int d = 10; d <= 90; d += 20) {
             ReverbSet s = reverbDefaultSet(type);
@@ -288,6 +309,16 @@ static void testDecay() {
     const double want = spaceFromSet(s).decaySec, got = t60(l, r);
     std::printf("space T60 set %.2f s, measured %.2f s\n", want, got);
     CHECK(got > want * 0.6 && got < want * 1.4, "space T60 %.2f against %.2f set", got, want);
+    // ROOM: as long as the ROOM until V1.26 at the same settings (its defaults, and set big).
+    const ReverbSet rooms[2] = {reverbDefaultSet(REVERB_ROOM), ReverbSet{80, 80, 30, 14, {0, 0, 0, 0}}};
+    for (const ReverbSet& q : rooms) {
+        burstRender(kRoomRef, q, 12.0f, l, r);
+        const double old = t60(l, r);
+        burstRender(REVERB_ROOM, q, 12.0f, l, r);
+        const double now = t60(l, r);
+        std::printf("room T60 at size %u decay %u: %.2f s, until V1.26 %.2f s\n", q.size, q.decay, now, old);
+        CHECK(now > old * 0.8 && now < old * 1.2, "room T60 %.2f against %.2f", now, old);
+    }
 }
 
 static double jumpRatio(uint8_t type, int param, int mode) {  // mode 0: nothing moves, 1: a slow sweep, 2: a jump
@@ -336,7 +367,7 @@ static double jumpRatio(uint8_t type, int param, int mode) {  // mode 0: nothing
 
 static void testNoClicks() {
     // A setting that moves (slowly, or at once) must not click: the biggest step between two samples stays near what a smooth noise gives.
-    for (uint8_t type = REVERB_SPRING; type <= REVERB_SPACE; type++) {
+    for (uint8_t type = REVERB_ROOM; type <= REVERB_SPACE; type++) {
         const double base = jumpRatio(type, 0, 0);
         double worst = 0.0;
         for (int p = 0; p < 8; p++) {
@@ -352,7 +383,7 @@ static void testNoClicks() {
 }
 
 static void testStereo() {
-    for (uint8_t type = REVERB_SPRING; type <= REVERB_SPACE; type++) {
+    for (uint8_t type = REVERB_ROOM; type <= REVERB_SPACE; type++) {
         std::vector<float> l, r;
         burstRender(type, reverbDefaultSet(type), 3.0f, l, r);
         double sl = 0, sr = 0, slr = 0;
@@ -371,10 +402,10 @@ static void testStereo() {
 static void testLevels() {
     // At the default settings each type's tail is as loud as the ROOM's (0.35 to 1.35 s after a click); calibration prints the numbers.
     std::vector<float> l, r;
-    burstRender(REVERB_ROOM, reverbDefaultSet(REVERB_ROOM), 3.0f, l, r);
+    burstRender(kRoomRef, reverbDefaultSet(REVERB_ROOM), 3.0f, l, r);
     const double room = tailRms(l, r, 0.35f, 1.35f);
     const bool cal = std::getenv("REVERB_CAL") != nullptr;
-    for (uint8_t type = REVERB_SPRING; type <= REVERB_SPACE; type++) {
+    for (uint8_t type = REVERB_ROOM; type <= REVERB_SPACE; type++) {
         burstRender(type, reverbDefaultSet(type), 3.0f, l, r);
         const double rms = tailRms(l, r, 0.35f, 1.35f);
         const double db = 20.0 * std::log10(rms / room);
@@ -424,7 +455,7 @@ static void testPhasors() {
         steps++;
     }
     CHECK(sp.delay[0] == 1700.0f && sp.delay[1] == 2000.0f, "the spring's loops arrive (%d samples)", steps);
-    ss.disp = -0.8f;
+    ss.disp = 0.8f;
     sp.set(ss, kFs);
     steps = 0;
     while ((sp.a != sp.aTarget) && steps < 200000) {
@@ -432,7 +463,7 @@ static void testPhasors() {
         sp.process(0.0f, l, r);
         steps++;
     }
-    CHECK(sp.a == -0.8f && steps > 5000 && std::fabs(sp.c - (1.0f - 0.64f)) < 1e-6f, "the dispersion arrives after %d samples, c follows", steps);
+    CHECK(sp.a == 0.8f && steps > 5000 && std::fabs(sp.c - (1.0f - 0.64f)) < 1e-6f, "the dispersion arrives after %d samples, c follows", steps);
 }
 
 static void testSectionForm() {

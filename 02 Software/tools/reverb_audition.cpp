@@ -28,7 +28,7 @@ static const float kFs = 44100.0f;
 // ---- The reverb the firmware has today -------------------------------------------------------------------------------
 // (Global.h: struct Reverb, processReverbComb, processReverbAllpass; Controller.cpp: processAudioReverb. The left output is the
 // reverb, the right one the same signal `surround` seconds later.)
-struct RoomReverb {
+struct OldRoomReverb {
     static const uint16_t kComb[8];
     static const uint16_t kAp[4];
     std::vector<float> comb[8], ap[4], pre, sur;
@@ -80,8 +80,8 @@ struct RoomReverb {
         if (++surR >= 900) surR = 0;
     }
 };
-const uint16_t RoomReverb::kComb[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
-const uint16_t RoomReverb::kAp[4] = {225, 556, 441, 341};
+const uint16_t OldRoomReverb::kComb[8] = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
+const uint16_t OldRoomReverb::kAp[4] = {225, 556, 441, 341};
 
 // ---- Anything that takes a mono sample and gives a stereo pair -------------------------------------------------------
 struct Engine {
@@ -89,7 +89,7 @@ struct Engine {
     virtual void process(float in_, float& l_, float& r_) = 0;
 };
 struct RoomEngine : Engine {
-    RoomReverb r;
+    OldRoomReverb r;
     RoomEngine(uint8_t size_, uint8_t decay_, uint8_t damping_) { r.init(size_, decay_, damping_, 5, 5); }
     void process(float in_, float& l_, float& r_) override { r.process(in_, l_, r_); }
 };
@@ -100,23 +100,31 @@ struct TypeEngine : Engine {
     ReverbSet set;
     SpringPair spring;
     SpaceReverb space;
+    RoomReverb room;
     std::vector<float> mem;
     TypeEngine(uint8_t type_, const ReverbSet& set_) : type(type_), set(set_) {
-        mem.assign(type_ == REVERB_SPRING ? springMemoryFloats() : spaceMemoryFloats(), 0.0f);
+        mem.assign(type_ == REVERB_SPRING ? springMemoryFloats() : (type_ == REVERB_SPACE ? spaceMemoryFloats() : roomMemoryFloats()), 0.0f);
         if (type == REVERB_SPRING) {
             spring.init(mem.data(), springFromSet(set), kFs);
-        } else {
+        } else if (type == REVERB_SPACE) {
             space.init(mem.data(), spaceFromSet(set), kFs);
+        } else {
+            room.init(mem.data(), roomFromSet(set, kFs), kFs);
         }
     }
     void process(float in_, float& l_, float& r_) override {
         float l, r;
         if (type == REVERB_SPRING) {
             spring.process(in_, l, r);
-        } else {
+        } else if (type == REVERB_SPACE) {
             space.process(in_, l, r);
+        } else {
+            room.process(in_, l, r);
         }
-        if ((++n & 31) == 0 && type == REVERB_SPACE) space.renorm();
+        if ((++n & 31) == 0) {
+            if (type == REVERB_SPACE) space.renorm();
+            if (type == REVERB_ROOM) room.renorm();
+        }
         const float k = reverbOutScale(type), width = reverbWidth(set.surround);
         const float mid = 0.5f * (l + r) * k, side = 0.5f * (l - r) * k * width;
         l_ = mid + side;
@@ -377,6 +385,8 @@ int main(int argc, char** argv) {
     const Entry entries[] = {
         {"1_room_current_default", "ROOM as it is now (size 25, decay 50, damping 30: the defaults)", [] { return static_cast<Engine*>(new RoomEngine(25, 50, 30)); }},
         {"2_room_current_big", "ROOM as it is now, set big (size 80, decay 80, damping 30)", [] { return static_cast<Engine*>(new RoomEngine(80, 80, 30)); }},
+        {"1b_room_new_default", "ROOM rebuilt (V1.26), its defaults (size 25, decay 50, damping 30, surround 70 %)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_ROOM, reverbDefaultSet(REVERB_ROOM))); }},
+        {"2b_room_new_big", "ROOM rebuilt (V1.26), set big (size 80, decay 80, damping 30, surround 70 %)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_ROOM, ReverbSet{80, 80, 30, 14, {0, 0, 0, 0}})); }},
         {"3_spring_default", "SPRING at its defaults (size 45, decay 50, damping 30, twang 50, drip 50, crack 30, tone 50)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPRING, reverbDefaultSet(REVERB_SPRING))); }},
         {"4_spring_long", "SPRING, a long dub tank (size 75, decay 85, damping 45, drip 80)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPRING, ReverbSet{75, 85, 45, 20, {50, 80, 30, 40}})); }},
         {"5_space_default", "SPACE at its defaults (size 40, decay 65, damping 50, diffuse 78, drift 50, speed 35)", [] { return static_cast<Engine*>(new TypeEngine(REVERB_SPACE, reverbDefaultSet(REVERB_SPACE))); }},

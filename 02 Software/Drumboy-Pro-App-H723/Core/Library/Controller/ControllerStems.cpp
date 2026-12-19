@@ -10,6 +10,7 @@
 //     chunk's sector is known without FatFs), rewrites the marker every few seconds, and cuts the files to their length
 //     and writes their headers at the end.
 #include "Controller.h"
+#include "StemCopy.h"
 
 extern Controller controller;  // main.cpp
 
@@ -31,8 +32,9 @@ struct StemCopy {
 StemCopy stemCopy[kSplitMaxSources];
 SplitSnapshot stemSnap;
 SplitModule stemMods[kRouteModuleCount];
-float stemWork[2u * kRouteModuleCount * I2S_BLOCK_SIZE];
-float stemOutL[I2S_BLOCK_SIZE], stemOutR[I2S_BLOCK_SIZE];
+float stemWork[2u * kSplitWorkNodes * I2S_BLOCK_SIZE];
+GlideTable stemTable[2];  // FILTER 1 and 2: this block's coefficients, made once and read by every source's copy
+static_assert(I2S_BLOCK_SIZE <= kStemCopyBlock, "the copies' kernels take the audio block");
 float stemFxInL[I2S_BLOCK_SIZE], stemFxInR[I2S_BLOCK_SIZE];        // an effect's input (it runs in place)
 float stemResL[3][I2S_BLOCK_SIZE], stemResR[3][I2S_BLOCK_SIZE];    // FX1, FX2, REVERB: output minus the dry share of the input
 const float kStemZero[I2S_BLOCK_SIZE] = {0.0f};
@@ -42,6 +44,8 @@ const uint32_t kStemMarkerEveryMs = 4000;
 const char kStemDirName[] = "Stems";
 const char kStemMarkerPath[] = "Stems/REC.TXT";
 const float kStemRest = 1.0e-15f;  // a copy's state this small is at rest (-300 dB): a silent input leaves its output at 0
+uint32_t stemCpuLimit = 0;  // the safety stop (StemRecorder.h, stemCpuFull): cycles, set when a take is armed
+uint16_t stemCpuOver = 0;   // blocks in a row over it
 
 // The stream of source i_ of the router (0 the line-in, 1 the metronome, 2.. the layers).
 inline uint8_t stemStreamOfSource(uint8_t i_) { return (i_ == 0) ? STEM_LINE : ((i_ == 1) ? STEM_CLICK : static_cast<uint8_t>(i_ - 2)); }
@@ -55,22 +59,6 @@ inline bool stemAtRest(const float* v_, uint16_t n_) {
         if (!(fabsf(v_[i]) < kStemRest)) return false;
     }
     return true;
-}
-
-// One channel of the EQ's six bands with a copy's states (processAudioEq's code). Not inlined: one copy of the code serves both
-// channels of every source (the flash is nearly full; a call per channel and block costs nothing that is heard).
-__attribute__((noinline)) void stemEqRun(const EqFilter* const* band_, const bool* on_, EqState* st_, float* x_, bool fading_, float aW_, float aD_) {
-    for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
-        const float in = x_[i];
-        float y = in;
-        for (uint8_t k = 0; k < 6; k++) y = processEqBiquadRight(*band_[k], st_[k], y, on_[k]);
-        x_[i] = fading_ ? ((y * aW_) + (in * aD_)) : y;
-    }
-}
-
-// One channel of a filter with a copy's states (glideRun's code, FilterGlide.h), likewise not inlined.
-__attribute__((noinline)) void stemGlideRun(const FilterGlide& g_, GlideChannel& st_, GlideChannel& os_, const float* in_, float* wet_) {
-    glideRunWith(g_, st_, os_, in_, wet_, I2S_BLOCK_SIZE);
 }
 
 inline void stemFeed() {
@@ -106,6 +94,12 @@ bool Controller::stem_blockStart(const RouteSource* sources_, uint8_t count_) {
     if ((st != STEM_ARMED) && (st != STEM_REC) && (st != STEM_TAIL)) return false;
     if (stemCardFailed) {
         stemTake.result = STEM_END_CARD;
+        stemTake.state = STEM_FLUSH;
+        return false;
+    }
+    // the safety stop: the blocks before this one kept using nearly all of their time (the take ends, saved up to here)
+    if (stemCpuFull(stemCpuOver, dspLoad.last, stemCpuLimit)) {
+        stemTake.result = STEM_END_CPU;
         stemTake.state = STEM_FLUSH;
         return false;
     }
@@ -169,28 +163,33 @@ void Controller::stem_blockSplit(const RoutePatch& patch_, const RouteSource* so
     /// @brief After routeBlock: each recorded source through its own copies and the effects' dry shares to the master bus, and each
     /// recorded return from its effect on; appended to the rings when the block is recorded.
 
-    // The filters' copies do what this block's glideBlock() did to the filter's own states (a start, a new TYPE or SLOPE).
+    // The filters' copies do what this block's glideBlock() did to the filter's own states (a start, a new TYPE or SLOPE),
+    // and read the block's coefficients from one table made here.
     for (uint8_t f = 0; f < 2; f++) {
         if (!(filter[f].active || filter[f].genTransition.active)) continue;
         for (uint8_t i = 0; i < kSplitMaxSources; i++) {
             if ((stemMask >> stemStreamOfSource(i)) & 1u) glideFollow(filter[f].glide, stemCopy[i].ch[f], stemCopy[i].old[f]);
         }
+        glideTableMake(filter[f].glide, stemTable[f], I2S_BLOCK_SIZE);
     }
+    // A stream that reached nothing of the master bus this block is silent.
+    auto take = [this](uint8_t s_, const SplitOut& o_) {
+        const float* l = o_.l ? o_.l : kStemZero;
+        const float* r = o_.r ? o_.r : kStemZero;
+        if (o_.l) stem_meter(s_, l, r);
+        if (stemRecBlock) stem_append(s_, l, r);
+    };
     for (uint8_t i = 0; i < kSplitMaxSources; i++) {
         const uint8_t s = stemStreamOfSource(i);
         if (!((stemMask >> s) & 1u)) continue;
-        splitSource<I2S_BLOCK_SIZE>(patch_, stemSnap, stemMods, sources_[i], i, stemWork, stemOutL, stemOutR,
-                                    [this, i](uint8_t m_, float* l_, float* r_, bool silent_) { stem_runCopy(i, m_, l_, r_, silent_); });
-        stem_meter(s, stemOutL, stemOutR);
-        if (stemRecBlock) stem_append(s, stemOutL, stemOutR);
+        take(s, splitSource<I2S_BLOCK_SIZE>(patch_, stemSnap, stemMods, sources_[i], i, stemWork,
+                                            [this, i](uint8_t m_, float* l_, float* r_, bool silent_) { return stem_runCopy(i, m_, l_, r_, silent_); }));
     }
     for (uint8_t r = 0; r < 3; r++) {
         const uint8_t s = kStemReturnStream[r];
         if (!((stemMask >> s) & 1u)) continue;
         const uint8_t module = static_cast<uint8_t>(NODE_FX1 + r);
-        splitReturn<I2S_BLOCK_SIZE>(patch_, stemSnap, stemMods, module, stemResL[r], stemResR[r], stemWork, stemOutL, stemOutR);
-        stem_meter(s, stemOutL, stemOutR);
-        if (stemRecBlock) stem_append(s, stemOutL, stemOutR);
+        take(s, splitReturn<I2S_BLOCK_SIZE>(patch_, stemSnap, stemMods, module, stemResL[r], stemResR[r], stemWork));
     }
 }
 
@@ -203,29 +202,44 @@ void Controller::stem_meter(uint8_t stream_, const float* l_, const float* r_) {
     if (p > stemPeakTop[stream_]) stemPeakTop[stream_] = p;
 }
 
-void Controller::stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float* r_, bool silent_) {
-    /// @brief Source source_'s copy of linear module module_ on the pair l_ / r_, in place: the module's code with the module's
-    /// coefficients of this block and the copy's own states (processAudioEq, processAudioFilter).
+bool Controller::stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float* r_, bool silent_) {
+    /// @brief Source source_'s copy of linear module module_ on the pair l_ / r_, in place: the module's filters with the module's
+    /// coefficients of this block and the copy's own states (processAudioEq, processAudioFilter; the kernels: StemCopy.h).
+    /// False: skipped (a silent input and a copy at rest give silence; l_ / r_ stay all zero).
     StemCopy& c = stemCopy[source_];
     if (module_ == NODE_EQ) {
-        if (silent_ && stemAtRest(&c.eq[0][0].x1, 48)) return;
+        if (silent_ && stemAtRest(&c.eq[0][0].x1, 48)) return false;
         const EqFilter* band[6] = {&eq.filterLowShelf, &eq.filterHighShelf, &eq.filterPeak[0], &eq.filterPeak[1], &eq.filterPeak[2], &eq.filterPeak[3]};
         const bool on[6] = {eq.gainLowShelf != kEqGainZero, eq.gainHighShelf != kEqGainZero, eq.gainPeak[0] != kEqGainZero,
                             eq.gainPeak[1] != kEqGainZero, eq.gainPeak[2] != kEqGainZero, eq.gainPeak[3] != kEqGainZero};
         const bool fading = eq.genTransition.active;
-        const float aW = eq.genTransition.activeWet, aD = eq.genTransition.activeDry;
-        stemEqRun(band, on, c.eq[0], l_, fading, aW, aD);
-        stemEqRun(band, on, c.eq[1], r_, fading, aW, aD);
+        float inL[I2S_BLOCK_SIZE], inR[I2S_BLOCK_SIZE];  // the dry input while the EQ fades in or out
+        if (fading) {
+            memcpy(inL, l_, sizeof(inL));
+            memcpy(inR, r_, sizeof(inR));
+        }
+        // band by band over the block: the same filters in the same order as the module's sample by sample
+        for (uint8_t k = 0; k < 6; k++) {
+            if (!on[k]) continue;
+            const EqFilter& b = *band[k];
+            stemEqBandPair(b.b0, b.b1, b.b2, b.a1, b.a2, &c.eq[0][k].x1, &c.eq[1][k].x1, l_, r_, I2S_BLOCK_SIZE);
+        }
+        if (fading) {
+            const float aW = eq.genTransition.activeWet, aD = eq.genTransition.activeDry;
+            for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
+                l_[i] = (l_[i] * aW) + (inL[i] * aD);
+                r_[i] = (r_[i] * aW) + (inR[i] * aD);
+            }
+        }
         historySanitize(&c.eq[0][0].x1, 48);
-        return;
+        return true;
     }
-    if ((module_ != NODE_F1) && (module_ != NODE_F2)) return;
+    if ((module_ != NODE_F1) && (module_ != NODE_F2)) return true;
     const uint8_t f = static_cast<uint8_t>(module_ - NODE_F1);
-    if (silent_ && stemAtRest(&c.ch[f][0].s1.ic1, 10) && stemAtRest(&c.old[f][0].s1.ic1, 10)) return;
+    if (silent_ && stemAtRest(&c.ch[f][0].s1.ic1, 10) && stemAtRest(&c.old[f][0].s1.ic1, 10)) return false;
     Filter& flt = filter[f];
     float wetL[I2S_BLOCK_SIZE], wetR[I2S_BLOCK_SIZE];
-    stemGlideRun(flt.glide, c.ch[f][0], c.old[f][0], l_, wetL);
-    stemGlideRun(flt.glide, c.ch[f][1], c.old[f][1], r_, wetR);
+    glideCopyPair(stemTable[f], c.ch[f], c.old[f], l_, r_, wetL, wetR, I2S_BLOCK_SIZE);
     const bool fading = flt.genTransition.active;
     const float wet = fading ? flt.genTransition.activeWet : flt.wetFloat;
     const float dry = fading ? flt.genTransition.activeDry : flt.dryFloat;
@@ -235,6 +249,7 @@ void Controller::stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float
     }
     historySanitize(&c.ch[f][0].s1.ic1, 10);
     historySanitize(&c.old[f][0].s1.ic1, 10);
+    return true;
 }
 
 void Controller::stem_append(uint8_t stream_, const float* l_, const float* r_) {
@@ -761,6 +776,8 @@ void Controller::stem_prepareStep() {
     stemMixPeak = 0.0f;
     stemBlockIndex = stemMixIndex = 0;
     for (uint8_t i = 0; i < kSplitMaxSources; i++) stemCopy[i] = StemCopy();
+    stemCpuLimit = stemCpuLimitOf(loadBlockBudget(SystemCoreClock, I2S_BLOCK_SIZE, static_cast<uint32_t>(AUDIO_SAMPLE_RATE)));
+    stemCpuOver = 0;
     for (uint8_t s = 0; s < kStemStreams; s++) {
         stemPeakNow[s] = stemPeakTop[s] = 0.0f;
         stemMeterDb[s] = -99.0f;

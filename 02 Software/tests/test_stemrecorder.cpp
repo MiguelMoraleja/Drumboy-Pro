@@ -280,6 +280,26 @@ static void testTake() {
     CHECK(!stemTakeBlock(t, true, true, true, 0.5f, kBlock) && (t.state == STEM_FLUSH) && (t.result == STEM_END_CANCEL) && (t.frames == 0), "cancelled");
 }
 
+// The safety stop (backlog 84): only blocks over 95 % of the budget in a row count, and 64 of them end the take.
+static void testCpuStop() {
+    const uint32_t budget = 550000000ull * 32u / 44100u;  // loadBlockBudget at 550 MHz
+    const uint32_t limit = stemCpuLimitOf(budget);
+    CHECK((limit > budget * 94u / 100u) && (limit < budget * 96u / 100u), "the limit is 95 %% of the block (%u of %u)", limit, budget);
+    uint16_t over = 0;
+    bool full = false;
+    for (int round = 0; round < 3; round++) {
+        for (uint16_t b = 0; b + 1 < kStemCpuBlocks; b++) full = full || stemCpuFull(over, limit + 1u, limit);
+        full = full || stemCpuFull(over, limit, limit);  // one block at the limit: the count starts again
+    }
+    CHECK(!full && (over == 0), "short peaks do not stop a take");
+    for (uint16_t b = 0; b + 1 < kStemCpuBlocks; b++) full = full || stemCpuFull(over, budget, limit);
+    CHECK(!full, "63 full blocks in a row do not");
+    CHECK(stemCpuFull(over, budget * 2u, limit), "the 64th does");
+    for (int b = 0; b < 100000; b++) stemCpuFull(over, budget, limit);
+    CHECK(stemCpuFull(over, budget, limit) && (over == kStemCpuBlocks), "and it stays full without counting past it");
+    CHECK(!stemCpuFull(over, budget / 2u, limit), "a block with room ends it");
+}
+
 static void testMarker() {
     StemMarker m;
     memset(&m, 0, sizeof(m));
@@ -376,7 +396,7 @@ static void testScreens() {
         p.cursor = STEM_MIX;
         cases.push_back({"stems_page_idle", p});
     }
-    for (uint8_t r = STEM_END_STOP; r <= STEM_END_CANCEL; r++) {
+    for (uint8_t r = STEM_END_STOP; r <= STEM_END_CPU; r++) {
         StemView d = v;
         d.state = STEM_DONE;
         d.result = r;
@@ -474,6 +494,7 @@ int main() {
     testStreams();
     testWriter();
     testTake();
+    testCpuStop();
     testMarker();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

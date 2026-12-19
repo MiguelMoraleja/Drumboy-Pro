@@ -30,8 +30,10 @@ struct LoadMeter {
     volatile uint32_t sum = 0;     // cycles since the last reading
     volatile uint32_t blocks = 0;  // blocks since the last reading
     volatile uint32_t peak = 0;    // worst block since the last reading
+    volatile uint32_t last = 0;    // the last block (the stems' safety stop, ControllerStems.cpp)
 
     void add(uint32_t cycles_) {
+        last = cycles_;
         sum = sum + cycles_;
         blocks = blocks + 1;
         if (cycles_ > peak) peak = cycles_;

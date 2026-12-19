@@ -343,7 +343,27 @@ enum : uint8_t {
     STEM_END_CARD,         // the card failed
     STEM_END_CANCEL,       // stopped before it started
     STEM_END_RESTART,      // cut off by a power loss or a restart: finished at the next start from the marker
+    STEM_END_CPU,          // the audio kept using nearly all of the processor: stopped before a stall (backlog 84)
 };
+
+// The safety stop (backlog 84): a take whose audio blocks keep using nearly all of their time ends (STEM_END_CPU),
+// saved up to there, before the main loop starves (CRASH 7 LOV): over 95 % for 64 blocks in a row (46 ms; the stall
+// watch waits 4 s).
+const uint32_t kStemCpuPermille = 950;
+const uint16_t kStemCpuBlocks = 64;
+
+// The cycles a block may take before it counts as full (budget_: the cycles a block lasts, loadBlockBudget).
+inline uint32_t stemCpuLimitOf(uint32_t budget_) { return static_cast<uint32_t>((static_cast<uint64_t>(budget_) * kStemCpuPermille) / 1000u); }
+
+// Each block, with the cycles the last one took: true once kStemCpuBlocks blocks in a row were full. over_: the count.
+inline bool stemCpuFull(uint16_t& over_, uint32_t lastCycles_, uint32_t limit_) {
+    if (lastCycles_ <= limit_) {
+        over_ = 0;
+        return false;
+    }
+    if (over_ < kStemCpuBlocks) over_++;
+    return over_ >= kStemCpuBlocks;
+}
 
 const float kStemTailSilence = 1.0e-4f;   // -80 dBFS
 const uint32_t kStemTailQuietBlocks = 690;   // 0.5 s of 32 frames
@@ -621,6 +641,7 @@ inline const char* stemResultText(uint8_t r_) {
         case STEM_END_CARD: return "THE CARD FAILED - FILES MAY BE INCOMPLETE";
         case STEM_END_CANCEL: return "CANCELLED - NOTHING RECORDED";
         case STEM_END_RESTART: return "CUT OFF BY A RESTART - SAVED UP TO THE LAST MARK";
+        case STEM_END_CPU: return "STOPPED - THE PROCESSOR WAS FULL";
         default: return "SAVED";
     }
 }

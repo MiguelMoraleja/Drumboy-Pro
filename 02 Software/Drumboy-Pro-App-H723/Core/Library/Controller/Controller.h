@@ -1130,7 +1130,7 @@ class Controller {
     void stem_moduleIn(uint8_t module_);
     void stem_moduleOut(uint8_t module_);
     void stem_blockSplit(const RoutePatch& patch_, const RouteSource* sources_);
-    void stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float* r_, bool silent_);
+    bool stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float* r_, bool silent_);
     void stem_append(uint8_t stream_, const float* l_, const float* r_);
     void stem_hissBlock(bool hissOn_);
     void stem_mixBlock(const float* l_, const float* r_);

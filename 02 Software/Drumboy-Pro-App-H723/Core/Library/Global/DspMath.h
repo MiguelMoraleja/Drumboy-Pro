@@ -15,6 +15,11 @@
 #define DSPINLINE inline
 #define DSPNOINLINE
 #endif
+#if defined(__GNUC__) && !defined(__clang__)
+#define DSPONECOPY __attribute__((noinline, noclone))  // one copy of the code: neither inlined nor cloned for a caller
+#else
+#define DSPONECOPY DSPNOINLINE
+#endif
 
 // Soft knee: the identity up to 2/3, then a cubic that leaves 2/3 with slope 1 and reaches exactly 1.0 with
 // slope 0 where the knee ends, at 2/3 + 1.5 * (1 - 2/3) = 1.1666667; above that it is the hard limit. (The

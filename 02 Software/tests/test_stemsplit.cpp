@@ -6,6 +6,7 @@
 // 2. A source that goes straight to the master is itself; a source through an effect with dry a is a x itself.
 // 3. DUB-like patch: effects with no dry (a = b = 0) leave the sources only their direct path.
 // 4. splitGain / splitResidual on known numbers.
+// (Copies at rest skip their block in 1, as the firmware's do: the split then passes nothing on from them.)
 
 #include <cmath>
 #include <cstdio>
@@ -171,15 +172,23 @@ static void runBlocks(World& w_, std::mt19937& rng_, int blocks_, double& worst_
 
         // the split
         float sumL[N] = {}, sumR[N] = {};
-        float work[2 * kRouteModuleCount * N], outL[N], outR[N];
+        float work[2 * kSplitWorkNodes * N];
         for (uint8_t s = 0; s < S; s++) {
-            splitSource<N>(w_.patch, snap, w_.mods, src[s], s, work, outL, outR, [&](uint8_t m_, float* l_, float* r_, bool) { linRun(m_, w_.copyLin[s][m_], l_, r_); });
-            for (uint16_t i = 0; i < N; i++) sumL[i] += outL[i], sumR[i] += outR[i];
+            const SplitOut o = splitSource<N>(w_.patch, snap, w_.mods, src[s], s, work, [&](uint8_t m_, float* l_, float* r_, bool silent_) {
+                Lin& c = w_.copyLin[s][m_];
+                // a copy at rest with nothing coming in may skip the block, as the firmware's do (its output stays all zero)
+                if (silent_ && (std::fabs(c.s[0]) < 1e-30f) && (std::fabs(c.s[1]) < 1e-30f)) return false;
+                linRun(m_, c, l_, r_);
+                return true;
+            });
+            if (o.l)
+                for (uint16_t i = 0; i < N; i++) sumL[i] += o.l[i], sumR[i] += o.r[i];
         }
         for (uint8_t m = NODE_FX1; m <= NODE_REV; m++) {
             if (!w_.modOn[m]) continue;  // an effect that is off gives no return
-            splitReturn<N>(w_.patch, snap, w_.mods, m, res[m - 3][0], res[m - 3][1], work, outL, outR);
-            for (uint16_t i = 0; i < N; i++) sumL[i] += outL[i], sumR[i] += outR[i];
+            const SplitOut o = splitReturn<N>(w_.patch, snap, w_.mods, m, res[m - 3][0], res[m - 3][1], work);
+            if (o.l)
+                for (uint16_t i = 0; i < N; i++) sumL[i] += o.l[i], sumR[i] += o.r[i];
         }
         for (uint16_t i = 0; i < N; i++) {
             worst_ = std::fmax(worst_, std::fabs(static_cast<double>(sumL[i] - masterL[i])));
@@ -229,7 +238,7 @@ static void testSimplePaths() {
     src[0] = {x, routeBit(NODE_MASTER), nullptr, nullptr, gs, 0.5f, 0.75f, nullptr};
     src[1] = {x, routeBit(NODE_FX2), nullptr, nullptr, gs2, 1.0f, 1.0f, nullptr};
     SplitSnapshot snap;
-    float work[2 * kRouteModuleCount * N], l[N], r[N];
+    float work[2 * kSplitWorkNodes * N];
     // two blocks: the first ramps the gains up from 0, the second holds them
     for (int b = 0; b < 2; b++) {
         splitSnapshot(snap, st, src, 2);
@@ -239,15 +248,18 @@ static void testSimplePaths() {
             gs[kRouteNodeCount + n] = (n == NODE_MASTER) ? 0.75f : 0.0f;
             gs2[n] = gs2[kRouteNodeCount + n] = (n == NODE_FX2) ? 1.0f : 0.0f;
         }
-        splitSource<N>(p, snap, mods, src[0], 0, work, l, r, [](uint8_t, float*, float*, bool) {});
-        bool ok = true;
+        SplitOut o = splitSource<N>(p, snap, mods, src[0], 0, work, [](uint8_t, float*, float*, bool) { return true; });
+        const float* l = o.l;
+        const float* r = o.r;
+        bool ok = (l != nullptr);
         for (uint16_t i = 0; i < N; i++) {
             const float g = (b == 0) ? static_cast<float>(i + 1) / N : 1.0f;
             ok = ok && (std::fabs(l[i] - x[i] * 0.5f * g) < 1e-6f) && (std::fabs(r[i] - x[i] * 0.75f * g) < 1e-6f);
         }
         CHECK(ok, "block %d: a layer on the master is the layer at its pan gains", b);
-        splitSource<N>(p, snap, mods, src[1], 1, work, l, r, [](uint8_t, float*, float*, bool) {});
-        ok = true;
+        o = splitSource<N>(p, snap, mods, src[1], 1, work, [](uint8_t, float*, float*, bool) { return true; });
+        l = o.l, r = o.r;
+        ok = (l != nullptr);
         for (uint16_t i = 0; i < N; i++) {
             const float g = (b == 0) ? static_cast<float>(i + 1) / N : 1.0f;
             ok = ok && (std::fabs(l[i] - x[i] * 0.25f * g) < 1e-6f) && (std::fabs(r[i] - x[i] * 0.25f * g) < 1e-6f);
@@ -272,14 +284,17 @@ static void testDub() {
     for (uint8_t n = 0; n < kRouteNodeCount; n++) gs[n] = gs[kRouteNodeCount + n] = gains[n];
     RouteSource src = {x, 0, nullptr, gains, gs, 1.0f, 1.0f, nullptr};
     splitSnapshot(snap, st, &src, 1);
-    float work[2 * kRouteModuleCount * N], l[N], r[N];
+    float work[2 * kSplitWorkNodes * N];
     uint8_t ran = 0;
-    splitSource<N>(p, snap, mods, src, 0, work, l, r, [&](uint8_t m_, float* l_, float* r_, bool silent_) {
+    const SplitOut o = splitSource<N>(p, snap, mods, src, 0, work, [&](uint8_t m_, float* l_, float* r_, bool silent_) {
         ran |= static_cast<uint8_t>(1u << m_);
-        if (!silent_)
-            for (uint16_t i = 0; i < N; i++) l_[i] *= 2.0f, r_[i] *= 2.0f;  // a stand-in linear module
+        if (silent_) return false;  // at rest: skipped
+        for (uint16_t i = 0; i < N; i++) l_[i] *= 2.0f, r_[i] *= 2.0f;  // a stand-in linear module
+        return true;
     });
-    bool ok = true;
+    const float* l = o.l;
+    const float* r = o.r;
+    bool ok = (l != nullptr);
     for (uint16_t i = 0; i < N; i++) ok = ok && (std::fabs(l[i] - 4.0f * x[i]) < 1e-6f) && (std::fabs(r[i] - 4.0f * x[i]) < 1e-6f);
     CHECK(ok, "DUB: a layer's stem is its bus through EQ and FILTER 1 (x 2 x 2), none of its sends");
     CHECK(ran == 0x07, "DUB: every linear copy is asked, a silent one can skip (ran %02x)", ran);

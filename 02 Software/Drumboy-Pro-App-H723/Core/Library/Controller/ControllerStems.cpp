@@ -5,10 +5,11 @@
 //   - the audio interrupt (processAudioRouting, processAudioSend): decides block by block whether the block is recorded
 //     (stem_blockStart), splits it and appends one block per stream to the stream's ring in the SDRAM;
 //   - the 1 ms tick (stem_pump, from SysTick in stm32h7xx_it.c): writes the rings to the card in chunks by DMA, straight to
-//     the files' sectors, one chunk at a time, never waiting;
-//   - the main loop (stem_service): makes the files at the start (full length, one unbroken run of clusters each, so a
-//     chunk's sector is known without FatFs), rewrites the marker every few seconds, and cuts the files to their length
-//     and writes their headers at the end.
+//     the files' sectors, one write at a time (several chunks where they follow each other on the card), never waiting,
+//     and the marker's sector when the main loop made its text;
+//   - the main loop (stem_service): makes the files at the start (full length, all of them striped in one run of
+//     clusters, StemStripe.h, so a chunk's sector is known without FatFs and the card is written in order), makes the
+//     marker's text every few seconds, and cuts the files to their length and writes their headers at the end.
 #include "Controller.h"
 #include "StemCopy.h"
 
@@ -38,6 +39,7 @@ static_assert(I2S_BLOCK_SIZE <= kStemCopyBlock, "the copies' kernels take the au
 float stemFxInL[I2S_BLOCK_SIZE], stemFxInR[I2S_BLOCK_SIZE];        // an effect's input (it runs in place)
 float stemResL[3][I2S_BLOCK_SIZE], stemResR[3][I2S_BLOCK_SIZE];    // FX1, FX2, REVERB: output minus the dry share of the input
 const float kStemZero[I2S_BLOCK_SIZE] = {0.0f};
+alignas(32) char stemMarkerText[kStemMarkerBytes];  // the marker's sector (RAM_D1: the SD DMA reads it)
 
 const uint32_t kStemBlockBytes = I2S_BLOCK_SIZE * kStemFrameBytes;  // 256
 const uint32_t kStemMarkerEveryMs = 4000;
@@ -254,8 +256,7 @@ bool Controller::stem_runCopy(uint8_t source_, uint8_t module_, float* l_, float
 
 void Controller::stem_append(uint8_t stream_, const float* l_, const float* r_) {
     /// @brief One block of stream stream_ into its ring, as WAV frames (left, right, 32-bit float).
-    const uint32_t at = (stemBlockIndex * kStemBlockBytes) % stemPlan.ringBytes;
-    float* dst = reinterpret_cast<float*>(stemRing + stemSlot[stream_] * stemPlan.ringBytes + at);
+    float* dst = reinterpret_cast<float*>(stemRing + stemRingAt(stemPlan, stemSlot[stream_], stemBlockIndex * kStemBlockBytes));
     for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
         dst[2 * i] = finiteOrZero(l_[i]);
         dst[2 * i + 1] = finiteOrZero(r_[i]);
@@ -278,7 +279,7 @@ void Controller::stem_mixBlock(const float* l_, const float* r_) {
     if ((st == STEM_ARMED) || (st == STEM_REC) || (st == STEM_TAIL) || stemMixDue) {
         // the MIX's place in its ring (none when CUSTOM leaves the MIX out: the block still counts for the other streams)
         const bool keep = stemMixDue && (stemSlot[STEM_MIX] < stemCountN);
-        float* dst = keep ? reinterpret_cast<float*>(stemRing + stemSlot[STEM_MIX] * stemPlan.ringBytes + (stemMixIndex * kStemBlockBytes) % stemPlan.ringBytes) : nullptr;
+        float* dst = keep ? reinterpret_cast<float*>(stemRing + stemRingAt(stemPlan, stemSlot[STEM_MIX], stemMixIndex * kStemBlockBytes)) : nullptr;
         float peak = 0.0f;
         for (uint16_t i = 0; i < I2S_BLOCK_SIZE; i++) {
             const float a = l_ ? finiteOrZero(l_[i]) : 0.0f, b = r_ ? finiteOrZero(r_[i]) : 0.0f;
@@ -304,11 +305,17 @@ void Controller::stem_mixBlock(const float* l_, const float* r_) {
 ////////////////////////////////////////////////////////////////////////////////
 
 void Controller::stem_pump() {
-    /// @brief The next chunk to the card, round-robin over the streams (stemNextJob), by DMA straight to the file's sectors. Never
-    /// waits: a chunk in flight is looked at again next tick; none starts while the main loop has the card (sd_diskio.c).
+    /// @brief The next write to the card by DMA, straight to the sectors: the marker's when the main loop made its text, else the
+    /// next chunks round-robin over the streams (stemNextJob; striped files take several in one write). Never waits: a write in
+    /// flight is looked at again next tick; none starts while the main loop has the card (sd_diskio.c). Counts the ms the card
+    /// was busy with the take's data and the sectors it took (the page's MB/s).
     const uint8_t st = stemTake.state;
     if ((st < STEM_ARMED) || (st > STEM_FLUSH) || !stemRing) return;
+    bool counted = false;
     if (stemJobBusy) {
+        stemCardMs = stemCardMs + 1u;
+        stemJobMs++;
+        counted = true;
         const int r = SD_RawWritePoll();
         if (r == 0) return;
         stemJobBusy = false;
@@ -316,18 +323,35 @@ void Controller::stem_pump() {
             stemCardFailed = true;
             return;
         }
-        stemJobsDone = stemJobsDone + 1u;
+        if (stemJobMs > stemCardLongest) stemCardLongest = stemJobMs;
+        stemCardSectors = stemCardSectors + stemJobSectors;
+        if (stemJobChunks) {
+            stemJobsDone = stemJobsDone + stemJobChunks;
+        } else {
+            stemMarkerDue = false;
+        }
     }
     if (stemCardFailed) return;
-    StemJob job;
-    if (!stemNextJob(stemPlan, stemJobsDone, stemProduced, st == STEM_FLUSH, job)) return;
-    const uint8_t* src = stemRing + job.stream * stemPlan.ringBytes + job.ringOffset;
-    const uint32_t sector = stemSector[job.stream] + job.dataOffset / kStemSector;
-    const int r = SD_RawWriteStart(src, sector, job.bytes / kStemSector);
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(stemMarkerText);
+    uint32_t sector = stemMarkerSector, count = 1, chunks = 0;
+    if (!stemMarkerDue) {
+        StemJob job;
+        if (!stemNextJob(stemPlan, stemJobsDone, stemProduced, st == STEM_FLUSH, job)) return;
+        src = stemRing + job.ringOffset;
+        sector = stemSector[job.stream] + (job.dataOffset / stemPlan.chunkBytes) * stemRoundSectors;
+        count = job.bytes / kStemSector;
+        chunks = job.chunks;
+    }
+    const int r = SD_RawWriteStart(src, sector, count);
     if (r == 0) {
         stemJobBusy = true;
+        stemJobChunks = chunks;
+        stemJobSectors = count;
+        stemJobMs = 0;
     } else if (r < 0) {
         stemCardFailed = true;
+    } else if (!counted) {
+        stemCardMs = stemCardMs + 1u;  // the card is still busy with the last write
     }
 }
 
@@ -617,14 +641,17 @@ bool Controller::stem_makeFile(uint8_t slot_) {
     return ok;
 }
 
-bool Controller::stem_writeHeader(const char* path_, uint32_t frames_, bool cut_) {
-    /// @brief A file of a take finished: cut to frames_ (cut_) and its header written for that length.
+bool Controller::stem_writeHeader(const char* path_, uint32_t frames_, uint32_t sclust_, uint32_t bytes_) {
+    /// @brief A file of a take gets its header for frames_ and its size: bytes_ from cluster sclust_ on (a striped file, its chain
+    /// made by f_stripe_link), or cut to bytes_ (a file in a run of its own; 0: left as it is).
     FIL& f = sd.file;
     if (f_open(&f, path_, FA_OPEN_EXISTING | FA_WRITE) != FR_OK) return false;
     bool ok = true;
-    if (cut_) {
+    if (sclust_) {
+        ok = (f_stripe_adopt(&f, sclust_, bytes_) == FR_OK);
+    } else if (bytes_) {
         stemFeed();
-        ok = (f_lseek(&f, stemFileBytes(frames_)) == FR_OK) && (f_truncate(&f) == FR_OK);
+        ok = (f_lseek(&f, bytes_) == FR_OK) && (f_truncate(&f) == FR_OK);
         stemFeed();
     }
     uint8_t head[512], data[8];
@@ -638,21 +665,35 @@ bool Controller::stem_writeHeader(const char* path_, uint32_t frames_, bool cut_
 }
 
 void Controller::stem_writeMarker() {
-    /// @brief Stems/REC.TXT: the take's folder, its files and the frames every file safely has on the card (one sector, written
-    /// over itself). Left behind by a power loss, it lets the next start finish the files (stem_recover).
+    /// @brief Stems/REC.TXT through FatFs (making and finishing the take): the take's folder, its files, their run and
+    /// stemFiles.frames, what every file safely has on the card. One sector, written over itself: while the take runs the tick
+    /// rewrites that sector (stemMarkerSector). Left behind by a power loss, it lets the next start finish the files (stem_recover).
     stemMarkerMs = HAL_GetTick();
-    stemFiles.frames = stemOnCard(stemPlan, stemJobsDone, stemProduced) / kStemFrameBytes;
-    char text[kStemMarkerBytes];
-    if (!stemMarkerWrite(stemFiles, text)) return;
+    if (!stemMarkerWrite(stemFiles, stemMarkerText)) return;
     FIL& f = sd.file;
     if (f_open(&f, kStemMarkerPath, FA_OPEN_ALWAYS | FA_WRITE) != FR_OK) return;
     UINT bw = 0;
-    f_write(&f, text, kStemMarkerBytes, &bw);
-    f_close(&f);
+    const bool ok = (f_write(&f, stemMarkerText, kStemMarkerBytes, &bw) == FR_OK) && (bw == kStemMarkerBytes);
+    const FATFS* fs = f.obj.fs;
+    const uint32_t first = f.obj.sclust;
+    if ((f_close(&f) == FR_OK) && ok && fs && (fs->ssize == kStemSector) && (first >= 2)) stemMarkerSector = fs->database + (first - 2u) * fs->csize;
+}
+
+bool Controller::stem_cutRun(uint32_t frames_) {
+    /// @brief The striped files keep what frames_ needs of their run and the rest of it is free again (frames_ 0: all of it; every
+    /// file's entry then points at a free cluster, f_unlink frees nothing twice). True when done, or there is no run.
+    if (!stemFiles.sclust) return true;
+    const StemStripe s = stemStripeOf(stemFiles);
+    const uint32_t keep = stemStripeKeep(s, frames_);
+    stemFeed();
+    const bool ok = (f_stripe_link(SDPath, stemFiles.sclust, &s, keep, stemStripeCutFrom(&s, keep)) == FR_OK);
+    stemFeed();
+    return ok;
 }
 
 void Controller::stem_removeTake() {
-    /// @brief A take that recorded nothing (cancelled, or its files could not be made): its files, its folder and the marker go.
+    /// @brief A take that recorded nothing (cancelled, or its files could not be made): its run, its files, its folder and the marker go.
+    stem_cutRun(0);
     char path[64];
     for (uint8_t i = 0; i < stemFiles.count; i++) {
         snprintf(path, sizeof path, "%s/%s/%s", kStemDirName, stemFiles.dir, stemFiles.name[i]);
@@ -665,8 +706,10 @@ void Controller::stem_removeTake() {
 }
 
 void Controller::stem_prepareStep() {
-    /// @brief Making the take, one step per pass of the main loop (each file takes up to a second or two: the screen and the keys
-    /// stay alive between them). Step 0 plans it, steps 1 to n make the files, then the marker and the take is armed.
+    /// @brief Making the take, one step per pass of the main loop (a step takes up to a second or two: the screen and the keys stay
+    /// alive between them). Step 0 plans it, steps 1 to n make the files; striped: empty, then step n + 1 takes one run of clusters
+    /// for all of them (StemStripe.h) and steps n + 2 to 2n + 1 give each file its place in it and its header. Then the marker
+    /// and the take is armed.
     const StemLongCall longCall;
     auto fail = [this](const char* note_) {
         if (stemStep > 0) stem_removeTake();
@@ -686,6 +729,7 @@ void Controller::stem_prepareStep() {
         stemMask = stem_sourcesMask();
         stemCountN = 0;
         stemFiles = StemMarker();
+        stemMarkerSector = 0;
         for (uint8_t s = 0; s < kStemStreams; s++) {
             stemSlot[s] = 0xFF;
             if (!((stemMask >> s) & 1u)) continue;
@@ -734,9 +778,9 @@ void Controller::stem_prepareStep() {
         stemFeed();
         DWORD freeClusters = 0;
         FATFS* fs = nullptr;
-        uint32_t frames = 0;
+        uint32_t frames = 0, cluster = 0;
         if ((f_getfree(SDPath, &freeClusters, &fs) == FR_OK) && fs) {
-            const uint32_t cluster = static_cast<uint32_t>(fs->csize) * kStemSector;
+            cluster = static_cast<uint32_t>(fs->csize) * kStemSector;
             uint64_t freeBytes = static_cast<uint64_t>(freeClusters) * cluster;
             const uint64_t keep = 64ull * 1024ull * 1024ull;
             freeBytes = (freeBytes > keep) ? (freeBytes - keep) : 0;
@@ -744,6 +788,14 @@ void Controller::stem_prepareStep() {
         }
         stemFeed();
         const uint32_t longest = static_cast<uint32_t>(kStemLengthMinutes[stemLength % kStemLengthCount]) * 60u * kStemRate;  // LENGTH
+        // the files striped in one run where the clusters allow it: the chunks reach the card in order, several per write
+        stemRoundSectors = stemPlan.chunkBytes / kStemSector;
+        stemPlan.jobChunks = 1;
+        if (fs && (fs->ssize == kStemSector) && stemStripeFits(cluster, stemPlan.chunkBytes)) {
+            const StemStripe st = stemStripePlan(cluster, stemPlan.chunkBytes, stemCountN, frames, longest);
+            stemFiles.head = st.head, stemFiles.stripe = st.stripe, stemFiles.stripes = st.stripes;
+            frames = stemStripeFrames(st, stemPlan.chunkBytes);
+        }
         if (frames > longest) frames = longest;
         if (frames < static_cast<uint32_t>(kStemMinMinutes) * 60u * kStemRate) {
             stemStep = 1;  // the folder goes too
@@ -755,10 +807,20 @@ void Controller::stem_prepareStep() {
         stemStep = 1;
         return;
     }
-    if (stemStep <= stemCountN) {
-        // 4. ONE FILE PER PASS
-        if (!stem_makeFile(static_cast<uint8_t>(stemStep - 1))) {
-            stemFiles.count = static_cast<uint8_t>(stemStep - 1);  // the ones made before go
+    const uint8_t n = stemCountN;
+    char path[64];
+    if (stemStep <= n) {
+        // 4. ONE FILE PER PASS (striped: empty, its clusters come with the run)
+        const uint8_t slot = static_cast<uint8_t>(stemStep - 1);
+        bool ok;
+        if (stemFiles.head) {
+            snprintf(path, sizeof path, "%s/%s/%s", kStemDirName, stemFiles.dir, stemFiles.name[slot]);
+            ok = (f_open(&sd.file, path, FA_CREATE_ALWAYS | FA_WRITE) == FR_OK) && (f_close(&sd.file) == FR_OK);
+        } else {
+            ok = stem_makeFile(slot);
+        }
+        if (!ok) {
+            stemFiles.count = slot;  // the ones made before go
             fail("THE CARD COULD NOT MAKE THE FILES");
             return;
         }
@@ -766,10 +828,62 @@ void Controller::stem_prepareStep() {
         stemDrawnState = 0xFF;  // the screen shows the progress
         return;
     }
-    // 5. ARMED: the counters from zero, the copies at rest, the marker on the card
+    if (stemFiles.head && !stemFiles.sclust) {
+        // 5. THE RUN: the marker first (it takes its own cluster before the run is looked for), then the first free run that holds
+        // every file, shorter takes on a card with no run that long
+        stem_writeMarker();
+        StemStripe st = stemStripeOf(stemFiles);
+        DWORD first = 0;
+        FRESULT r;
+        for (;;) {
+            stemFeed();
+            r = f_stripe_find(SDPath, stemStripeTotal(&st), &first);
+            if (r != FR_DENIED) break;
+            st.stripes /= 2u;
+            if (stemStripeFrames(st, stemPlan.chunkBytes) < static_cast<uint32_t>(kStemMinMinutes) * 60u * kStemRate) break;
+        }
+        if (r != FR_OK) {
+            // none (a card in pieces): the files one run each, as stem_makeFile makes them
+            stemFiles.head = 0;
+            stemStep = 1;
+            return;
+        }
+        stemFiles.sclust = first;
+        stemFiles.stripes = st.stripes;
+        const uint32_t has = stemStripeFrames(st, stemPlan.chunkBytes);
+        if (stemTake.maxFrames > has) stemTake.maxFrames = has;
+        stem_writeMarker();  // with the run: a power loss from here on gives it back at the next start
+        stemFeed();
+        if (f_stripe_link(SDPath, first, &st, stemStripeFileClusters(&st), 0) != FR_OK) {
+            fail("THE CARD COULD NOT MAKE THE FILES");
+            return;
+        }
+        const FATFS& fs = sd.fs;  // the volume mounted (Controller.cpp, f_mount)
+        stemRoundSectors = n * st.stripe * fs.csize;
+        for (uint8_t k = 0; k < n; k++) stemSector[k] = fs.database + (first + stemStripeChunk(&st, k, 0) - 2u) * fs.csize;
+        stemPlan.jobChunks = stemJobChunksFor(stemPlan);
+        stemStep++;
+        return;
+    }
+    if (stemFiles.head && (stemStep <= 2u * n + 1u)) {
+        // 6. EACH FILE ITS PLACE IN THE RUN (all of its stripes) AND ITS HEADER
+        const uint8_t k = static_cast<uint8_t>(stemStep - n - 2);
+        snprintf(path, sizeof path, "%s/%s/%s", kStemDirName, stemFiles.dir, stemFiles.name[k]);
+        const uint32_t bytes = stemFileBytes(stemStripeFrames(stemStripeOf(stemFiles), stemPlan.chunkBytes));
+        if (!stem_writeHeader(path, 0, stemFiles.sclust + k * stemFiles.head, bytes)) {
+            fail("THE CARD COULD NOT MAKE THE FILES");
+            return;
+        }
+        stemStep++;
+        stemDrawnState = 0xFF;
+        return;
+    }
+    // 7. ARMED: the counters from zero, the copies at rest, the marker on the card
     stemProduced = 0;
     stemJobsDone = 0;
     stemJobBusy = false;
+    stemMarkerDue = false;
+    stemCardMs = stemCardSectors = stemCardLongest = 0;
     stemCardFailed = false;
     stemRecBlock = false;
     stemMixDue = false;
@@ -793,19 +907,28 @@ void Controller::stem_prepareStep() {
 }
 
 void Controller::stem_finishStep() {
-    /// @brief The take ended and its data is on the card: each file cut to the length recorded and its header written, one per pass;
-    /// then the marker goes. A take with nothing recorded leaves nothing behind.
+    /// @brief The take ended and its data is on the card: each file cut to the length recorded and its header written, one per pass
+    /// (striped: first the marker with that length and the run cut to it); then the marker goes. A take with nothing recorded leaves
+    /// nothing behind.
     const StemLongCall longCall;
     const uint32_t frames = (stemCardFailed ? stemOnCard(stemPlan, stemJobsDone, stemProduced) : stemProduced) / kStemFrameBytes;
+    const uint8_t first = stemFiles.sclust ? 1 : 0;
     if (!sd.ready) {
         // the card went: the marker (if it is still there) finishes the files at the next start with a card
-        stemStep = stemCountN;
-    } else if (stemStep < stemCountN) {
+        stemStep = static_cast<uint8_t>(stemCountN + first);
+    } else if (stemStep < first) {
+        stemFiles.frames = frames;
+        stem_writeMarker();  // a power loss from here on finishes the same files at the next start
+        if (!stem_cutRun(frames)) stemCardFailed = true;
+        stemStep++;
+        return;
+    } else if (stemStep < stemCountN + first) {
+        const uint8_t k = static_cast<uint8_t>(stemStep - first);
         char path[64];
-        snprintf(path, sizeof path, "%s/%s/%s", kStemDirName, stemFiles.dir, stemFiles.name[stemStep]);
+        snprintf(path, sizeof path, "%s/%s/%s", kStemDirName, stemFiles.dir, stemFiles.name[k]);
         if (frames == 0) {
             f_unlink(path);
-        } else if (!stem_writeHeader(path, frames, true)) {
+        } else if (!stem_writeHeader(path, frames, first ? (stemFiles.sclust + k * stemFiles.head) : 0, stemFileBytes(frames))) {
             stemCardFailed = true;
         }
         stemStep++;
@@ -839,7 +962,7 @@ void Controller::stem_service() {
         watchdog_stage(WD_STAGE_STEMS);
         stem_prepareStep();
     } else if (st == STEM_FLUSH) {
-        if (stemCardFailed || (stemFlushed(stemPlan, stemJobsDone, stemProduced) && !stemJobBusy)) {
+        if (stemCardFailed || (stemFlushed(stemPlan, stemJobsDone, stemProduced) && !stemJobBusy && !stemMarkerDue)) {
             stemStep = 0;
             stemTake.state = STEM_FINISH;
             stemDrawnState = 0xFF;
@@ -849,9 +972,14 @@ void Controller::stem_service() {
         stem_finishStep();
     } else if ((st == STEM_ARMED) || (st == STEM_REC) || (st == STEM_TAIL)) {
         if (!sd.ready || SdBad) stemCardFailed = true;  // the audio ends the take at its next block
-        if ((st != STEM_ARMED) && sd.ready && !SdBad && ((HAL_GetTick() - stemMarkerMs) >= kStemMarkerEveryMs)) {
-            watchdog_stage(WD_STAGE_STEMS);
-            stem_writeMarker();
+        if ((st != STEM_ARMED) && stemMarkerSector && !stemMarkerDue && ((HAL_GetTick() - stemMarkerMs) >= kStemMarkerEveryMs)) {
+            // the marker's text with what is on the card now: the tick writes its sector between two chunks (no FatFs in the take)
+            stemMarkerMs = HAL_GetTick();
+            stemFiles.frames = stemOnCard(stemPlan, stemJobsDone, stemProduced) / kStemFrameBytes;
+            if (stemMarkerWrite(stemFiles, stemMarkerText)) {
+                __DSB();
+                stemMarkerDue = true;
+            }
         }
     }
     lcd_refreshStemView();
@@ -870,13 +998,16 @@ void Controller::stem_recover() {
     f_close(&f);
     StemMarker m;
     if (read && stemMarkerRead(text, static_cast<uint16_t>(br), m)) {
+        stemFiles = m;
+        stemCountN = m.count;
+        stem_cutRun(m.frames);  // the striped files' run: what was safely on the card stays (nothing: all of it free)
         char path[64];
         for (uint8_t i = 0; i < m.count; i++) {
             snprintf(path, sizeof path, "%s/%s/%s", kStemDirName, m.dir, m.name[i]);
             if (m.frames == 0) {
                 f_unlink(path);
             } else {
-                stem_writeHeader(path, m.frames, true);
+                stem_writeHeader(path, m.frames, m.sclust ? (m.sclust + i * m.head) : 0, stemFileBytes(m.frames));
             }
             stemFeed();
         }
@@ -884,8 +1015,6 @@ void Controller::stem_recover() {
             snprintf(path, sizeof path, "%s/%s", kStemDirName, m.dir);
             f_unlink(path);
         }
-        stemFiles = m;
-        stemCountN = m.count;
         stemView.hasLast = (m.frames > 0);
         stemView.lastFrames = m.frames;
         stemView.lastFiles = m.count;
@@ -912,12 +1041,17 @@ void Controller::stem_fillView() {
         // what the card wrote in the SD TEST at the clock in use (if a test ran since start-up)
         if ((kSdTestDivider[c] == hsd2.Init.ClockDiv) && (sdTestRun.clock[c].state == SDT_PASSED)) v.cardRate100 = sdTestRate100(sdTestRun.clock[c].write);
     }
+    // what the card wrote in the take while it had data to write (from a tenth of a second of it)
+    const uint32_t ms = stemCardMs;
+    v.takeRate100 = (ms >= 100u) ? static_cast<uint32_t>(static_cast<uint64_t>(stemCardSectors) * kStemSector / (static_cast<uint64_t>(ms) * 10u)) : 0u;
+    v.takeLongestMs = stemCardLongest;
     strncpy(v.dir, stemFiles.dir, sizeof(v.dir) - 1);
     v.dir[sizeof(v.dir) - 1] = 0;
     v.note = stemNote;
     if ((stemTake.state == STEM_PREPARE) && (stemStep > 0)) {
         static char progress[48];
-        snprintf(progress, sizeof progress, "MAKING FILE %u OF %u", static_cast<unsigned>((stemStep <= stemCountN) ? stemStep : stemCountN), static_cast<unsigned>(stemCountN));
+        const unsigned steps = stemFiles.head ? (2u * stemCountN + 1u) : stemCountN;
+        snprintf(progress, sizeof progress, "MAKING THE FILES - STEP %u OF %u", static_cast<unsigned>((stemStep <= steps) ? stemStep : steps), steps);
         v.note = progress;
     }
     v.length = stemLength;

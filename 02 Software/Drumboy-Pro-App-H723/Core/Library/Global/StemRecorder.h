@@ -7,10 +7,11 @@
 // What happens where:
 //   - the audio interrupt splits each block (StemSplit.h) and appends one block per stream to that stream's ring in the
 //     SDRAM (taken from the free part of the sample pool for the take);
-//   - the card is written in large pieces (chunks) by DMA, one at a time, round-robin over the streams, straight into
-//     files made at the start of the take at their full length (f_expand: one unbroken run of clusters each, so a
-//     chunk's place on the card is known without FatFs); a writer that never waits starts the next chunk as soon as the
-//     card is ready;
+//   - the card is written in large pieces (chunks) by DMA, round-robin over the streams, straight into files made at
+//     the start of the take at their full length, so a chunk's place on the card is known without FatFs: the files of
+//     a take share one run of clusters in stripes of one chunk (StemStripe.h, backlog 85), so the chunks reach the card
+//     in order, and several that follow each other go in one write; a writer that never waits starts the next write as
+//     soon as the card is ready;
 //   - the main loop makes the files at the start, rewrites a small marker file every few seconds (what is safely on
 //     the card) and at the end cuts each file to its length and writes its header. A take cut off by a power loss is
 //     finished from the marker at the next start.
@@ -23,6 +24,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+#include "StemStripe.h"
 
 // The files, the marker and the screen run a few times per take, never in the audio path: kept small (one copy, optimised for size).
 #define STEMSMALL __attribute__((noinline, optimize("Os")))
@@ -229,8 +232,28 @@ const uint32_t kStemRingMinChunks = 4;
 struct StemPlan {
     uint8_t streams = 0;
     uint32_t chunkBytes = 0;
-    uint32_t ringBytes = 0;   // per stream
+    uint32_t ringBytes = 0;   // per stream (slots of one chunk)
+    uint32_t jobChunks = 1;   // chunks one card write may take (striped files: chunks that follow each other on the card)
 };
+
+// The rings are interleaved: slot (round % slots) holds every stream's chunk of that round, stream after stream, so chunk
+// j of the take (stream j % streams, round j / streams) sits at (j % (slots x streams)) x chunk, in the order the
+// striped files have them on the card. The byte of the ring memory where data byte pos_ of stream slot_ goes:
+inline uint32_t stemRingAt(const StemPlan& p_, uint8_t slot_, uint32_t pos_) {
+    const uint32_t round = pos_ / p_.chunkBytes, slots = p_.ringBytes / p_.chunkBytes;
+    return ((round % slots) * p_.streams + slot_) * p_.chunkBytes + pos_ % p_.chunkBytes;
+}
+
+// A card write may take up to 512 KB (an eighth of a second at 4 MB/s: well inside SD_TIMEOUT's 0.8 s with a pause of
+// the card, and the main loop never waits long for the card) and a quarter of the rings (a write frees its chunks when
+// it ends).
+const uint32_t kStemJobMaxBytes = 512u * 1024u;
+inline uint32_t stemJobChunksFor(const StemPlan& p_) {
+    uint32_t bytes = p_.streams * p_.ringBytes / 4u;
+    if (bytes > kStemJobMaxBytes) bytes = kStemJobMaxBytes;
+    const uint32_t n = p_.chunkBytes ? (bytes / p_.chunkBytes) : 0;
+    return (n > 1u) ? n : 1u;
+}
 
 // The plan for streams_ streams in freeBytes_ of memory, false if even the smallest does not fit.
 STEMSMALL inline bool stemPlanMake(uint32_t freeBytes_, uint8_t streams_, StemPlan& p_) {
@@ -263,33 +286,69 @@ STEMSMALL inline uint32_t stemFramesForSpace(uint64_t freeBytes_, uint8_t stream
     return static_cast<uint32_t>(frames) & ~31u;
 }
 
+// ---- the striped files (StemStripe.h) ----------------------------------------------------------------------------------
+// They need heads and chunks of whole clusters: clusters of up to kStemDataOffset (cards to 2 TB as formatted, 32 KB).
+// A card with larger clusters gets the files one run each (f_expand), its chunks one per write.
+inline bool stemStripeFits(uint32_t clusterBytes_, uint32_t chunkBytes_) {
+    return (clusterBytes_ >= kStemSector) && (clusterBytes_ <= kStemDataOffset) && ((kStemDataOffset % clusterBytes_) == 0) &&
+           (chunkBytes_ >= clusterBytes_) && ((chunkBytes_ % clusterBytes_) == 0);
+}
+
+// The stripes of a take for files_ streams: what spaceFrames_ (stemFramesForSpace) holds in whole chunks, no more than
+// LENGTH (longestFrames_) rounded up to a chunk. The frames the files then hold: stripes x chunk / 8.
+STEMSMALL inline StemStripe stemStripePlan(uint32_t clusterBytes_, uint32_t chunkBytes_, uint8_t files_, uint32_t spaceFrames_, uint32_t longestFrames_) {
+    StemStripe s;
+    s.files = files_;
+    s.head = kStemDataOffset / clusterBytes_;
+    s.stripe = chunkBytes_ / clusterBytes_;
+    const uint32_t room = static_cast<uint32_t>(static_cast<uint64_t>(spaceFrames_) * kStemFrameBytes / chunkBytes_);
+    const uint32_t want = static_cast<uint32_t>((static_cast<uint64_t>(longestFrames_) * kStemFrameBytes + chunkBytes_ - 1u) / chunkBytes_);
+    s.stripes = (want < room) ? want : room;
+    return s;
+}
+inline uint32_t stemStripeFrames(const StemStripe& s_, uint32_t chunkBytes_) {
+    return static_cast<uint32_t>(static_cast<uint64_t>(s_.stripes) * chunkBytes_ / kStemFrameBytes);
+}
+// The clusters each file keeps when frames_ were recorded (its head and its data, whole clusters).
+inline uint32_t stemStripeKeep(const StemStripe& s_, uint32_t frames_) {
+    if (frames_ == 0) return 0;
+    const uint32_t cluster = kStemDataOffset / s_.head;
+    return s_.head + static_cast<uint32_t>((static_cast<uint64_t>(frames_) * kStemFrameBytes + cluster - 1u) / cluster);
+}
+
 // ---- the writer's queue -------------------------------------------------------------------------------------------------
 // Chunk j of the take is stream j % streams, round j / streams: data bytes [round x chunk, + chunk) of that stream.
 // produced_ is how many data bytes each stream has in its ring (all the same: the audio appends a block to every stream
-// at once).
+// at once). jobsDone_ counts chunks on the card.
 struct StemJob {
-    uint8_t stream;       // index among the take's streams (0 .. streams - 1)
-    uint32_t ringOffset;  // where in that stream's ring
-    uint32_t dataOffset;  // where in the stream's data (the file offset is kStemDataOffset more)
+    uint8_t stream;       // the first chunk's stream (0 .. streams - 1)
+    uint32_t ringOffset;  // where in the ring memory (the chunks of a write follow each other there)
+    uint32_t dataOffset;  // where in that stream's data (the file offset is kStemDataOffset more)
     uint32_t bytes;       // whole sectors
+    uint32_t chunks;      // chunks the write takes (1, or up to jobChunks whole ones)
 };
 
-// The next chunk to write, if there is one: a whole chunk, or the last part of the take once it ended (final_).
+// The next write, if there is one: whole chunks (as many as follow each other in the ring, up to jobChunks), or the last
+// part of a stream once the take ended (final_).
 inline bool stemNextJob(const StemPlan& p_, uint32_t jobsDone_, uint32_t produced_, bool final_, StemJob& job_) {
     if ((p_.streams == 0) || (p_.chunkBytes == 0)) return false;
-    const uint32_t round = jobsDone_ / p_.streams;
-    const uint32_t start = round * p_.chunkBytes;
+    const uint32_t start = (jobsDone_ / p_.streams) * p_.chunkBytes;
     if (start >= produced_) return false;
-    uint32_t bytes = produced_ - start;
+    uint32_t bytes = produced_ - start, chunks = 1;
     if (bytes >= p_.chunkBytes) {
-        bytes = p_.chunkBytes;
+        const uint32_t wrap = (p_.ringBytes / p_.chunkBytes) * p_.streams;  // chunks in the ring
+        while ((chunks < p_.jobChunks) && ((jobsDone_ + chunks) % wrap != 0) &&
+               (((jobsDone_ + chunks) / p_.streams + 1u) * p_.chunkBytes <= produced_))
+            chunks++;
+        bytes = chunks * p_.chunkBytes;
     } else if (!final_) {
         return false;
     }
     job_.stream = static_cast<uint8_t>(jobsDone_ % p_.streams);
-    job_.ringOffset = start % p_.ringBytes;
+    job_.ringOffset = stemRingAt(p_, job_.stream, start);
     job_.dataOffset = start;
     job_.bytes = (bytes + kStemSector - 1u) & ~(kStemSector - 1u);
+    job_.chunks = chunks;
     return true;
 }
 
@@ -440,7 +499,14 @@ struct StemMarker {
     uint32_t frames;
     uint8_t count;
     char name[kStemStreams][24];
+    uint32_t sclust, head, stripe, stripes;  // the striped files' run (its first cluster, StemStripe), sclust 0: none
 };
+
+inline StemStripe stemStripeOf(const StemMarker& m_) {
+    StemStripe s;
+    s.files = m_.count, s.head = m_.head, s.stripe = m_.stripe, s.stripes = m_.stripes;
+    return s;
+}
 
 inline uint32_t stemMarkerSum(const char* p_, uint16_t n_) {
     uint32_t h = 2166136261u;  // FNV-1a
@@ -480,6 +546,15 @@ STEMSMALL inline bool stemMarkerWrite(const StemMarker& m_, char* out_) {
     at = stemAppend(body, at, sizeof(body), "\nFRAMES ");
     at = stemAppendU32(body, at, sizeof(body), m_.frames, false);
     at = stemAppend(body, at, sizeof(body), "\n");
+    if (m_.sclust) {
+        const uint32_t v[4] = {m_.sclust, m_.head, m_.stripe, m_.stripes};
+        at = stemAppend(body, at, sizeof(body), "STRIPE");
+        for (uint8_t i = 0; i < 4; i++) {
+            at = stemAppend(body, at, sizeof(body), " ");
+            at = stemAppendU32(body, at, sizeof(body), v[i], false);
+        }
+        at = stemAppend(body, at, sizeof(body), "\n");
+    }
     for (uint8_t i = 0; (i < m_.count) && (i < kStemStreams); i++) {
         at = stemAppend(body, at, sizeof(body), "FILE ");
         at = stemAppend(body, at, sizeof(body), m_.name[i]);
@@ -492,6 +567,19 @@ STEMSMALL inline bool stemMarkerWrite(const StemMarker& m_, char* out_) {
     if (at + 1 >= kStemMarkerBytes) return false;
     memset(out_, '\n', kStemMarkerBytes);
     memcpy(out_, body, at);
+    return true;
+}
+
+// The decimal number at p_ (up to a space or end_), p_ then after it; false if there is none or it holds anything else.
+inline bool stemReadU32(const char*& p_, const char* end_, uint32_t& v_) {
+    v_ = 0;
+    const char* q = p_;
+    while ((q < end_) && (*q != ' ')) {
+        if ((*q < '0') || (*q > '9') || (q - p_ >= 10)) return false;
+        v_ = v_ * 10u + static_cast<uint32_t>(*q++ - '0');
+    }
+    if (q == p_) return false;
+    p_ = (q < end_) ? (q + 1) : q;
     return true;
 }
 
@@ -525,13 +613,15 @@ STEMSMALL inline bool stemMarkerRead(const char* in_, uint16_t len_, StemMarker&
             memcpy(m_.dir, p + 4, n - 4);
             haveDir = true;
         } else if ((n > 7) && !memcmp(p, "FRAMES ", 7)) {
-            uint32_t v = 0;
-            for (const char* q = p + 7; q < end; q++) {
-                if ((*q < '0') || (*q > '9')) return false;
-                v = v * 10u + static_cast<uint32_t>(*q - '0');
-            }
-            m_.frames = v;
+            const char* q = p + 7;
+            if (!stemReadU32(q, end, m_.frames) || (q != end)) return false;
             haveFrames = true;
+        } else if ((n > 7) && !memcmp(p, "STRIPE ", 7)) {
+            const char* q = p + 7;
+            uint32_t* v[4] = {&m_.sclust, &m_.head, &m_.stripe, &m_.stripes};
+            for (uint8_t i = 0; i < 4; i++)
+                if (!stemReadU32(q, end, *v[i])) return false;
+            if ((q != end) || (m_.sclust < 2) || (m_.head == 0) || (m_.stripe == 0) || (kStemDataOffset % m_.head)) return false;
         } else if ((n > 5) && !memcmp(p, "FILE ", 5) && (n - 5 < 24) && (m_.count < kStemStreams)) {
             memcpy(m_.name[m_.count++], p + 5, n - 5);
         } else {
@@ -553,6 +643,8 @@ struct StemView {
     uint32_t frames = 0;          // recorded
     uint8_t fill = 0;             // the rings, %
     uint32_t cardRate100 = 0;     // the card's write speed at its clock from the SD TEST (MB/s x 100), 0 not known
+    uint32_t takeRate100 = 0;     // what it wrote in the take (now or the last one) while it had data (MB/s x 100), 0 none
+    uint32_t takeLongestMs = 0;   // and its longest write
     uint32_t maxMinutes = 0;      // how long the take may run (the files' length), 0 not known yet
     char dir[24] = {0};           // the take's folder (or the last one's)
     const char* note = nullptr;   // a problem to show (NO CARD, NOT ENOUGH MEMORY ...), or null

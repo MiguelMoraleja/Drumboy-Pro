@@ -5218,6 +5218,119 @@ FRESULT f_expand (
 	LEAVE_FF(fs, res);
 }
 
+
+
+/*-----------------------------------------------------------------------*/
+/* Drumboy STEMS (backlog 85): the files of a take on one run of         */
+/* clusters, their data in stripes (Core/Library/Global/StemStripe.h)    */
+/*-----------------------------------------------------------------------*/
+
+#include "StemStripe.h"
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define FF_STEM_COLD __attribute__((noinline, optimize("Os")))	/* a few calls per take: small */
+#else
+#define FF_STEM_COLD
+#endif
+
+/* The first free run of tcl clusters on the card (FR_DENIED: there is none). Changes nothing. One pass from the
+   first cluster to the last: unlike f_expand's search (from the last allocation on, round to it), a run is never
+   taken across the end of the card, nor missed across the point the search started from. */
+FF_STEM_COLD FRESULT f_stripe_find (
+	const TCHAR* path,	/* The drive */
+	DWORD tcl,			/* Clusters wanted */
+	DWORD* rscl			/* The run's first cluster */
+)
+{
+	FRESULT res;
+	FATFS *fs;
+	_FDID obj;
+	DWORD n, clst, scl, ncl;
+
+
+	res = find_volume(&path, &fs, 1);
+	if (res != FR_OK) LEAVE_FF(fs, res);
+	if (tcl == 0 || fs->fs_type == FS_EXFAT || tcl > fs->n_fatent - 2) LEAVE_FF(fs, FR_DENIED);
+	obj.fs = fs;
+	res = FR_DENIED;
+	for (clst = scl = 2, ncl = 0; clst < fs->n_fatent; clst++) {
+		n = get_fat(&obj, clst);
+		if (n == 1) { res = FR_INT_ERR; break; }
+		if (n == 0xFFFFFFFF) { res = FR_DISK_ERR; break; }
+		if (n != 0) { scl = clst + 1; ncl = 0; continue; }	/* a used cluster: a run starts after it */
+		if (++ncl == tcl) { res = FR_OK; break; }			/* [scl, scl + tcl) is free */
+	}
+	if (res == FR_OK) *rscl = scl;
+	LEAVE_FF(fs, res);
+}
+
+/* Writes the FAT of the run at scl, region indices from..end, for files that keep their first keep clusters each
+   (stemStripeLink): stemStripeFileClusters(s) makes the files' chains on a free run, fewer cuts them, 0 frees the
+   run. Only entries that change are written, in order (each FAT sector once); the free count follows. Run again with
+   the same values it changes nothing (a cut cut off by a power loss is done again from the marker). */
+FF_STEM_COLD FRESULT f_stripe_link (
+	const TCHAR* path,		/* The drive */
+	DWORD scl,				/* The run's first cluster */
+	const StemStripe* s,	/* Its layout */
+	DWORD keep,				/* Clusters each file keeps */
+	DWORD from				/* The first region index to write */
+)
+{
+	FRESULT res;
+	FATFS *fs;
+	_FDID obj;
+	DWORD i, total, l, want, cur, eoc, used = 0, freed = 0;
+
+
+	res = find_volume(&path, &fs, 1);
+	if (res != FR_OK) LEAVE_FF(fs, res);
+	total = stemStripeTotal(s);
+	if (fs->fs_type == FS_EXFAT || s->files == 0 || s->head == 0 || s->stripe == 0 || scl < 2 || total == 0
+		|| total > fs->n_fatent - scl || keep > stemStripeFileClusters(s)) LEAVE_FF(fs, FR_INVALID_PARAMETER);
+	eoc = (fs->fs_type == FS_FAT32) ? 0x0FFFFFF8 : ((fs->fs_type == FS_FAT16) ? 0xFFF8 : 0xFF8);
+	obj.fs = fs;
+	for (i = from; i < total; i++) {
+		l = stemStripeLink(s, i, keep);
+		want = (l == 0) ? 0 : ((l == 1) ? 0xFFFFFFFF : scl + l - 2);
+		cur = get_fat(&obj, scl + i);
+		if (cur == 0xFFFFFFFF) { res = FR_DISK_ERR; break; }
+		if (l == 1 ? (cur >= eoc) : (cur == want)) continue;
+		res = put_fat(fs, scl + i, want);
+		if (res != FR_OK) break;
+		if (cur == 0) used++;
+		if (want == 0) freed++;
+	}
+	if (fs->free_clst <= fs->n_fatent - 2) {	/* Update FSINFO */
+		fs->free_clst = fs->free_clst + freed - used;
+		fs->fsi_flag |= 1;
+	}
+	if (res == FR_OK && keep == stemStripeFileClusters(s)) fs->last_clst = scl + total - 1;	/* the next file goes after the run */
+	if (res == FR_OK) res = sync_fs(fs);
+	LEAVE_FF(fs, res);
+}
+
+/* An open file (just opened for writing) takes the chain at sclust (0: none) and the size fsz, written to its
+   directory entry when it is closed. The chain is the caller's (f_stripe_link). */
+FF_STEM_COLD FRESULT f_stripe_adopt (
+	FIL* fp,		/* The file */
+	DWORD sclust,	/* Its first cluster, 0 for none */
+	FSIZE_t fsz		/* Its size */
+)
+{
+	FRESULT res;
+	FATFS *fs;
+
+
+	res = validate(&fp->obj, &fs);
+	if (res != FR_OK || (res = (FRESULT)fp->err) != FR_OK) LEAVE_FF(fs, res);
+	if (!(fp->flag & FA_WRITE) || fp->fptr != 0 || (sclust == 0 && fsz != 0)) LEAVE_FF(fs, FR_DENIED);
+	fp->obj.sclust = sclust;
+	fp->obj.objsize = fsz;
+	fp->sect = 0;
+	fp->flag |= FA_MODIFIED;
+	LEAVE_FF(fs, FR_OK);
+}
+
 #endif /* _USE_EXPAND && !_FS_READONLY */
 
 

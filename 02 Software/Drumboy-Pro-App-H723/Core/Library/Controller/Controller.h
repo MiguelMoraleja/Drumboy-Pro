@@ -179,9 +179,15 @@ class Controller {
     uint8_t stemCountN = 0;                    // streams in the take
     uint8_t* stemRing = nullptr;               // the rings in the sample pool's top (stemCountN x ringBytes), null: none
     uint32_t stemRingOffset = 0, stemRingTotal = 0;  // the same as a block of the pool (the sample loader leaves it alone)
-    uint32_t stemSector[kStemStreams] = {0};   // by slot: the card sector where the file's data starts
+    uint32_t stemSector[kStemStreams] = {0};   // by slot: the card sector of the file's first data chunk
+    uint32_t stemRoundSectors = 0;             // and from one of its chunks to the next (striped: past every stream's chunk)
     volatile uint32_t stemProduced = 0;        // bytes every stream has in its ring (whole blocks, the MIX included)
     volatile uint32_t stemJobsDone = 0;        // chunks on the card
+    uint32_t stemJobChunks = 0;                // the write in flight: its chunks (0: the marker's sector), its sectors and how long so far
+    uint32_t stemJobSectors = 0, stemJobMs = 0;
+    volatile uint32_t stemCardMs = 0, stemCardSectors = 0, stemCardLongest = 0;  // the take's card: ms busy, sectors written, the longest write
+    uint32_t stemMarkerSector = 0;             // the card sector of the marker (the tick rewrites it in the take), 0 not known
+    volatile bool stemMarkerDue = false;       // the main loop made the marker's text: the tick writes it next
     volatile bool stemBarFlag = false;         // interruptPlay: a bar starts with the hits just triggered
     volatile bool stemCardFailed = false;      // a chunk could not be written
     volatile bool stemJobBusy = false;         // a chunk is being written (stem_pump)
@@ -1152,7 +1158,8 @@ class Controller {
     void stem_finishStep();
     bool stem_planMemory();
     bool stem_makeFile(uint8_t slot_);
-    bool stem_writeHeader(const char* path_, uint32_t frames_, bool cut_);
+    bool stem_writeHeader(const char* path_, uint32_t frames_, uint32_t sclust_, uint32_t bytes_);
+    bool stem_cutRun(uint32_t frames_);
     void stem_writeMarker();
     void stem_removeTake();
     void stem_recover();

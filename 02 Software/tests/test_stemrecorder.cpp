@@ -150,16 +150,21 @@ static void testStreams() {
     CHECK(stemCount(stemStreamsFor(STEM_WHAT_ALL, s)) == kStemStreams, "ALL");
 }
 
-// The audio side appends a block to every stream's ring; the card takes one chunk at a time with pauses (a busy card),
-// each chunk written to that stream's file at kStemDataOffset + dataOffset. At the end every file holds the take.
-static void runWriter(uint32_t seed_, uint8_t streams_, uint32_t free_, double cardBytesPerBlock_, uint32_t blocks_, bool expectSlow_) {
+// The audio side appends a block to every stream's ring (interleaved, stemRingAt); the card takes one write at a time
+// with pauses (a busy card) and a cost per write (overheadBytes_: what it could have written meanwhile); a write takes
+// one chunk, or several in a row (merge_: the striped files), each chunk to its stream's file at kStemDataOffset +
+// its offset. At the end every file holds the take.
+static void runWriter(uint32_t seed_, uint8_t streams_, uint32_t free_, double cardBytesPerBlock_, uint32_t blocks_, bool expectSlow_,
+                      bool merge_ = false, uint32_t overheadBytes_ = 0) {
     std::mt19937 rng(seed_);
     StemPlan p;
     if (!stemPlanMake(free_, streams_, p)) {
         CHECK(false, "plan");
         return;
     }
-    std::vector<std::vector<uint8_t>> ring(streams_, std::vector<uint8_t>(p.ringBytes));
+    if (merge_) p.jobChunks = stemJobChunksFor(p);
+    std::vector<uint8_t> ring(static_cast<size_t>(streams_) * p.ringBytes);
+    uint32_t writes = 0, merged = 0;
     std::vector<std::vector<uint8_t>> file(streams_, std::vector<uint8_t>(stemFileBytes(blocks_ * kBlock) + kStemSector, 0));
     StemTake t;
     t.state = STEM_ARMED;
@@ -178,7 +183,7 @@ static void runWriter(uint32_t seed_, uint8_t streams_, uint32_t free_, double c
             if (record) {
                 const uint32_t frame0 = produced / kStemFrameBytes;
                 for (uint8_t s = 0; s < streams_; s++) {
-                    float* dst = reinterpret_cast<float*>(ring[s].data() + produced % p.ringBytes);
+                    float* dst = reinterpret_cast<float*>(ring.data() + stemRingAt(p, s, produced));
                     for (uint16_t i = 0; i < kBlock; i++) dst[2 * i] = sample(s, frame0 + i, 0), dst[2 * i + 1] = sample(s, frame0 + i, 1);
                 }
                 produced += kBlockBytes;
@@ -192,15 +197,23 @@ static void runWriter(uint32_t seed_, uint8_t streams_, uint32_t free_, double c
             if ((rng() % 4000) == 0) pauseBlocks = rng() % 345;  // about every 3 s
             credit += cardBytesPerBlock_;
         }
-        if (busy && (credit >= job.bytes)) {
-            credit -= job.bytes;
-            const uint32_t at = kStemDataOffset + job.dataOffset;
-            memcpy(file[job.stream].data() + at, ring[job.stream].data() + job.ringOffset, job.bytes);
+        if (busy && (credit >= job.bytes + overheadBytes_)) {
+            credit -= job.bytes + overheadBytes_;
+            for (uint32_t c = 0; c < job.chunks; c++) {  // chunk jobs + c: its stream, its place in that stream
+                const uint32_t j = jobs + c, bytes = (job.chunks > 1) ? p.chunkBytes : job.bytes;
+                const uint32_t at = kStemDataOffset + (j / streams_) * p.chunkBytes;
+                CHECK((c > 0) || ((j % streams_ == job.stream) && ((j / streams_) * p.chunkBytes == job.dataOffset)), "the write starts at its chunk");
+                memcpy(file[j % streams_].data() + at, ring.data() + job.ringOffset + c * p.chunkBytes, bytes);
+            }
             busy = false;
-            jobs++;
+            jobs += job.chunks;
+            writes++;
+            if (job.chunks > 1) merged++;
         }
         if (!busy && stemNextJob(p, jobs, produced, final, job)) {
-            CHECK((job.ringOffset + job.bytes <= p.ringBytes) && (job.bytes % kStemSector == 0), "a chunk stays inside its ring");
+            CHECK((job.ringOffset + job.bytes <= ring.size()) && (job.bytes % kStemSector == 0), "a write stays inside the rings");
+            CHECK((job.chunks >= 1) && (job.chunks <= p.jobChunks) && ((job.chunks == 1) || (job.bytes == job.chunks * p.chunkBytes)), "%u chunks of at most %u",
+                  job.chunks, p.jobChunks);
             busy = true;
         }
         if (final && !busy && stemFlushed(p, jobs, produced)) break;
@@ -222,6 +235,7 @@ static void runWriter(uint32_t seed_, uint8_t streams_, uint32_t free_, double c
         }
     }
     CHECK(ok, "seed %u: every file holds its stream, in order", seed_);
+    if (merge_ && (p.jobChunks > 1)) CHECK(merged > 0, "seed %u: %u of %u writes took several chunks (up to %u)", seed_, merged, writes, p.jobChunks);
 }
 
 static void testWriter() {
@@ -233,6 +247,53 @@ static void testWriter() {
     runWriter(8, 17, 10u * 1024 * 1024, 4.0e6 * kBlock / 44100.0, 40000, true);
     // the mix alone on a slow card
     runWriter(9, 1, 1u * 1024 * 1024, 0.5e6 * kBlock / 44100.0, 3000, false);
+    // the striped files: the same takes with writes of several chunks
+    for (uint32_t seed = 11; seed <= 13; seed++) runWriter(seed, 12, 10u * 1024 * 1024, 6.0e6 * kBlock / 44100.0, 4000, false, true);
+    runWriter(14, 17, 3u * 1024 * 1024, 7.0e6 * kBlock / 44100.0, 3000, false, true);
+    runWriter(15, 1, 1u * 1024 * 1024, 0.5e6 * kBlock / 44100.0, 3000, false, true);
+    // a card of 7 MB/s that loses 4 ms on each write (17 streams need 6.0 MB/s): one 128 KB chunk per write falls behind,
+    // writes of several chunks keep up
+    const uint32_t lost = 28000;
+    runWriter(16, 17, 10u * 1024 * 1024, 7.0e6 * kBlock / 44100.0, 40000, true, false, lost);
+    runWriter(17, 17, 10u * 1024 * 1024, 7.0e6 * kBlock / 44100.0, 40000, false, true, lost);
+}
+
+static void testStripePlan() {
+    // FAT32 as formatted (32 KB clusters), 128 KB chunks, 14 streams, an hour: the run holds the hour rounded up to a chunk
+    const uint32_t hour = 60u * 60u * kStemRate;
+    StemStripe s = stemStripePlan(32768, 131072, 14, 0xFFFFFFFFu / 8u, hour);
+    CHECK(stemStripeFits(32768, 131072) && (s.files == 14) && (s.head == 1) && (s.stripe == 4), "the layout %u %u %u", s.files, s.head, s.stripe);
+    CHECK((stemStripeFrames(s, 131072) >= hour) && (stemStripeFrames(s, 131072) < hour + 131072 / 8), "an hour: %u stripes, %u frames", s.stripes,
+          stemStripeFrames(s, 131072));
+    // the card's free space allows less: whole chunks of it, never more
+    const uint32_t space = 1000000u;
+    s = stemStripePlan(32768, 131072, 14, space, hour);
+    CHECK((stemStripeFrames(s, 131072) <= space) && (stemStripeFrames(s, 131072) > space - 131072 / 8), "the free space: %u frames", stemStripeFrames(s, 131072));
+    // small clusters, and none that fit (larger than the head, or larger than a chunk)
+    s = stemStripePlan(4096, 65536, 3, 0xFFFFFFFFu / 8u, hour);
+    CHECK((s.head == 8) && (s.stripe == 16), "4 KB clusters: head %u, stripe %u", s.head, s.stripe);
+    CHECK(!stemStripeFits(65536, 262144) && !stemStripeFits(32768, 16384) && !stemStripeFits(0, 32768) && !stemStripeFits(256, 32768), "the layouts that do not fit");
+    // what a file keeps: its head and its data in whole clusters
+    s = stemStripePlan(32768, 131072, 2, 0xFFFFFFFFu / 8u, hour);
+    CHECK((stemStripeKeep(s, 0) == 0) && (stemStripeKeep(s, 1) == 2) && (stemStripeKeep(s, 4096) == 2) && (stemStripeKeep(s, 4097) == 3), "kept clusters");
+    // the write sizes: a quarter of the rings, at most 512 KB
+    StemPlan p;
+    p.streams = 17, p.chunkBytes = 131072, p.ringBytes = 4 * 131072;
+    CHECK(stemJobChunksFor(p) == 4, "17 rings of 512 KB: writes of up to 512 KB (%u chunks)", stemJobChunksFor(p));
+    p.streams = 2;
+    CHECK(stemJobChunksFor(p) == 2, "2 rings of 512 KB: a quarter, 256 KB (%u)", stemJobChunksFor(p));
+    p.streams = 1;
+    CHECK(stemJobChunksFor(p) == 1, "1 ring: one chunk");
+    p.chunkBytes = 32768, p.ringBytes = 8 * 32768, p.streams = 14;
+    CHECK(stemJobChunksFor(p) == 16, "14 rings of 256 KB in 32 KB chunks: 16 a write (%u)", stemJobChunksFor(p));
+    // the interleaved rings: chunk j at (j % (slots x streams)) x chunk
+    p.streams = 3, p.chunkBytes = 32768, p.ringBytes = 5 * 32768;
+    bool ok = true;
+    for (uint32_t j = 0; j < 100; j++) {
+        const uint32_t stream = j % 3, round = j / 3;
+        ok = ok && (stemRingAt(p, static_cast<uint8_t>(stream), round * 32768u + 1000u) == (j % 15) * 32768u + 1000u);
+    }
+    CHECK(ok, "the interleaved rings");
 }
 
 static void testTake() {
@@ -311,7 +372,7 @@ static void testMarker() {
     CHECK(stemMarkerWrite(m, buf), "17 names fit one sector");
     StemMarker back;
     CHECK(stemMarkerRead(buf, kStemMarkerBytes, back), "read back");
-    CHECK(!strcmp(back.dir, m.dir) && (back.frames == m.frames) && (back.count == m.count), "same take");
+    CHECK(!strcmp(back.dir, m.dir) && (back.frames == m.frames) && (back.count == m.count) && (back.sclust == 0), "same take");
     bool same = true;
     for (uint8_t s = 0; s < kStemStreams; s++) same = same && !strcmp(back.name[s], m.name[s]);
     CHECK(same, "same files");
@@ -323,6 +384,37 @@ static void testMarker() {
     }
     char zero[kStemMarkerBytes] = {};
     CHECK(!stemMarkerRead(zero, kStemMarkerBytes, back), "an empty sector is no marker");
+    // the striped files' run: 17 long names and the STRIPE line still fit one sector
+    m.sclust = 4123456789u, m.head = 1, m.stripe = 4, m.stripes = 4846;
+    m.frames = 4294967295u;
+    CHECK(stemMarkerWrite(m, buf), "17 names and the run fit one sector");
+    CHECK(stemMarkerRead(buf, kStemMarkerBytes, back) && (back.sclust == m.sclust) && (back.head == 1) && (back.stripe == 4) && (back.stripes == 4846) &&
+              (back.frames == m.frames),
+          "the run read back");
+    const StemStripe st = stemStripeOf(back);
+    CHECK((st.files == kStemStreams) && (st.head == 1) && (st.stripe == 4) && (st.stripes == 4846), "its layout");
+    // a run that cannot be (no head, a head that does not divide the file's head, cluster 0) is no marker
+    const char* const bad[] = {"0 1 4 10", "100 0 4 10", "100 3 4 10", "100 1 0 10", "100 1 4", "100 1 4 10 7", "100 1 4 1x"};
+    for (const char* b : bad) {
+        char text[kStemMarkerBytes], body[200];
+        snprintf(body, sizeof body, "DRUMBOY STEMS 1\nDIR T001_120BPM\nFRAMES 44100\nSTRIPE %s\nFILE MIX.WAV\nSUM ", b);
+        const uint16_t n = static_cast<uint16_t>(strlen(body));
+        uint16_t at = stemAppendU32(body, n, sizeof body, stemMarkerSum(body, static_cast<uint16_t>(n - 4)), true);
+        at = stemAppend(body, at, sizeof body, "\n");
+        memset(text, '\n', sizeof text);
+        memcpy(text, body, at);
+        CHECK(!stemMarkerRead(text, kStemMarkerBytes, back), "STRIPE %s is refused", b);
+    }
+    {  // and a good one written by hand reads
+        char text[kStemMarkerBytes], body[200];
+        snprintf(body, sizeof body, "DRUMBOY STEMS 1\nDIR T001_120BPM\nFRAMES 44100\nSTRIPE 100 8 16 10\nFILE MIX.WAV\nSUM ");
+        const uint16_t n = static_cast<uint16_t>(strlen(body));
+        uint16_t at = stemAppendU32(body, n, sizeof body, stemMarkerSum(body, static_cast<uint16_t>(n - 4)), true);
+        at = stemAppend(body, at, sizeof body, "\n");
+        memset(text, '\n', sizeof text);
+        memcpy(text, body, at);
+        CHECK(stemMarkerRead(text, kStemMarkerBytes, back) && (back.sclust == 100) && (back.head == 8) && (back.stripe == 16) && (back.stripes == 10), "STRIPE 100 8 16 10");
+    }
 }
 
 static void checkScreen(const FakeLcd& lcd, const char* what) {
@@ -372,6 +464,9 @@ static void testScreens() {
     v.frames = 44100u * 3725u;
     v.fill = 34;
     cases.push_back({"stems_rec", v});
+    v.takeRate100 = 1234, v.takeLongestMs = 1999;  // the card measured in the take, the widest text
+    cases.push_back({"stems_rec_rate", v});
+    v.takeRate100 = 387, v.takeLongestMs = 312;
     v.fill = 93;
     v.state = STEM_TAIL;
     cases.push_back({"stems_tail", v});
@@ -493,6 +588,7 @@ int main() {
     testPlan();
     testStreams();
     testWriter();
+    testStripePlan();
     testTake();
     testCpuStop();
     testMarker();

@@ -71,10 +71,15 @@ STEMSMALL inline void stemDrawPlan(G& g, const StemView& v_) {
     gsDraw(g, t, kStemLeftX, kStemLine1Y);
     const uint32_t need = stemRate100(v_.mask);
     snprintf(a, sizeof a, "%u.%u", static_cast<unsigned>(need / 100u), static_cast<unsigned>((need % 100u) / 10u));
-    if (v_.cardRate100 > 0) {
-        snprintf(b, sizeof b, "%u.%u", static_cast<unsigned>(v_.cardRate100 / 100u), static_cast<unsigned>((v_.cardRate100 % 100u) / 10u));
-        snprintf(t, sizeof t, "NEEDS %s MB/S - THE CARD WROTE %s MB/S IN THE SD TEST", a, b);
-        g.setForeColor((v_.cardRate100 * 4u >= need * 5u) ? kGsGreen : ((v_.cardRate100 >= need) ? kGsYellow : kStemRed));
+    // what the card wrote in the take (while it had data) once it wrote some, else what it wrote in the SD TEST
+    const uint32_t rate = v_.takeRate100 ? v_.takeRate100 : v_.cardRate100;
+    if (rate > 0) {
+        snprintf(b, sizeof b, "%u.%u", static_cast<unsigned>(rate / 100u), static_cast<unsigned>((rate % 100u) / 10u));
+        if (v_.takeRate100)
+            snprintf(t, sizeof t, "NEEDS %s MB/S - THE CARD WROTE %s MB/S IN THE TAKE, ITS LONGEST WRITE %u MS", a, b, static_cast<unsigned>(v_.takeLongestMs));
+        else
+            snprintf(t, sizeof t, "NEEDS %s MB/S - THE CARD WROTE %s MB/S IN THE SD TEST", a, b);
+        g.setForeColor((rate * 4u >= need * 5u) ? kGsGreen : ((rate >= need) ? kGsYellow : kStemRed));
     } else {
         snprintf(t, sizeof t, "NEEDS %s MB/S - RUN THE SD TEST TO SEE WHAT THE CARD WRITES", a);
         g.setForeColor(kGsGray75);

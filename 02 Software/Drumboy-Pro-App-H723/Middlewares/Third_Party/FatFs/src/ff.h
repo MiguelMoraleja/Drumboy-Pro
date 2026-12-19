@@ -265,6 +265,11 @@ FRESULT f_getlabel (const TCHAR* path, TCHAR* label, DWORD* vsn);	/* Get volume 
 FRESULT f_setlabel (const TCHAR* label);							/* Set volume label */
 FRESULT f_forward (FIL* fp, UINT(*func)(const BYTE*,UINT), UINT btf, UINT* bf);	/* Forward data to the stream */
 FRESULT f_expand (FIL* fp, FSIZE_t szf, BYTE opt);					/* Allocate a contiguous block to the file */
+/* Drumboy STEMS (backlog 85, StemStripe.h): the files of a take on one run of clusters, their data in stripes */
+struct StemStripe_;
+FRESULT f_stripe_find (const TCHAR* path, DWORD tcl, DWORD* rscl);
+FRESULT f_stripe_link (const TCHAR* path, DWORD scl, const struct StemStripe_* s, DWORD keep, DWORD from);
+FRESULT f_stripe_adopt (FIL* fp, DWORD sclust, FSIZE_t fsz);
 FRESULT f_mount (FATFS* fs, const TCHAR* path, BYTE opt);			/* Mount/Unmount a logical drive */
 FRESULT f_mkfs (const TCHAR* path, BYTE opt, DWORD au, void* work, UINT len);	/* Create a FAT volume */
 FRESULT f_fdisk (BYTE pdrv, const DWORD* szt, void* work);			/* Divide a physical drive into some partitions */
